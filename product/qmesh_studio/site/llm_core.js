@@ -22,6 +22,9 @@
 })(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
+  const QNN = (typeof QNNCore !== 'undefined') ? QNNCore : (typeof require === 'function' ? require('./qnn_core.js') : null);
+  if (!QNN) throw new Error('QNNCore is required for the hybrid embedding');
+
   // ---------------------------------------------------------------- utilities
 
   function mulberry32(seed) {
@@ -317,14 +320,105 @@
 
   // ------------------------------------------------------------- transformer
 
-  function forwardSample(P, tokens, cfg) {
+  function quantumFeatures(probs, q, dim) {
+    const out = new Float64Array(dim);
+    for (let j = 0; j < dim; j++) {
+      let s = 0;
+      for (let b = 0; b < probs.length; b++) if ((b & (1 << j)) === 0) s += probs[b];
+      out[j] = s;
+    }
+    return out;
+  }
+
+  // Exact parameter-shift Jacobian of the measured qubit-zero probabilities
+  // with respect to the encoding angles.  The circuit multiplies each angle
+  // by pi, so a 0.5 shift in normalized angle is a pi/2 rotation shift.
+  function quantumJacobian(a, q, layers, fixedParams, dim) {
+    const nAngles = a.length;
+    const J = new Float64Array(dim * nAngles);
+    const scale = Math.PI / 2;
+    for (let j = 0; j < nAngles; j++) {
+      const ap = Float64Array.from(a); ap[j] += 0.5;
+      const am = Float64Array.from(a); am[j] -= 0.5;
+      const fp = quantumFeatures(QNN.evalDistribution(fixedParams, q, layers, ap), q, dim);
+      const fm = quantumFeatures(QNN.evalDistribution(fixedParams, q, layers, am), q, dim);
+      for (let c = 0; c < dim; c++) J[c * nAngles + j] = (fp[c] - fm[c]) * scale;
+    }
+    return J;
+  }
+
+  function backwardEmbed(model, tokens, cache, dx, grads) {
+    const embed = model.embed;
+    const d = model.config.dModel;
+    const qDim = embed.qDim;
+    const P = model.P;
+    for (let i = 0; i < tokens.length; i++) {
+      const e = cache.embedCache[i];
+      const tok = e.tok;
+      const dFeat = new Float64Array(qDim);
+      for (let c = 0; c < qDim; c++) {
+        let s = 0;
+        for (let k = 0; k < d; k++) s += dx[i * d + k] * embed.qProj[k * qDim + c];
+        dFeat[c] = s;
+      }
+      for (let k = 0; k < d; k++) {
+        const g = dx[i * d + k];
+        grads.qBias[k] += g;
+        for (let c = 0; c < qDim; c++) grads.qProj[k * qDim + c] += g * e.feats[c];
+      }
+      let da;
+      if (embed.mode === 'quantum') {
+        const J = quantumJacobian(e.a, embed.qQubits, embed.qLayers, embed.fixedParams, qDim);
+        da = new Float64Array(qDim);
+        for (let c = 0; c < qDim; c++) for (let j = 0; j < qDim; j++) da[j] += dFeat[c] * J[c * qDim + j];
+      } else {
+        da = dFeat;
+      }
+      for (let k = 0; k < d; k++) {
+        let de = 0;
+        for (let j = 0; j < qDim; j++) {
+          const factor = 1 - e.a[j] * e.a[j];
+          de += da[j] * factor * embed.qW[k * qDim + j];
+          grads.qW[k * qDim + j] += da[j] * factor * P.tokEmb[tok + k];
+        }
+        grads.tokEmb[tok + k] += de;
+      }
+    }
+  }
+
+  function forwardSample(P, tokens, cfg, embed) {
     const t = tokens.length;
     const d = cfg.dModel;
     const v = cfg.vocab;
+    const qDim = embed && embed.qDim ? embed.qDim : 0;
     let x = new Float64Array(t * d);
+    const embedCache = qDim ? new Array(t) : null;
     for (let i = 0; i < t; i++) {
       const tok = tokens[i] * d;
-      for (let k = 0; k < d; k++) x[i * d + k] = P.tokEmb[tok + k] + P.posEmb[i * d + k];
+      let q = null;
+      if (embed) {
+        const a = new Float64Array(qDim);
+        for (let j = 0; j < qDim; j++) {
+          let s = 0;
+          for (let k = 0; k < d; k++) s += P.tokEmb[tok + k] * embed.qW[k * qDim + j];
+          a[j] = Math.tanh(s);
+        }
+        let feats;
+        if (embed.mode === 'quantum') {
+          const probs = QNN.evalDistribution(embed.fixedParams, embed.qQubits, embed.qLayers, a);
+          feats = quantumFeatures(probs, embed.qQubits, qDim);
+        } else {
+          feats = a;
+        }
+        q = new Float64Array(d);
+        for (let k = 0; k < d; k++) {
+          let s = embed.qBias[k];
+          for (let j = 0; j < qDim; j++) s += embed.qProj[k * qDim + j] * feats[j];
+          q[k] = s;
+        }
+        embedCache[i] = { tok, a, feats };
+      }
+      for (let k = 0; k < d; k++) x[i * d + k] = P.tokEmb[tok + k] + P.posEmb[i * d + k] + (q ? q[k] : 0);
     }
     const layers = [];
     for (let l = 0; l < cfg.layers; l++) {
@@ -360,7 +454,7 @@
     }
     const lnf = layerNormForward(x, P.lnf_g, P.lnf_b, d);
     const logits = matmul(lnf.y, P.lmHead, t, d, v);
-    return { logits, cache: { layers, x, hf: lnf.y, meanF: Array.isArray(lnf.mean) ? lnf.mean : Array.from(lnf.mean), rstdF: Array.isArray(lnf.rstd) ? lnf.rstd : Array.from(lnf.rstd), t, d, v } };
+    return { logits, cache: { layers, x, hf: lnf.y, meanF: Array.isArray(lnf.mean) ? lnf.mean : Array.from(lnf.mean), rstdF: Array.isArray(lnf.rstd) ? lnf.rstd : Array.from(lnf.rstd), t, d, v, embedCache } };
   }
 
   // dLogits is the scaled gradient of the loss wrt logits; accumulates all
@@ -429,7 +523,7 @@
   // One sample, mean loss over its t positions (scale = 1/t), with gradients.
   // The optional trace collects the head/layer input gradients for debugging.
   function sampleGrads(model, tokens, targets, scale, trace) {
-    const { logits, cache } = forwardSample(model.P, tokens, model.config);
+    const { logits, cache } = forwardSample(model.P, tokens, model.config, model.embed);
     const t = tokens.length;
     const v = model.config.vocab;
     const probs = softmaxRows(logits, t, v);
@@ -451,6 +545,7 @@
       if (trace) dxLayers.push(dx);
     }
     if (trace) trace.layers = dxLayers;
+    if (model.embed) backwardEmbed(model, tokens, cache, dx, grads);
     // dx is now the gradient wrt the embedding+position input.
     for (let i = 0; i < t; i++) {
       const tok = tokens[i] * model.config.dModel;
@@ -463,6 +558,16 @@
   }
 
   // ------------------------------------------------------------------- model
+
+  // A fixed, deterministic ansatz for the quantum feature map.  The trainable
+  // parameters are the classical projections qW/qProj; the quantum circuit is
+  // a fixed feature map, so its parameter-shift Jacobian is exact but cheap.
+  const Q_FIXED = (() => {
+    const rnd = QNN.mulberry32(0x51ed270b);
+    const p = QNN.buildParams(3, 2);
+    for (let i = 0; i < p.length; i++) p[i] = (rnd() * 2 - 1) * 0.55;
+    return p;
+  })();
 
   function createModel(config, seed) {
     const rng = mulberry32(seed || 1);
@@ -490,10 +595,27 @@
     add('lnf_g', new Float64Array(dModel).fill(1));
     add('lnf_b', zeros(dModel));
     add('lmHead', randn(rng, dModel * vocab, 0.02));
+    let embed = null;
+    if (config.embedMode) {
+      const qDim = config.qDim || 3;
+      embed = {
+        mode: config.embedMode,
+        qDim,
+        qQubits: 3,
+        qLayers: 2,
+        fixedParams: Q_FIXED,
+        qW: randn(rng, dModel * qDim, 1 / Math.sqrt(dModel)),
+        qProj: randn(rng, dModel * qDim, 1 / Math.sqrt(dModel)),
+        qBias: zeros(dModel),
+      };
+      add('qW', embed.qW);
+      add('qProj', embed.qProj);
+      add('qBias', embed.qBias);
+    }
     const model = {
-      config, P, params,
-      forward: (tokens) => forwardSample(P, tokens, config),
-      sampleGrads: (tokens, targets, scale, trace) => sampleGrads({ P, config, params }, tokens, targets, scale, trace),
+      config, P, params, embed,
+      forward: (tokens) => forwardSample(P, tokens, config, embed),
+      sampleGrads: (tokens, targets, scale, trace) => sampleGrads({ P, config, params, embed }, tokens, targets, scale, trace),
     };
     return model;
   }
@@ -501,6 +623,10 @@
   function countParams(config) {
     const { vocab, block, dModel, layers } = config;
     let n = vocab * dModel + block * dModel + 2 * dModel + dModel * vocab;
+    if (config.embedMode) {
+      const qDim = config.qDim || 3;
+      n += 2 * dModel * qDim + dModel;
+    }
     for (let l = 0; l < layers; l++) {
       n += 2 * dModel;             // ln1 g/b
       n += 4 * dModel * dModel;    // q/k/v/o
@@ -523,11 +649,8 @@
     const clip = opts.clip == null ? 1.0 : opts.clip;
     const model = createModel(config, opts.seed || 1);
     const grads = zeroGrads(model);
-    const m = zeros(model.params.length);
-    const v = zeros(model.params.length);
-    // map param name -> index for the optimizer state
-    const index = new Map();
-    model.params.forEach((p, i) => index.set(p.name, i));
+    const m = model.params.map((p) => zeros(p.data.length));
+    const v = model.params.map((p) => zeros(p.data.length));
     let stepCount = 0;
     const trainTokens = prepared.train.tokens;
     const valTokens = prepared.val.tokens;
@@ -585,13 +708,16 @@
       for (let i = 0; i < model.params.length; i++) {
         const p = model.params[i];
         const g = grads[p.name];
-        const ii = index.get(p.name);
-        m[ii] = b1 * m[ii] + (1 - b1) * g[ii];
-        v[ii] = b2 * v[ii] + (1 - b2) * g[ii] * g[ii];
-        const mh = m[ii] / (1 - Math.pow(b1, stepCount));
-        const vh = v[ii] / (1 - Math.pow(b2, stepCount));
-        p.data[ii] -= lr * mh / (Math.sqrt(vh) + eps);
-        if (weightDecay) p.data[ii] -= lr * weightDecay * p.data[ii];
+        const mi = m[i], vi = v[i];
+        for (let k = 0; k < p.data.length; k++) {
+          const gi = g[k];
+          mi[k] = b1 * mi[k] + (1 - b1) * gi;
+          vi[k] = b2 * vi[k] + (1 - b2) * gi * gi;
+          const mh = mi[k] / (1 - Math.pow(b1, stepCount));
+          const vh = vi[k] / (1 - Math.pow(b2, stepCount));
+          p.data[k] -= lr * mh / (Math.sqrt(vh) + eps);
+          if (weightDecay) p.data[k] -= lr * weightDecay * p.data[k];
+        }
       }
       return loss;
     }
@@ -698,7 +824,7 @@
     if (!Number.isInteger(block) || block < 2) throw new Error('block must be an integer >= 2');
     if (!tokenizer || !tokenizer.encode) throw new Error('a charTokenizer is required');
     const tokens = tokenizer.encode(text);
-    if (tokens.length < block + 2) throw new Error('corpus too small for the requested block');
+    if (tokens.length < block + 1) throw new Error('corpus too small for the requested block');
     return { tokens: Int32Array.from(tokens), block, vocabSize: tokenizer.size, tokenizer };
   }
 
@@ -717,6 +843,29 @@
     return Object.assign(splitDataset(data, trainFrac), { tokenizer, vocabSize: tokenizer.size });
   }
 
+  // Like prepare(), but shrinks the context window when the corpus is too
+  // short for a 90/10 split to leave at least block+1 tokens on each side.
+  // This lets tiny corpora (and the OS shell's small /tiny.txt style inputs)
+  // train instead of failing in makeDataset().
+  function prepareAdaptive(text, maxBlock, trainFrac) {
+    if (typeof text !== 'string') throw new Error('text must be a string');
+    if (!Number.isInteger(maxBlock) || maxBlock < 2) throw new Error('maxBlock must be an integer >= 2');
+    const tokenizer = charTokenizer(text);
+    const tokens = tokenizer.encode(text);
+    let block = Math.min(maxBlock, Math.floor(tokens.length / 2 - 1));
+    if (block < 2) throw new Error('corpus too small: need at least 6 tokens for a 2-token window');
+    block = Math.max(2, block);
+    const need = block + 1;
+    const frac = trainFrac == null ? 0.9 : trainFrac;
+    let cut = Math.floor(tokens.length * frac);
+    cut = Math.max(need, Math.min(tokens.length - need, cut));
+    return {
+      train: { tokens: Int32Array.from(tokens.slice(0, cut)), block, vocabSize: tokenizer.size, tokenizer },
+      val: { tokens: Int32Array.from(tokens.slice(cut)), block, vocabSize: tokenizer.size, tokenizer },
+      tokenizer, vocabSize: tokenizer.size, block,
+    };
+  }
+
   const DEMO = [
     'QMinSky is a small browser operating system for quantum simulation experiments.',
     'Its terminal runs a virtual filesystem, a scheduler, a qsim statevector engine and a tiny QNN lab.',
@@ -731,7 +880,7 @@
   function demoCorpus() { return DEMO; }
 
   return {
-    demoCorpus, charTokenizer, makeDataset, splitDataset, prepare,
+    demoCorpus, charTokenizer, makeDataset, splitDataset, prepare, prepareAdaptive,
     createModel, createTrainer, countParams, sampleGrads, forwardSample,
     layerNormBackward, mlpBackward, attentionBackward, attentionForward,
   };
