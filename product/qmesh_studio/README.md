@@ -368,7 +368,11 @@ Paired classical−GPT: −0.4215 mean, 0/3 wins. Quantum−classical: +0.0927
 mean, 1/3 wins. At 120 steps the ordering is different (quantum 2.8831,
 classical 2.8986, GPT 2.9054; q−c −0.0155, 1/3), so the classical-vs-quantum
 gap is seed- and budget-dependent, not a settled ranking; both harness runs
-print `RESULT OK` and exit 0 only when their assertions pass.
+print `RESULT OK` and exit 0 only when their assertions pass. The full
+800-step harness completes with the same caveat: natural-demo gpt 2.9395,
+classical 2.8513, quantum 3.2233, ngram2 0.9513; cyclic4 is 0.0000 for all
+three models and 0.0959 for ngram2, with determinism and shuffled-train
+controls passing (`RESULT OK`, exit 0).
 
 In-browser check (fixed core, demo corpus, 40 steps, d32/L2, lr 0.01):
 val 3.7729 → 2.6708, acc 0.203, generation `QMine ittaninyne f an fha al`
