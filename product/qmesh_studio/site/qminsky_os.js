@@ -1,3 +1,4 @@
+window.__OS_FILE_MARK = 'qminsky_os.js';
 /* =========================================================================
    QMinSky OS — a browser operating system whose scheduler is a batched SVL
    qsim and whose control plane is the qminsky register machine.
@@ -480,8 +481,11 @@ ps                   process table
 qnn train [file]     train the qubit QNN (qnn help for options)
 qnn text [file]      train/test the character QNN language model
 llm train [file] [steps] [dModel] [layers]   train a tiny char-level GPT
-                                         use 'tanakh' as the file for the full WLC text (2.66M chars)
-llm sample [prompt] [n] [temperature]         generate from the last trained model
+                                          use 'tanakh' as the file for the full WLC text (2.66M chars)
+  llm sample [prompt] [n] [temperature]         generate from the last trained model
+  hybrid train [file] [steps] [dModel] [layers] [quantum|classical]
+                                     train with the quantum or classical token embedding
+  hybrid sample [prompt] [n] [temperature]         generate from the last hybrid model
 kill <pid>           terminate a process
 mem / free           OS memory
 df                   filesystem usage
@@ -1143,7 +1147,7 @@ class Shell {
     } catch (err) {
       return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
     }
-    if (out && (out.__qnnAsync || out.__llmAsync)) return [];
+    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync)) return [];
     if (redirectPath) {
       const text = out.map((l) => l.text).join('\n') + (out.length ? '\n' : '');
       writeFile(redirectPath, text, append);
@@ -1184,6 +1188,7 @@ const HELP = {
   vnc: 'open a VNC viewer: vnc [host] [port] (default 127.0.0.1:5900)',
   qnn: 'train a QNN from the shell: qnn train [dataset] [layers] [samples] [lr] [restarts] or qnn text [file] [ctx] [qubits] [layers] [steps] [restarts] (qnn open | qnn help)',
   llm: 'train/sample a tiny GPT from the shell: llm train [file] [steps] [dModel] [layers] | llm sample [prompt] [n] | llm help',
+  hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|classical] | hybrid sample [prompt] [n] | hybrid help',
   qsim: 'run one scheduler tick and show the qsim branch table',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
@@ -1485,6 +1490,13 @@ Object.assign(OS.commands, {
     const p = normalizePath(pathToken, sh.cwd);
     const exists = !!OS.fs.files[p] || OS.fs.dirs.includes(p);
     if (!exists) return [L(`qminsky: ls: cannot access '${p}': no such file or directory`, 'err')];
+    if (OS.fs.files[p]) {
+      const meta = OS.fs.files[p];
+      const name = p.split('/').pop();
+      if (!long) return [L(name)];
+      return [L('TYPE  SIZE  MODIFIED  NAME'),
+        L(`-      ${fmtBytes(String(meta.content || '').length).padEnd(8)} ${(meta.updated ? new Date(meta.updated).toLocaleString() : '').padEnd(24)} ${name}`)];
+    }
     const entries = listDir(p);
     if (!entries.length) return [L(`${p} (empty)`, 'dim')];
     const out = [];
@@ -2044,6 +2056,18 @@ function llmUsage() {
   ];
 }
 
+function hybridUsage() {
+  return [
+    L('hybrid — train/sample the tiny GPT with a quantum or classical token embedding', 'ok'),
+    L('  hybrid train [file] [steps] [dModel] [layers] [quantum|classical]', 'dim'),
+    L('  omit the file for the built-in demo corpus, or use tanakh (WLC, 2.66M chars)', 'dim'),
+    L('  steps 10-2000 (default 300); dModel 16-128 (default 64); layers 1-6 (default 4)', 'dim'),
+    L('  embedding defaults to quantum; use classical for the matched control', 'dim'),
+    L('  hybrid sample [prompt] [n] [temperature]   generate from the last hybrid model', 'dim'),
+    L('  hybrid train > /hybrid_report.txt   redirect the report', 'dim'),
+  ];
+}
+
 function llmTrainAsync(args, sh, redirectPath, append) {
   let start = 0;
   let path = null;
@@ -2081,16 +2105,17 @@ function llmTrainAsync(args, sh, redirectPath, append) {
   }
   else if (path) { try { corpus = readFile(path); } catch (err) { return [L(`llm: cannot read ${path}`, 'err')]; } }
   else corpus = LLMCore.demoCorpus();
-  const block = 32;
+  const maxBlock = 32;
   let prepared;
-  try { prepared = LLMCore.prepare(corpus, block, 0.9); }
+  try { prepared = LLMCore.prepareAdaptive(corpus, maxBlock, 0.9); }
   catch (err) { return [L(`llm train: ${err.message}`, 'err')]; }
+  if (prepared.block !== maxBlock) sh.printLine(`note: corpus too short, using block ${prepared.block}`, 'dim');
   if (prepared.val.tokens.length > 40000) {
     // Cap the eval set so a large corpus doesn't make every validation
     // pass minutes long; the training set stays full.
     prepared.val = Object.assign({}, prepared.val, { tokens: prepared.val.tokens.slice(0, 40000) });
   }
-  const cfg = { vocab: prepared.vocabSize, block, dModel: vals.dModel, heads: 8, layers: vals.layers };
+  const cfg = { vocab: prepared.vocabSize, block: prepared.block, dModel: vals.dModel, heads: 8, layers: vals.layers };
   if (cfg.dModel % cfg.heads !== 0) return [L(`llm train: dModel ${vals.dModel} not divisible by 8 heads`, 'err')];
   const trainer = LLMCore.createTrainer(prepared, cfg, { lr, batch: 8, seed: 1 });
   OS.llmTrainer = trainer;
@@ -2099,7 +2124,7 @@ function llmTrainAsync(args, sh, redirectPath, append) {
   const emit = (text, cls) => { lines.push({ text: String(text), cls: cls || 'out' }); sh.printLine(text, cls || 'out'); };
   const started = performance.now();
   const before = trainer.evaluate(prepared.val);
-  emit(`llm train: vocab ${prepared.vocabSize} block ${block} dModel ${vals.dModel} heads 8 layers ${vals.layers} params ${LLMCore.countParams(cfg)}`, 'dim');
+  emit(`llm train: vocab ${prepared.vocabSize} block ${prepared.block} dModel ${vals.dModel} heads 8 layers ${vals.layers} params ${LLMCore.countParams(cfg)}`, 'dim');
   emit(`val loss before ${before.loss.toFixed(4)}`, 'dim');
   let step = 0;
   let paused = false;
@@ -2127,10 +2152,10 @@ function llmTrainAsync(args, sh, redirectPath, append) {
       return;
     }
     const after = trainer.evaluate(prepared.val);
-    const gen = trainer.generate('QMin', 40, { temperature: 0.8, topK: 10, seed: 1 });
+    const gen = hybridGenerateWithFallback(trainer, 'QMin', 40, { temperature: 0.8, topK: 10, seed: 1 }, OS.llmPrepared);
     emit(`val loss after ${after.loss.toFixed(4)} (ppl ${after.ppl.toFixed(2)})`, 'ok');
     emit(`trained ${step} steps in ${Math.round(performance.now() - started)} ms`, 'dim');
-    emit(`sample: ${JSON.stringify(gen)}`, 'out');
+    emit(`sample: ${JSON.stringify(gen.text)}`, 'out');
     if (redirectPath) {
       writeFile(redirectPath, lines.map((l) => l.text).join('\n') + '\n', append);
       emit(`[wrote ${redirectPath}]`, 'ok');
@@ -2140,6 +2165,142 @@ function llmTrainAsync(args, sh, redirectPath, append) {
   return { __llmAsync: true };
 }
 
+function hybridTrainAsync(args, sh, redirectPath, append) {
+  let start = 0;
+  let path = null;
+  if (args[0] === 'demo') { start = 1; path = null; }
+  else if (args[0] === 'tanakh') { start = 1; path = 'tanakh'; }
+  else if (args.length && !/^\d+$/.test(args[0])) {
+    path = args[0]; start = 1;
+    let exists = true;
+    try { exists = readFile(path) !== null; } catch (err) { exists = false; }
+    if (!exists) return [L(`hybrid: no such file: ${path}`, 'err')];
+  }
+  const spec = [['steps', 300, 10, 2000], ['dModel', 64, 16, 128], ['layers', 4, 1, 6]];
+  const vals = { steps: 300, dModel: 64, layers: 4 };
+  let ni = start;
+  for (const [name, _def, min, max] of spec) {
+    if (ni >= args.length) break;
+    const v = Number(args[ni]);
+    if (!Number.isInteger(v) || v < min || v > max) return [L(`hybrid train: unexpected argument '${args[ni]}' (try hybrid help)`, 'err')];
+    vals[name] = v; ni++;
+  }
+  let mode = 'quantum';
+  if (ni < args.length) {
+    const m = args[ni].toLowerCase();
+    if (m !== 'quantum' && m !== 'classical') return [L(`hybrid train: embedding must be 'quantum' or 'classical', got '${args[ni]}' (try hybrid help)`, 'err')];
+    mode = m; ni++;
+  }
+  if (ni !== args.length) return [L(`hybrid train: unexpected argument '${args[ni]}' (try hybrid help)`, 'err')];
+  let lr = 0.01;
+  if (path === 'tanakh') lr = 0.1;
+  let corpus;
+  if (path === 'tanakh') {
+    if (!OS.llmTanakh) return [L('hybrid train tanakh: corpus still loading, retry in a moment', 'err')];
+    corpus = OS.llmTanakh;
+  }
+  else if (path) { try { corpus = readFile(path); } catch (err) { return [L(`hybrid: cannot read ${path}`, 'err')]; } }
+  else corpus = LLMCore.demoCorpus();
+  const maxBlock = 32;
+  let prepared;
+  try { prepared = LLMCore.prepareAdaptive(corpus, maxBlock, 0.9); }
+  catch (err) { return [L(`hybrid train: ${err.message}`, 'err')]; }
+  if (prepared.block !== maxBlock) sh.printLine(`note: corpus too short, using block ${prepared.block}`, 'dim');
+  if (prepared.val.tokens.length > 40000) {
+    prepared.val = Object.assign({}, prepared.val, { tokens: prepared.val.tokens.slice(0, 40000) });
+  }
+  const cfg = { vocab: prepared.vocabSize, block: prepared.block, dModel: vals.dModel, heads: 8, layers: vals.layers, embedMode: mode, qDim: 3 };
+  if (cfg.dModel % cfg.heads !== 0) return [L(`hybrid train: dModel ${vals.dModel} not divisible by 8 heads`, 'err')];
+  const trainer = LLMCore.createTrainer(prepared, cfg, { lr, batch: 8, seed: 1 });
+  OS.hybridTrainer = trainer;
+  OS.hybridPrepared = prepared;
+  const lines = [];
+  const emit = (text, cls) => { lines.push({ text: String(text), cls: cls || 'out' }); sh.printLine(text, cls || 'out'); };
+  const started = performance.now();
+  const before = trainer.evaluate(prepared.val);
+  emit(`hybrid train: vocab ${prepared.vocabSize} block ${prepared.block} dModel ${vals.dModel} heads 8 layers ${vals.layers} embedding ${mode} params ${LLMCore.countParams(cfg)}`, 'dim');
+  emit(`val loss before ${before.loss.toFixed(4)}`, 'dim');
+  let step = 0;
+  let paused = false;
+  let lastLoss = NaN;
+  let nextReport = 100;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    paused = true;
+    emit('note: this tab is hidden, so browser timer throttling would stall training; it starts when the tab is visible', 'dim');
+  }
+  const chunk = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      if (!paused) { paused = true; emit('paused: tab hidden — training resumes when this tab is visible', 'dim'); }
+      setTimeout(chunk, 1000);
+      return;
+    }
+    if (paused) { paused = false; emit('resumed', 'dim'); }
+    const t0 = performance.now();
+    while (step < vals.steps && performance.now() - t0 < 100) { lastLoss = trainer.step(); step++; }
+    if (step < vals.steps) {
+      while (nextReport <= step && nextReport < vals.steps) {
+        emit(`step ${nextReport}/${vals.steps} · loss ${lastLoss.toFixed(4)} · ${Math.round(performance.now() - started)} ms`, 'dim');
+        nextReport += 100;
+      }
+      setTimeout(chunk, 0);
+      return;
+    }
+    const after = trainer.evaluate(prepared.val);
+    const sample = hybridGenerateWithFallback(trainer, 'QMin', 40, { temperature: 0.8, topK: 10, seed: 1 });
+    emit(`val loss after ${after.loss.toFixed(4)} (ppl ${after.ppl.toFixed(2)})`, 'ok');
+    emit(`trained ${step} steps in ${Math.round(performance.now() - started)} ms`, 'dim');
+    emit(`sample: ${JSON.stringify(sample.text)}`, 'out');
+    if (redirectPath) {
+      writeFile(redirectPath, lines.map((l) => l.text).join('\n') + '\n', append);
+      emit(`[wrote ${redirectPath}]`, 'ok');
+    }
+  };
+  chunk();
+  return { __hybridAsync: true };
+}
+
+function hybridGenerateWithFallback(trainer, prompt, n, opts, prepared) {
+  try { return { text: trainer.generate(prompt, n, opts), used: prompt }; }
+  catch (err) {
+    const fallbacks = ['the'];
+    const prep = prepared || OS.hybridPrepared;
+    if (prep && prep.train && prep.train.tokens.length) {
+      try { fallbacks.push(prep.tokenizer.decode([prep.train.tokens[0]])); } catch (e) {}
+    }
+    let last = err;
+    for (const p of fallbacks) {
+      if (!p) continue;
+      try { return { text: trainer.generate(p, n, opts), used: p }; }
+      catch (e) { last = e; }
+    }
+    throw last;
+  }
+}
+
+function hybridSampleCommand(args, sh, redirectPath, append) {
+  if (!OS.hybridTrainer) return [L('hybrid: no model yet — run "hybrid train" first', 'err')];
+  const prompt = args[0] || 'QMin';
+  const n = parseInt(args[1] || '40', 10);
+  const temperature = parseFloat(args[2] || '0.8');
+  if (!Number.isFinite(n) || n < 1 || n > 500) return [L('hybrid sample: n must be 1-500', 'err')];
+  if (!(temperature >= 0 && temperature <= 2)) return [L('hybrid sample: temperature must be 0-2', 'err')];
+  let result;
+  try { result = hybridGenerateWithFallback(OS.hybridTrainer, prompt, n, { temperature, topK: 10, seed: 1 }); }
+  catch (err) { return [L(`hybrid sample: ${err.message}`, 'err')]; }
+  if (result.used !== prompt) sh.printLine(`note: prompt not in vocabulary, using "${result.used}"`, 'dim');
+  const lines = [L(`${result.used} -> ${JSON.stringify(result.text)}`, 'out')];
+  if (redirectPath) { writeFile(redirectPath, result.text + '\n', append); return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }]; }
+  return lines;
+}
+
+function hybridCommand(tokens, sh, redirectPath, append) {
+  const args = tokens.slice(1);
+  if (!args.length || args[0] === 'help') return hybridUsage();
+  if (args[0] === 'train') return hybridTrainAsync(args.slice(1), sh, redirectPath, append);
+  if (args[0] === 'sample') return hybridSampleCommand(args.slice(1), sh, redirectPath, append);
+  return [L(`hybrid: unknown '${args[0]}' (try hybrid help)`, 'err')];
+}
+
 function llmSampleCommand(args, sh, redirectPath, append) {
   if (!OS.llmTrainer) return [L('llm: no model yet — run "llm train" first', 'err')];
   const prompt = args[0] || 'QMin';
@@ -2147,11 +2308,12 @@ function llmSampleCommand(args, sh, redirectPath, append) {
   const temperature = parseFloat(args[2] || '0.8');
   if (!Number.isFinite(n) || n < 1 || n > 500) return [L('llm sample: n must be 1-500', 'err')];
   if (!(temperature >= 0 && temperature <= 2)) return [L('llm sample: temperature must be 0-2', 'err')];
-  let gen;
-  try { gen = OS.llmTrainer.generate(prompt, n, { temperature, topK: 10, seed: 1 }); }
+  let result;
+  try { result = hybridGenerateWithFallback(OS.llmTrainer, prompt, n, { temperature, topK: 10, seed: 1 }, OS.llmPrepared); }
   catch (err) { return [L(`llm sample: ${err.message}`, 'err')]; }
-  const lines = [L(`${prompt} -> ${JSON.stringify(gen)}`, 'out')];
-  if (redirectPath) { writeFile(redirectPath, gen + '\n', append); return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }]; }
+  if (result.used !== prompt) sh.printLine(`note: prompt not in vocabulary, using "${result.used}"`, 'dim');
+  const lines = [L(`${result.used} -> ${JSON.stringify(result.text)}`, 'out')];
+  if (redirectPath) { writeFile(redirectPath, result.text + '\n', append); return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }]; }
   return lines;
 }
 
@@ -2166,6 +2328,7 @@ function llmCommand(tokens, sh, redirectPath, append) {
 Object.assign(OS.commands, {
   qnn: (tokens, sh, redirectPath, append) => qnnCommand(tokens, sh, redirectPath, append),
   llm: (tokens, sh, redirectPath, append) => llmCommand(tokens, sh, redirectPath, append),
+  hybrid: (tokens, sh, redirectPath, append) => hybridCommand(tokens, sh, redirectPath, append),
   vnc: (tokens, sh, redirectPath, append) => {
     const host = tokens[1] || '127.0.0.1';
     const port = tokens[2] || '5900';
@@ -2334,6 +2497,303 @@ function makeBrowserApp(opts = {}) {
     return st;
   };
 
+  // The wasm DOM transcript is a flat preorder stream of NODE/ATTR/TEXT
+  // lines.  The number on NODE and ATTR is the element depth (0 = root), and
+  // the number on TEXT is depth + 1, i.e. the parent element.  Build the tree
+  // with a depth-indexed stack so sibling elements (which reuse their depth)
+  // stay distinct.
+  const parseDom = (dom) => {
+    const images = [];
+    const forms = [];
+    let currentForm = null;
+    let currentSelect = null;
+    const stack = []; // stack[depth] = node
+    const nodes = [];
+    for (const line of String(dom || '').split('\n')) {
+      if (line.startsWith('NODE ')) {
+        const p = line.split(' ');
+        const depth = Number(p[1]);
+        const tag = String(p[2] || '').toLowerCase();
+        while (stack.length > depth - 1) stack.pop();
+        const node = { id: nodes.length, tag, attrs: {}, text: '', options: [], children: [] };
+        nodes.push(node);
+        if (depth > 0 && stack[depth - 1]) stack[depth - 1].children.push(node);
+        stack[depth] = node;
+        if (tag === 'form') {
+          currentForm = { attrs: node.attrs, controls: [], labels: [] };
+          forms.push(currentForm);
+        } else if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {
+          if (currentForm) currentForm.controls.push(node);
+          currentSelect = tag === 'select' ? node : null;
+        } else if (tag === 'option') {
+          if (currentSelect) currentSelect.options.push(node);
+        } else if (tag === 'optgroup') {
+          // options inside an optgroup still belong to the enclosing select
+        } else {
+          currentSelect = null;
+        }
+        if (tag === 'label' && currentForm) currentForm.labels.push(node);
+        if (tag === 'img') images.push({ attrs: node.attrs, alt: node.attrs.alt || '', src: node.attrs.src || '' });
+      } else if (line.startsWith('ATTR ')) {
+        const p = line.split(' ');
+        const node = stack[Number(p[1])];
+        if (node) node.attrs[p[2]] = p.slice(3).join(' ');
+      } else if (line.startsWith('TEXT ')) {
+        const p = line.split(' ');
+        const node = stack[Number(p[1]) - 1];
+        if (node) node.text += (node.text ? ' ' : '') + p.slice(2).join(' ');
+      }
+    }
+    for (const f of forms) {
+      for (const c of f.controls) {
+        c.labelText = '';
+        const id = c.attrs.id;
+        if (id) {
+          const lab = f.labels.find((l) => l.attrs.for === id);
+          if (lab) c.labelText = (lab.text || '').trim();
+        }
+        if (!c.labelText) {
+          c.labelText = c.attrs['aria-label'] || c.attrs.name || String(c.attrs.type || c.tag);
+        }
+      }
+    }
+    return { images, forms };
+  };
+
+  const renderControl = (c, form) => {
+    const a = c.attrs;
+    const id = a.id || '';
+    const labelText = c.labelText || String(a.type || c.tag || 'control');
+    const label = () => {
+      const l = document.createElement('label');
+      l.textContent = labelText;
+      if (id) l.htmlFor = id;
+      return l;
+    };
+    const wrap = (control) => {
+      if (id) control.id = id;
+      const row = document.createElement('div');
+      row.style.margin = '8px 0';
+      row.appendChild(label());
+      row.appendChild(control);
+      return row;
+    };
+    if (c.tag === 'input') {
+      const type = String(a.type || 'text').toLowerCase();
+      if (type === 'hidden') {
+        const inp = document.createElement('input');
+        inp.type = 'hidden';
+        if (a.name) inp.name = a.name;
+        if (a.value !== undefined) inp.value = a.value;
+        if (id) inp.id = id;
+        return inp;
+      }
+      if (type === 'file') {
+        form.__hasFile = true;
+        const inp = document.createElement('input');
+        inp.type = 'file';
+        if (a.name) inp.name = a.name;
+        if (id) inp.id = id;
+        const row = document.createElement('div');
+        row.style.margin = '8px 0';
+        row.appendChild(label());
+        row.appendChild(inp);
+        const note = document.createElement('span');
+        note.className = 'dim';
+        note.style.fontSize = '12px';
+        note.textContent = ' (file uploads are not supported by this app)';
+        row.appendChild(note);
+        return row;
+      }
+      if (type === 'checkbox' || type === 'radio') {
+        const inp = document.createElement('input');
+        inp.type = type;
+        if (a.name) inp.name = a.name;
+        inp.value = a.value !== undefined ? a.value : 'on';
+        if (a.checked !== undefined) inp.checked = true;
+        if (a.disabled !== undefined) inp.disabled = true;
+        if (id) inp.id = id;
+        const l = document.createElement('label');
+        l.textContent = labelText;
+        if (id) l.htmlFor = id;
+        const row = document.createElement('div');
+        row.style.margin = '4px 0';
+        row.appendChild(inp);
+        row.appendChild(l);
+        return row;
+      }
+      const inp = document.createElement('input');
+      const isButton = type === 'submit' || type === 'button' || type === 'reset';
+      inp.type = isButton ? type : 'text';
+      if (a.name) inp.name = a.name;
+      if (isButton) {
+        inp.value = a.value !== undefined ? a.value : labelText;
+        return inp;
+      }
+      if (a.value !== undefined) inp.value = a.value;
+      if (a.placeholder !== undefined) inp.placeholder = a.placeholder;
+      if (a.disabled !== undefined) inp.disabled = true;
+      if (a.readonly !== undefined) inp.readOnly = true;
+      return wrap(inp);
+    }
+    if (c.tag === 'textarea') {
+      const ta = document.createElement('textarea');
+      if (a.name) ta.name = a.name;
+      ta.value = c.text || '';
+      if (a.disabled !== undefined) ta.disabled = true;
+      if (a.readonly !== undefined) ta.readOnly = true;
+      return wrap(ta);
+    }
+    if (c.tag === 'select') {
+      const sel = document.createElement('select');
+      if (a.name) sel.name = a.name;
+      if (id) sel.id = id;
+      if (a.multiple !== undefined) sel.multiple = true;
+      const opts = c.options && c.options.length ? c.options : [];
+      if (!opts.length) {
+        const o = document.createElement('option');
+        o.textContent = labelText;
+        sel.appendChild(o);
+      }
+      for (const o of opts) {
+        const op = document.createElement('option');
+        op.value = o.attrs.value !== undefined ? o.attrs.value : (o.text || '');
+        op.textContent = o.text || op.value;
+        if (o.attrs.selected !== undefined) op.selected = true;
+        sel.appendChild(op);
+      }
+      if (a.disabled !== undefined) sel.disabled = true;
+      return wrap(sel);
+    }
+    if (c.tag === 'button') {
+      const b = document.createElement('button');
+      const type = String(a.type || 'submit').toLowerCase();
+      b.type = type === 'submit' || type === 'reset' || type === 'button' ? type : 'submit';
+      if (a.name) b.name = a.name;
+      if (a.value !== undefined) b.value = a.value;
+      b.textContent = c.text || a.value || labelText;
+      if (a.disabled !== undefined) b.disabled = true;
+      return b;
+    }
+    return null;
+  };
+
+  const renderImages = (images, url) => {
+    if (!images.length) return;
+    const h2 = document.createElement('h2');
+    h2.style.fontSize = '14px';
+    h2.style.margin = '18px 0 8px';
+    h2.textContent = `Images (${images.length})`;
+    bodyEl.appendChild(h2);
+    for (const im of images) {
+      const fig = document.createElement('figure');
+      fig.style.margin = '12px 0';
+      const img = document.createElement('img');
+      img.alt = im.alt || 'image';
+      img.style.maxWidth = '100%';
+      img.style.height = 'auto';
+      let abs = im.src;
+      if (/^data:/i.test(abs) || /^blob:/i.test(abs)) {
+        img.src = abs;
+      } else {
+        abs = resolve(abs, url) || abs;
+        img.src = /^https?:/i.test(abs) ? '/img?url=' + encodeURIComponent(abs) : abs;
+      }
+      img.addEventListener('error', () => {
+        const ph = document.createElement('div');
+        ph.className = 'dim';
+        ph.style.padding = '12px';
+        ph.style.border = '1px dashed var(--line)';
+        ph.textContent = `Image unavailable: ${abs}`;
+        img.replaceWith(ph);
+      });
+      fig.appendChild(img);
+      const cap = document.createElement('figcaption');
+      cap.className = 'dim';
+      cap.style.fontSize = '12px';
+      cap.textContent = im.alt ? `${im.alt} — ${abs}` : abs;
+      fig.appendChild(cap);
+      bodyEl.appendChild(fig);
+    }
+  };
+
+  const submitForm = async (form, f, method, enctype) => {
+    if (form.__hasFile || enctype === 'multipart/form-data') {
+      statusEl.textContent = 'browser: file/multipart uploads are not supported by this app';
+      return;
+    }
+    const fd = new FormData(form);
+    const qs = new URLSearchParams();
+    for (const [k, v] of fd.entries()) {
+      if (typeof v === 'string') qs.append(k, v);
+    }
+    const action = form.action || current;
+    const t0 = performance.now();
+    statusEl.textContent = `${method === 'post' ? 'POST' : 'GET'} ${action} …`;
+    if (method === 'post') {
+      try {
+        const res = await SvlBrowser.runFetch(action, {
+          method: 'POST',
+          body: qs.toString(),
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        });
+        if (mine !== token) return;
+        const ms = Math.round(performance.now() - t0);
+        const st = parseTranscript(res.output);
+        if (res.rc !== 0) {
+          statusEl.textContent = `browser: engine failed (rc ${res.rc})`;
+          return;
+        }
+        commitResponse(res, action, ms, `POST ${st.status} · ${ms} ms`, true);
+      } catch (err) {
+        if (mine !== token) return;
+        statusEl.textContent = 'browser: request failed';
+        bodyEl.innerHTML = '';
+        const p = document.createElement('p');
+        p.className = 'dim';
+        p.textContent = `browser: ${err && err.message ? err.message : err}`;
+        bodyEl.appendChild(p);
+      }
+    } else {
+      const qsStr = qs.toString();
+      const target = qsStr ? action + (action.includes('?') ? '&' : '?') + qsStr : action;
+      navigate(target, true);
+    }
+  };
+
+  const renderForms = (forms, url) => {
+    if (!forms.length) return;
+    const h2 = document.createElement('h2');
+    h2.style.fontSize = '14px';
+    h2.style.margin = '18px 0 8px';
+    h2.textContent = `Forms (${forms.length})`;
+    bodyEl.appendChild(h2);
+    for (const f of forms) {
+      const fs = document.createElement('fieldset');
+      fs.style.margin = '14px 0';
+      fs.style.padding = '10px 12px';
+      const legend = document.createElement('legend');
+      legend.textContent = `${f.attrs.name || 'Form'} · ${String(f.attrs.method || 'get').toUpperCase()} ${f.attrs.action || ''}`;
+      fs.appendChild(legend);
+      const method = String(f.attrs.method || 'get').toLowerCase();
+      const enctype = String(f.attrs.enctype || 'application/x-www-form-urlencoded').toLowerCase();
+      const form = document.createElement('form');
+      form.action = resolve(f.attrs.action || '', url) || url;
+      form.method = method === 'post' ? 'post' : 'get';
+      form.enctype = enctype;
+      form.addEventListener('submit', (e) => {
+        e.preventDefault();
+        submitForm(form, f, method, enctype);
+      });
+      for (const c of f.controls) {
+        const el = renderControl(c, form);
+        if (el) form.appendChild(el);
+      }
+      fs.appendChild(form);
+      bodyEl.appendChild(fs);
+    }
+  };
+
   const showStart = () => {
     bodyEl.innerHTML = '';
     const h = document.createElement('h1');
@@ -2357,8 +2817,41 @@ function makeBrowserApp(opts = {}) {
     bodyEl.appendChild(row);
   };
 
-  const render = (st, url, ms) => {
+  const commitResponse = (res, url, ms, banner, add) => {
+    if (res.rc !== 0) {
+      statusEl.textContent = `browser: engine failed (rc ${res.rc})`;
+      bodyEl.innerHTML = '';
+      const p = document.createElement('p');
+      p.className = 'dim';
+      p.textContent = `browser: engine returned rc ${res.rc}`;
+      bodyEl.appendChild(p);
+      return false;
+    }
+    const st = parseTranscript(res.output);
+    const media = parseDom(res.dom || '');
+    window.__lastMedia = { domLen: (res.dom || '').length, images: media.images.length, forms: media.forms.length };
+    if (add) {
+      if (hindex >= 0 && history[hindex] === url) history[hindex] = url;
+      else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
+    }
+    current = url;
+    render(st, url, ms, media, banner);
+    statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
+    return true;
+  };
+
+  const render = (st, url, ms, media, banner) => {
+    media = media || { images: [], forms: [] };
     bodyEl.innerHTML = '';
+    if (banner) {
+      const b = document.createElement('div');
+      b.className = 'dim';
+      b.style.margin = '0 0 10px';
+      b.style.padding = '6px 8px';
+      b.style.border = '1px solid var(--line)';
+      b.textContent = banner;
+      bodyEl.appendChild(b);
+    }
     if (st.title) {
       const h = document.createElement('h1');
       h.style.fontSize = '20px';
@@ -2370,7 +2863,7 @@ function makeBrowserApp(opts = {}) {
     meta.className = 'dim';
     meta.style.fontSize = '12px';
     meta.style.margin = '0 0 12px';
-    meta.textContent = `HTTP ${st.status} · ${ms} ms · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
+    meta.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
     bodyEl.appendChild(meta);
     if (st.text) {
       const p = document.createElement('p');
@@ -2379,6 +2872,8 @@ function makeBrowserApp(opts = {}) {
       p.textContent = st.text;
       bodyEl.appendChild(p);
     }
+    renderImages(media.images, url);
+    renderForms(media.forms, url);
     if (st.links.length) {
       const h2 = document.createElement('h2');
       h2.style.fontSize = '14px';
@@ -2423,23 +2918,7 @@ function makeBrowserApp(opts = {}) {
       const res = await SvlBrowser.runFetch(url);
       if (mine !== token) return;
       const ms = Math.round(performance.now() - t0);
-      if (res.rc !== 0) {
-        statusEl.textContent = `browser: engine failed (rc ${res.rc})`;
-        bodyEl.innerHTML = '';
-        const p = document.createElement('p');
-        p.className = 'dim';
-        p.textContent = `browser: engine returned rc ${res.rc}`;
-        bodyEl.appendChild(p);
-        return;
-      }
-      const st = parseTranscript(res.output);
-      if (add) {
-        if (hindex >= 0 && history[hindex] === url) history[hindex] = url;
-        else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
-      }
-      current = url;
-      render(st, url, ms);
-      statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
+      commitResponse(res, url, ms, null, true);
     } catch (err) {
       if (mine !== token) return;
       statusEl.textContent = 'browser: request failed';
