@@ -2514,7 +2514,10 @@ function makeBrowserApp(opts = {}) {
         const p = line.split(' ');
         const depth = Number(p[1]);
         const tag = String(p[2] || '').toLowerCase();
-        while (stack.length > depth - 1) stack.pop();
+        // depth 0 is the root; never pop past the stack root (popping at
+        // depth 0 would loop forever because 0 > -1 stays true).
+        const parentDepth = Math.max(0, depth - 1);
+        while (stack.length > parentDepth) stack.pop();
         const node = { id: nodes.length, tag, attrs: {}, text: '', options: [], children: [] };
         nodes.push(node);
         if (depth > 0 && stack[depth - 1]) stack[depth - 1].children.push(node);
@@ -2543,6 +2546,12 @@ function makeBrowserApp(opts = {}) {
         const node = stack[Number(p[1]) - 1];
         if (node) node.text += (node.text ? ' ' : '') + p.slice(2).join(' ');
       }
+    }
+    // Image entries are created at NODE time, before ATTR lines populate
+    // the node; fill alt/src after the stream is complete.
+    for (const im of images) {
+      im.alt = im.attrs.alt || '';
+      im.src = im.attrs.src || '';
     }
     for (const f of forms) {
       for (const c of f.controls) {
@@ -2718,6 +2727,7 @@ function makeBrowserApp(opts = {}) {
   };
 
   const submitForm = async (form, f, method, enctype) => {
+    const mine = token;
     if (form.__hasFile || enctype === 'multipart/form-data') {
       statusEl.textContent = 'browser: file/multipart uploads are not supported by this app';
       return;
