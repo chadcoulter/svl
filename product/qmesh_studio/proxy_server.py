@@ -315,34 +315,64 @@ class ProxyHandler(SimpleHTTPRequestHandler):
     """Static files for the site, plus /proxy?url=<absolute http(s) url>."""
 
     def do_GET(self):  # noqa: N802 (http.server naming)
-        if self.path.split("?", 1)[0] == "/proxy":
-            self._proxy()
+        path = self.path.split("?", 1)[0]
+        if path == "/proxy":
+            self._proxy("GET")
+            return
+        if path == "/img":
+            self._img()
             return
         super().do_GET()
 
-    def do_HEAD(self):  # noqa: N802
+    def do_POST(self):  # noqa: N802
         if self.path.split("?", 1)[0] == "/proxy":
-            self._proxy(head_only=True)
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            ctype = self.headers.get("Content-Type")
+            extra = {"Content-Type": ctype} if ctype else None
+            self._proxy("POST", body, extra)
+            return
+        self.send_error(405, "Method Not Allowed")
+
+    def do_HEAD(self):  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        if path == "/proxy":
+            self._proxy("GET", head_only=True)
+            return
+        if path == "/img":
+            self._img(head_only=True)
             return
         super().do_HEAD()
 
-    def _proxy(self, head_only: bool = False) -> None:
+    def _target(self):
         qs = parse_qs(urlsplit(self.path).query)
         target = (qs.get("url") or [""])[0]
         if not target:
             self._fail(400, "missing url parameter")
-            return
+            return None
         if not target.lower().startswith(("http://", "https://")):
             self._fail(400, "url must start with http:// or https://")
-            return
+            return None
+        try:
+            urlsplit(target).port
+        except ValueError:
+            self._fail(400, "bad port in url")
+            return None
+        return target
+
+    def _fetch(self, target, method="GET", body=None, extra_headers=None):
+        """Open a connection to target and return (status, reason, headers, body).
+
+        The body is dechunked/decompressed-by-http.client as appropriate; the
+        caller decides how to frame it for the engine or the <img> element.
+        """
         u = urlsplit(target)
         scheme = u.scheme.lower()
         host = u.hostname or ""
         try:
             port = u.port or (443 if scheme == "https" else 80)
         except ValueError:
-            self._fail(400, "bad port in url")
-            return
+            raise ValueError("bad port in url")
         path = u.path or "/"
         if u.query:
             path += "?" + u.query
@@ -353,26 +383,46 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             "Connection": "close",
             "User-Agent": "qminsky-os-svl-fetch/1.0",
         }
-        try:
-            if scheme == "https":
-                conn = http.client.HTTPSConnection(host, port, timeout=15)
-            else:
-                conn = http.client.HTTPConnection(host, port, timeout=15)
-            conn.request("GET", path, headers=headers)
-            resp = conn.getresponse()
-            body = resp.read()
-            raw = bytearray(f"HTTP/1.1 {resp.status} {resp.reason}\r\n".encode())
-            for k, v in resp.getheaders():
-                if k.lower() in HOP_BY_HOP or k.lower() == "transfer-encoding":
+        if method != "GET":
+            headers["Content-Length"] = str(len(body or b""))
+        if extra_headers:
+            for k, v in extra_headers.items():
+                if k.lower() in ("host", "connection", "content-length", "transfer-encoding"):
                     continue
-                raw += f"{k}: {v}\r\n".encode()
-            # The body above is dechunked by http.client, so state the real
-            # length instead of forwarding a now-incorrect chunked header.
-            raw += f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
-            raw += body
+                headers[k] = v
+        if method == "POST":
+            headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=15)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=15)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            return resp.status, resp.reason, resp.getheaders(), resp_body
+        finally:
+            conn.close()
+
+    def _proxy(self, method="GET", body=None, extra_headers=None, head_only: bool = False) -> None:
+        target = self._target()
+        if target is None:
+            return
+        try:
+            status, reason, headers, resp_body = self._fetch(target, method, body, extra_headers)
         except Exception as exc:  # DNS, refused, TLS, timeout
             self._fail(502, f"proxy error: {exc}")
             return
+        # Rebuild a raw HTTP response for the wasm adapter.  Drop hop-by-hop
+        # and transfer-encoding, and state the real (dechunked) length.
+        raw = bytearray(f"HTTP/1.1 {status} {reason}\r\n".encode())
+        for k, v in headers:
+            lk = k.lower()
+            if lk in HOP_BY_HOP or lk in ("transfer-encoding", "content-length"):
+                continue
+            raw += f"{k}: {v}\r\n".encode()
+        raw += f"Content-Length: {len(resp_body)}\r\nConnection: close\r\n\r\n".encode()
+        raw += resp_body
         data = bytes(raw)
         if head_only:
             self.send_response(200)
@@ -387,6 +437,30 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+
+    def _img(self, head_only: bool = False) -> None:
+        """Proxy an image resource so the OS <img> element can fetch bytes
+        directly (not through the wasm text transcript)."""
+        target = self._target()
+        if target is None:
+            return
+        try:
+            status, reason, headers, resp_body = self._fetch(target)
+        except Exception as exc:
+            self._fail(502, f"proxy error: {exc}")
+            return
+        ctype = "application/octet-stream"
+        for k, v in headers:
+            if k.lower() == "content-type":
+                ctype = v
+                break
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if not head_only:
+            self.wfile.write(resp_body)
 
     def _fail(self, code: int, msg: str) -> None:
         data = (msg + "\n").encode()

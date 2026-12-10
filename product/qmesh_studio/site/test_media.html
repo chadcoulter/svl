@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Media + Form Test</title>
+  <style>
+    body { font: 16px/1.4 system-ui, sans-serif; margin: 24px; max-width: 720px; }
+    figure { margin: 16px 0; }
+    img { max-width: 320px; height: auto; border: 1px solid #ccc; }
+    form { margin: 18px 0; padding: 12px; border: 1px solid #999; }
+    label { display: block; margin: 6px 0; }
+  </style>
+</head>
+<body>
+  <h1>Media and form test page</h1>
+  <p>This page exists to prove the SVL browser renders remote images and form controls.</p>
+
+  <figure>
+    <img src="test.png" alt="Local red square" width="120" height="120" />
+    <figcaption>Local relative image (test.png)</figcaption>
+  </figure>
+
+  <figure>
+    <img src="https://www.google.com/images/branding/googlelogo/2x/googlelogo_color_272x92dp.png"
+         alt="Google logo" width="272" height="92" />
+    <figcaption>Remote image through /img proxy</figcaption>
+  </figure>
+
+  <form action="/test_media.html" method="get">
+    <label for="q">Query</label>
+    <input id="q" name="q" type="text" value="hello" />
+    <button type="submit">Submit GET</button>
+  </form>
+
+  <form action="http://127.0.0.1:8123/echo" method="post">
+    <label for="name">Name</label>
+    <input id="name" name="name" type="text" value="Ada" />
+    <button type="submit">Submit POST</button>
+  </form>
+</body>
+</html>

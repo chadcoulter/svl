@@ -26,7 +26,11 @@
 module web_browser {
   extern "c" func out(p: int, n: int) type int
 
-  const MAX_BODY: int = 262144
+  // Max response body in bytes; large pages (e.g. Wikipedia ~1.2 MB) must parse
+  // instead of failing split_body with rc 3.  Bodies above the cap are truncated
+  // to the first cap bytes and parsed, so oversized pages return partial content
+  // instead of rc 3 (ERR BODY).
+  const MAX_BODY: int = 4194304
   const MAX_TEXT: int = 8192
   const MAX_TITLE: int = 300
   const MAX_URL: int = 1024
@@ -172,12 +176,20 @@ module web_browser {
         if done == 0 then { size = size * 16 + d; i += 1 } else { i = eol }
       }
       if size == 0 then { return o - 1 }
-      if o + size - 1 > cap then { return -1 }
       let data_start: int = eol + 2
-      if data_start + size - 1 > end then { return -1 }
+      let avail: int = end - data_start + 1
+      if avail <= 0 then { return -1 }
+      if size > avail then { return -1 }
+      if o + size - 1 > cap then {
+        let room: int = cap - o + 1
+        if room <= 0 then { return cap }
+        let nc: int = copy_range(dst, o, src, data_start, room, end, cap)
+        if nc < 0 then { return o - 1 }
+        return cap
+      }
       let nc: int = copy_range(dst, o, src, data_start, size, end, cap)
-      if nc < 0 then { return -1 }
-      o += size
+      if nc < 0 then { return o - 1 }
+      o = nc + 1
       let after: int = data_start + size - 1
       if after + 2 > end then { return -1 }
       if src[after + 1] != 13 || src[after + 2] != 10 then { return -1 }
@@ -285,13 +297,19 @@ module web_browser {
     let clen: int = -1
     if cl_len > 0 then { clen = parse_uint(cl_val, cl_len) }
     if clen > 0 then {
-      if clen > cap then { return -3 }
+      let want: int = clen
+      if want > cap then { want = cap }
+      let avail: int = resp_len - hv + 1
+      if want > avail then { want = avail }
+      if want <= 0 then { return -4 }
+      if clen > cap then { return copy_range(body, 1, resp, hv, want, resp_len, cap) }
       if hv + clen - 1 > resp_len then { return -4 }
       return copy_range(body, 1, resp, hv, clen, resp_len, cap)
     }
     let rest: int = resp_len - hv + 1
-    if rest > cap then { return -5 }
-    return copy_range(body, 1, resp, hv, rest, resp_len, cap)
+    let want2: int = rest
+    if want2 > cap then { want2 = cap }
+    return copy_range(body, 1, resp, hv, want2, resp_len, cap)
   }
 
   // Remove <script>...</script> and <style>...</style> sections.
