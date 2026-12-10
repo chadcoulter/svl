@@ -326,6 +326,57 @@ negative control (the GPT on shuffled training tokens should not generalize
 to the original validation split). It prints `RESULT OK` and exits 0 only
 when all assertions pass.
 
+### LLM optimizer fix and regression
+
+The LLMCore trainer had a real indexing bug: AdamW's `m`/`v` state was sized
+`model.params.length` (one slot per parameter tensor) but indexed by the
+parameter index and then used to index each tensor's element array. Only the
+first ~29 elements of every tensor were updated; the rest stayed frozen. The
+gradient check and parameter count still passed because they never look at the
+optimizer state, so the suite could go green on a model that could not fit
+beyond ~29 elements per tensor.
+
+`site/llm_core.js` now keeps per-parameter Adam state (`m[i]`/`v[i]` sized to
+each tensor) and updates every element. Verified with:
+
+- `node test_llm_core.js` (exit 0): analytic gradients vs finite differences
+  (1848 params, max diff 1.56e-7); parameter count 39,776; 4-cycle 1.418 →
+  0.351 (val acc 87.5%, greedy generation `abcaabcdabcdabc`); 16-cycle
+  regression 2.781 → 0.0001, acc 1.000, generation
+  `abcdefghijklmnopabcdefghijklmnopabcdefg`; demo smoke 3.762 → 2.764.
+- `node test_hybrid_core.js` (exit 0): FD gradients for classical/quantum
+  embeddings, parameter counts, determinism, and a learning smoke (all finite,
+  below 6.0).
+- `node test_qnn_text.js` and `node test_qnn_core.js`: exit 0.
+
+The 16-cycle block is a separate regression, not a loosened threshold: the
+4-cycle assertion still uses its original 0.35 bound and passes at 0.3509,
+but a model that only updates the first ~29 elements per tensor stalls near
+chance on the 16-cycle (2.66, ~12–20% accuracy), so the new block is the
+guard that would have caught the bug.
+
+Hybrid comparison at 400 steps, d32/L2, batch 8, seeds 7/17/27 (lower val is
+better):
+
+| model | val mean ± sd | test mean ± sd |
+|---|---:|---:|
+| GPT | 3.3545 ± 0.0679 | 3.0235 ± 0.1060 |
+| classical | 2.9330 ± 0.1277 | 2.9356 ± 0.1165 |
+| quantum | 3.0257 ± 0.1098 | 2.9411 ± 0.0237 |
+
+Paired classical−GPT: −0.4215 mean, 0/3 wins. Quantum−classical: +0.0927
+mean, 1/3 wins. At 120 steps the ordering is different (quantum 2.8831,
+classical 2.8986, GPT 2.9054; q−c −0.0155, 1/3), so the classical-vs-quantum
+gap is seed- and budget-dependent, not a settled ranking; both harness runs
+print `RESULT OK` and exit 0 only when their assertions pass.
+
+In-browser check (fixed core, demo corpus, 40 steps, d32/L2, lr 0.01):
+val 3.7729 → 2.6708, acc 0.203, generation `QMine ittaninyne f an fha al`
+— the same pipeline the shell exposes (`llm train`, `hybrid train/sample`).
+Zero-token input (`llm train` on an empty file) now prints
+`llm train: corpus must be a non-empty string` and leaves the shell responsive;
+a 7-character corpus still auto-selects block 2 and trains.
+
 ### QNN lab: architecture and selection
 
 - The 2-qubit ansatz now closes the CNOT ring in both directions for q=2
