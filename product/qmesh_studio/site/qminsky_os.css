@@ -722,6 +722,11 @@ a { color: var(--cyan); }
 .qm-mini .mini-k { color: var(--dim); font-size: 9.5px; text-transform: uppercase; letter-spacing: 0.05em; }
 .qm-mini .mini-v { color: var(--text); font-family: var(--mono); font-size: 12px; margin-top: 3px; }
 .qm-mini .mini-s { color: var(--cyan); font-size: 10.5px; margin-top: 2px; }
+.qm-passes { padding: 0 10px 8px; display: grid; gap: 3px; max-height: 132px; overflow: auto; }
+.qm-pass { display: grid; grid-template-columns: 58px 1fr 1fr; gap: 6px; font-family: var(--mono); font-size: 10px; color: var(--muted); }
+.qm-pass b { color: var(--cyan); font-weight: 500; }
+.qm-pass .a { color: var(--text); }
+.qm-pass .b { color: var(--amber); }
 .qm-trace { padding: 0 10px 10px; }
 .qm-trace .trace-row {
   display: grid;

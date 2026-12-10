@@ -65,6 +65,7 @@ const OS = {
   lastRec: null,
   lastRec2: null,
   lastDual: null,
+  lastMulti: null,
   dual: false,
   fsListeners: [],
   commands: {},
@@ -89,9 +90,9 @@ const QMIN = {
   last: null,
 };
 
-// Second independent QMIN bank for dual-mode scheduling.  It has its own
-// counters, program counter, seed, and history; the two banks are advanced
-// by the same tick but do not share state.
+// Second independent QMIN bank for two-bank multi-pass scheduling. It has
+// its own counters, program counter, seed, and history; the two banks are
+// advanced by every pass but do not share state.
 const QMIN2 = {
   ctr: [0, 0, 5, 0],
   ctl: [0, 0, 2, 0],
@@ -242,33 +243,57 @@ function qminskyTick(runnable, tickId, bank = QMIN) {
   return rec;
 }
 
+// Two-bank multi-pass: chunk the runnable set into disjoint 16-candidate
+// blocks, split each block 8/8 (or the remainder), and advance both banks on
+// every chunk.  Each call still selects one process per bank, so a 128-candidate
+// tick makes 8 passes and 16 dispatches while every candidate is covered.
+function qminskyMultiPassTick(runnable, tickId) {
+  const passes = Math.max(1, Math.ceil(runnable.length / 16));
+  const recs = [];
+  const passLists = [];
+  const selectedPids = new Set();
+  const coveredPids = new Set();
+  for (let p = 0; p < passes; p++) {
+    const chunk = runnable.slice(p * 16, p * 16 + 16);
+    const split = Math.ceil(chunk.length / 2);
+    const aList = chunk.slice(0, split);
+    const bList = chunk.slice(split);
+    const subTick = tickId + p * 1000003;
+    const a = qminskyTick(aList, subTick, QMIN);
+    const b = qminskyTick(bList, subTick, QMIN2);
+    if (a) {
+      a.pass = p;
+      recs.push(a);
+      selectedPids.add(a.selectedPid);
+    }
+    if (b) {
+      b.pass = p;
+      recs.push(b);
+      selectedPids.add(b.selectedPid);
+    }
+    passLists.push({ pass: p, a: aList, b: bList, aRec: a || null, bRec: b || null });
+    for (const q of chunk) coveredPids.add(q.pid);
+  }
+  // Keep the old two-slot view pointed at the first pass for callers that
+  // still expect it; the UI and commands use lastMulti for the full batch.
+  OS.lastDual = passLists.length ? { a: passLists[0].a, b: passLists[0].b } : null;
+  OS.lastMulti = {
+    tickId,
+    passes,
+    recs,
+    passLists,
+    selectedPids: Array.from(selectedPids),
+    coveredPids: Array.from(coveredPids),
+    dispatches: recs.length,
+  };
+  OS.lastRec = recs[0] || null;
+  OS.lastRec2 = recs[1] || null;
+  return OS.lastRec;
+}
+
+// Backwards-compatible alias for the single-pass dual helper.
 function qminskyDualTick(runnable, tickId) {
-  if (!OS.dual) {
-    OS.lastRec2 = null;
-    OS.lastDual = null;
-    return qminskyTick(runnable, tickId, QMIN);
-  }
-  const n = runnable.length;
-  let aList;
-  let bList;
-  if (n <= 8) {
-    // Both banks see the same candidate set and produce independent selections.
-    aList = runnable;
-    bList = runnable;
-  } else {
-    // Beyond eight candidates, split the runnable set so each 8-qubit bank
-    // still covers its half and the dual scheduler can run one per half.
-    // Interleave by sorted priority/pid order so both banks see a mix of
-    // priorities instead of one bank getting every high-priority process.
-    aList = [];
-    bList = [];
-    for (let i = 0; i < n; i++) (i % 2 === 0 ? aList : bList).push(runnable[i]);
-  }
-  const a = qminskyTick(aList, tickId, QMIN);
-  const b = qminskyTick(bList, tickId, QMIN2);
-  OS.lastDual = { a: aList, b: bList };
-  OS.lastRec2 = b || null;
-  return a || null;
+  return qminskyMultiPassTick(runnable, tickId);
 }
 
 /* ------------------------------------------------------------------ FS */
@@ -807,7 +832,10 @@ function updateTaskMetrics() {
   if (taskQsim) {
     if (OS.dual) {
       const dt = Math.max(QMIN.last ? QMIN.last.dt : 0, QMIN2.last ? QMIN2.last.dt : 0);
-      taskQsim.textContent = `A ${QMIN.calls} · B ${QMIN2.calls} · ${fmtMs(dt)}`;
+      const multi = OS.lastMulti;
+      taskQsim.textContent = multi
+        ? `A ${QMIN.calls} · B ${QMIN2.calls} · ${multi.passes}p · ${multi.dispatches}d · ${fmtMs(dt)}`
+        : `A ${QMIN.calls} · B ${QMIN2.calls} · ${fmtMs(dt)}`;
     } else {
       taskQsim.textContent = `${QMIN.calls} calls · ${fmtMs(QMIN.last ? QMIN.last.dt : 0)}`;
     }
@@ -1245,7 +1273,7 @@ const HELP = {
   qnn: 'train a QNN from the shell: qnn train [dataset] [layers] [samples] [lr] [restarts] or qnn text [file] [ctx] [qubits] [layers] [steps] [restarts] (qnn open | qnn help)',
   llm: 'train/sample a tiny GPT from the shell: llm train [file] [steps] [dModel] [layers] | llm sample [prompt] [n] | llm help',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|classical] | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'run one scheduler tick and show the qsim branch table (qsim dual on|off|toggle uses two banks)',
+  qsim: 'run one scheduler tick and show the qsim branch table (qsim multi on|off|toggle uses 2-bank multi-pass; qsim dual is an alias)',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process: kill <pid|name>',
@@ -1272,8 +1300,12 @@ const HELP = {
 
 function selectedPids() {
   const s = new Set();
-  if (OS.lastRec) s.add(OS.lastRec.selectedPid);
-  if (OS.lastRec2) s.add(OS.lastRec2.selectedPid);
+  if (OS.lastMulti) {
+    for (const r of OS.lastMulti.recs) if (r) s.add(r.selectedPid);
+  } else {
+    if (OS.lastRec) s.add(OS.lastRec.selectedPid);
+    if (OS.lastRec2) s.add(OS.lastRec2.selectedPid);
+  }
   return s;
 }
 
@@ -1542,6 +1574,24 @@ function qsimBranchRows(rec, list) {
   return out;
 }
 
+function qsimMultiReport() {
+  const m = OS.lastMulti;
+  if (!m) return null;
+  const out = [
+    L(`qsim multi: 2 banks · ${m.passes} passes · ${m.dispatches} dispatches · ${m.selectedPids.length} selected · ${m.coveredPids.length}/${runnableProcesses().length} candidates`, 'ok'),
+  ];
+  for (const pl of m.passLists) {
+    const a = pl.aRec ? `${pl.aRec.selected} (pid ${pl.aRec.selectedPid}) bp ${pl.aRec.bp}` : '—';
+    const b = pl.bRec ? `${pl.bRec.selected} (pid ${pl.bRec.selectedPid}) bp ${pl.bRec.bp}` : '—';
+    out.push(L(`  pass ${pl.pass + 1}/${m.passes}  A ${a}  B ${b}`, 'out'));
+  }
+  const last = m.passLists[m.passLists.length - 1];
+  if (last.aRec) out.push(...qsimBranchRows(last.aRec, last.a));
+  if (last.bRec) out.push(...qsimBranchRows(last.bRec, last.b));
+  out.push(L('  `qsim multi on/off/toggle` sets the 2-bank multi-pass mode.', 'dim'));
+  return out;
+}
+
 Object.assign(OS.commands, {
   help: () => [
     L('QMinSky OS commands', 'ok'),
@@ -1697,38 +1747,29 @@ Object.assign(OS.commands, {
   gui: (tokens, sh) => guiCommand(tokens, sh),
   ssh: (tokens, sh) => sshCommand(tokens, sh),
   qsim: (tokens, sh) => {
-    if (tokens[1] === 'dual') {
+    if (tokens[1] === 'multi' || tokens[1] === 'dual') {
       const arg = (tokens[2] || 'toggle').toLowerCase();
       if (arg === 'on') OS.dual = true;
       else if (arg === 'off') OS.dual = false;
       else OS.dual = !OS.dual;
       const rec = schedulerTick(++OS.tickId, true);
-      if (!rec) return [L(`qsim dual: ${OS.dual ? 'on' : 'off'}`, 'ok'), L('no runnable processes', 'warn')];
-      const out = [
-        L(`qsim dual: ${OS.dual ? 'on' : 'off'}`, 'ok'),
-        L(`  A: ${rec.selected} (pid ${rec.selectedPid}) · bp ${rec.bp} · ${fmtMs(rec.dt)}`, 'ok'),
+      if (!rec) return [L(`qsim ${OS.dual ? 'multi' : 'single'}: ${OS.dual ? 'on' : 'off'}`, 'ok'), L('no runnable processes', 'warn')];
+      if (OS.dual) return qsimMultiReport();
+      return [
+        L(`qsim single: ${rec.selected} (pid ${rec.selectedPid}) · bp ${rec.bp} · ${fmtMs(rec.dt)}`, 'ok'),
+        ...qsimBranchRows(rec, runnableProcesses()),
+        L('  `qsim multi on/off/toggle` sets the 2-bank multi-pass mode.', 'dim'),
       ];
-      if (OS.dual && OS.lastRec2) {
-        out.push(L(`  B: ${OS.lastRec2.selected} (pid ${OS.lastRec2.selectedPid}) · bp ${OS.lastRec2.bp} · ${fmtMs(OS.lastRec2.dt)}`, 'dim'));
-      } else {
-        out.push(L('  B: idle (single-bank mode)', 'dim'));
-      }
-      out.push(L('  `qsim` prints the branch tables; `qsim dual on/off` sets the mode.', 'dim'));
-      return out;
     }
     const rec = schedulerTick(++OS.tickId, true);
     if (!rec) return [L('no runnable processes', 'warn')];
-    const out = [
-      L(`qsim tick ${rec.step}  pc ${rec.pc}  reg ${rec.reg}  ctr ${rec.ctr}  ctl ${rec.ctl}${OS.dual ? '  (bank A)' : ''}`, 'cyan'),
+    if (OS.dual && OS.lastMulti) return qsimMultiReport();
+    return [
+      L(`qsim tick ${rec.step}  pc ${rec.pc}  reg ${rec.reg}  ctr ${rec.ctr}  ctl ${rec.ctl}`, 'cyan'),
       L(`  bp ${rec.bp}  ones ${rec.ones}  draw ${rec.draw}  dt ${fmtMs(rec.dt)}  calls ${rec.calls}`, 'dim'),
+      ...qsimBranchRows(rec, runnableProcesses()),
+      L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'),
     ];
-    out.push(...qsimBranchRows(rec, OS.lastDual ? OS.lastDual.a : runnableProcesses()));
-    out.push(L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'));
-    if (OS.dual && OS.lastRec2) {
-      out.push(L(`  secondary B: ${OS.lastRec2.selected} (pid ${OS.lastRec2.selectedPid}) · bp ${OS.lastRec2.bp} · ${fmtMs(OS.lastRec2.dt)}`, 'dim'));
-      out.push(...qsimBranchRows(OS.lastRec2, OS.lastDual ? OS.lastDual.b : runnableProcesses()));
-    }
-    return out;
   },
   top: (tokens, sh) => {
     const out = [L('PID  STATE   PRIO  MEM(KB) CPU TICK  NAME', 'cyan'), ...psLines().map((l) => L(l))];
@@ -1736,8 +1777,13 @@ Object.assign(OS.commands, {
     for (let i = 0; i < 3; i++) {
       const rec = schedulerTick(++OS.tickId, true);
       if (!rec) break;
+      const m = OS.lastMulti;
       out.push(L(`tick ${rec.step}  selected ${rec.selected}  pc ${rec.pc}  reg ${rec.reg}  ones ${rec.ones}  dt ${fmtMs(rec.dt)}`, i === 0 ? 'hl' : 'out'));
-      if (OS.dual && OS.lastRec2) {
+      if (m) {
+        out.push(L(`  ${m.passes} passes · ${m.dispatches} dispatches · ${m.selectedPids.length} selected · ${m.coveredPids.length}/${runnableProcesses().length} candidates`, 'dim'));
+        const last = m.passLists[m.passLists.length - 1];
+        if (last.bRec) out.push(L(`  last pass B: ${last.bRec.selected} (pid ${last.bRec.selectedPid}) · bp ${last.bRec.bp} · ${fmtMs(last.bRec.dt)}`, 'dim'));
+      } else if (OS.dual && OS.lastRec2) {
         out.push(L(`  B tick ${OS.lastRec2.step}  selected ${OS.lastRec2.selected}  bp ${OS.lastRec2.bp}  dt ${fmtMs(OS.lastRec2.dt)}`, 'dim'));
       }
     }
@@ -2445,6 +2491,7 @@ function schedulerTick(tickId, force = false) {
     OS.lastRec = null;
     OS.lastRec2 = null;
     OS.lastDual = null;
+    OS.lastMulti = null;
     return null;
   }
   const runnable = runnableProcesses();
@@ -2452,26 +2499,41 @@ function schedulerTick(tickId, force = false) {
     OS.lastRec = null;
     OS.lastRec2 = null;
     OS.lastDual = null;
+    OS.lastMulti = null;
     return null;
   }
-  let rec;
+  let recs;
   try {
-    rec = qminskyDualTick(runnable, tickId);
+    if (OS.dual) {
+      qminskyMultiPassTick(runnable, tickId);
+      recs = OS.lastMulti ? OS.lastMulti.recs : [];
+    } else {
+      const rec = qminskyTick(runnable, tickId, QMIN);
+      OS.lastMulti = null;
+      OS.lastDual = null;
+      OS.lastRec2 = null;
+      recs = rec ? [rec] : [];
+    }
   } catch (e) {
     console.error('qminskyTick failed', e);
     toast(`qsim error: ${e.message}`, 'error');
     OS.lastRec2 = null;
+    OS.lastMulti = null;
     return null;
   }
-  if (!rec) {
+  if (!recs.length) {
+    OS.lastRec = null;
     OS.lastRec2 = null;
+    OS.lastMulti = null;
     return null;
   }
-  OS.lastRec = rec;
+  OS.lastRec = recs[0];
+  OS.lastRec2 = recs[1] || null;
   const selected = new Map();
-  selected.set(rec.selectedPid, rec);
-  const rec2 = OS.dual ? OS.lastRec2 : null;
-  if (rec2 && rec2.selectedPid !== rec.selectedPid) selected.set(rec2.selectedPid, rec2);
+  for (const r of recs) {
+    if (!r || selected.has(r.selectedPid)) continue;
+    selected.set(r.selectedPid, r);
+  }
   for (const p of runnable) {
     const r = selected.get(p.pid);
     if (r) {
@@ -2493,7 +2555,7 @@ function schedulerTick(tickId, force = false) {
     }
   }
   updateTaskMetrics();
-  return rec;
+  return recs[0];
 }
 
 /* ============================================================== apps */
@@ -3920,6 +3982,7 @@ function makeQMinSky() {
               <div class="mini-card"><div class="mini-k">ctr / ctl</div><div class="mini-v" data-ctr>0 / 0</div></div>
               <div class="mini-card"><div class="mini-k">step / pc</div><div class="mini-v" data-step>0 / 0</div></div>
             </div>
+            <div class="qm-passes" data-passes></div>
             <div class="qm-trace" data-trace></div>
           </div>
         </div>
@@ -3933,6 +3996,7 @@ function makeQMinSky() {
       this.dtEl = body.querySelector('[data-dt]');
       this.ctrEl = body.querySelector('[data-ctr]');
       this.stepEl = body.querySelector('[data-step]');
+      this.passesEl = body.querySelector('[data-passes]');
       this.footEl = body.querySelector('[data-foot]');
       this.branchEl = body.querySelector('[data-branch]');
       this.stateEl = body.querySelector('[data-state]');
@@ -3944,20 +4008,35 @@ function makeQMinSky() {
       this.uiTimer = 0;
     },
     renderAll() {
-      const rec = QMIN.last;
-      const rec2 = OS.dual ? QMIN2.last : null;
-      const dual = !!(rec2 && OS.dual);
-      this.branchEl.textContent = rec ? `bp ${rec.bp}${dual ? ` / B ${rec2.bp}` : ''}` : 'bp 0';
+      const multi = OS.lastMulti;
+      const rec = multi ? multi.recs[0] : QMIN.last;
+      const rec2 = multi ? (multi.recs[1] || null) : (OS.dual ? QMIN2.last : null);
+      const dual = !!(OS.dual && (multi || rec2));
+      this.branchEl.textContent = rec ? `bp ${rec.bp}${dual ? ` / B ${rec2 ? rec2.bp : '—'}` : ''}${multi ? ` · ${multi.passes}p` : ''}` : 'bp 0';
       this.stateEl.textContent = OS.qsimEx ? 'live' : 'offline';
       this.stateEl.className = 'pill-soft ' + (OS.qsimEx ? 'ok' : 'warn');
-      if (dual) {
+      if (multi) {
         this.callsEl.textContent = `A ${QMIN.calls} · B ${QMIN2.calls}`;
-        this.dtEl.textContent = `${fmtMs(rec.dt)} / ${fmtMs(rec2.dt)}`;
+        this.dtEl.textContent = `${fmtMs(rec.dt)} / ${fmtMs(rec2 ? rec2.dt : 0)}`;
         const reg = QMIN.reg;
         const reg2 = QMIN2.reg;
         this.ctrEl.textContent = `A ${QMIN.ctr[reg]} / ${QMIN.ctl[reg]} · B ${QMIN2.ctr[reg2]} / ${QMIN2.ctl[reg2]}`;
         this.stepEl.textContent = `A ${QMIN.step} / ${QMIN.pc} · B ${QMIN2.step} / ${QMIN2.pc}`;
-        this.footEl.textContent = `A tick ${rec.step} · ${rec.selected} · B ${rec2.selected}`;
+        this.footEl.textContent = `${multi.dispatches} dispatches · ${multi.selectedPids.length} selected · ${multi.coveredPids.length}/${runnableProcesses().length} covered · ${multi.passes} passes`;
+        this.passesEl.innerHTML = multi.passLists.map((pl) => {
+          const a = pl.aRec ? esc(pl.aRec.selected) : '—';
+          const b = pl.bRec ? esc(pl.bRec.selected) : '—';
+          return `<div class="qm-pass"><b>pass ${pl.pass + 1}/${multi.passes}</b><span class="a">A ${a}</span><span class="b">B ${b}</span></div>`;
+        }).join('');
+      } else if (dual) {
+        this.callsEl.textContent = `A ${QMIN.calls} · B ${QMIN2.calls}`;
+        this.dtEl.textContent = rec ? `${fmtMs(rec.dt)} / ${fmtMs(rec2.dt)}` : '— / —';
+        const reg = QMIN.reg;
+        const reg2 = QMIN2.reg;
+        this.ctrEl.textContent = `A ${QMIN.ctr[reg]} / ${QMIN.ctl[reg]} · B ${QMIN2.ctr[reg2]} / ${QMIN2.ctl[reg2]}`;
+        this.stepEl.textContent = `A ${QMIN.step} / ${QMIN.pc} · B ${QMIN2.step} / ${QMIN2.pc}`;
+        this.footEl.textContent = rec ? `A tick ${rec.step} · ${rec.selected} · B ${rec2.selected}` : 'awaiting first tick';
+        this.passesEl.innerHTML = '';
       } else {
         this.callsEl.textContent = String(QMIN.calls);
         this.dtEl.textContent = rec ? fmtMs(rec.dt) : '—';
@@ -3965,13 +4044,16 @@ function makeQMinSky() {
         this.ctrEl.textContent = `${QMIN.ctr[reg]} / ${QMIN.ctl[reg]}`;
         this.stepEl.textContent = `${QMIN.step} / ${QMIN.pc}`;
         this.footEl.textContent = rec ? `tick ${rec.step} · ${rec.selected} · ${fmtMs(rec.dt)}` : 'awaiting first tick';
+        this.passesEl.innerHTML = '';
       }
       if (!rec) {
         this.tbody.innerHTML = '<tr><td colspan="6" style="color:var(--dim)">awaiting first tick</td></tr>';
         this.trace.innerHTML = '';
+        if (this.passesEl) this.passesEl.innerHTML = '';
         return;
       }
-      const list = OS.lastDual ? OS.lastDual.a : runnableProcesses();
+      const passList = multi ? multi.passLists[rec.pass] || multi.passLists[0] : null;
+      const list = passList ? (rec.bank === 'B' ? passList.b : passList.a) : (OS.lastDual ? OS.lastDual.a : runnableProcesses());
       this.tbody.innerHTML = Array.from({ length: rec.bp }, (_, q) => {
         const p = list[q];
         return `<tr class="${q === rec.sel ? 'sel' : ''}"><td>${q}</td><td>${(rec.p[q] * 100).toFixed(2)}%</td><td>${rec.thrs[q]}</td><td>${rec.bits[q]}</td><td>${(rec.cum[q] * 100).toFixed(1)}%</td><td>${p ? esc(p.name) : '—'}</td></tr>`;
@@ -3998,10 +4080,10 @@ function makeQMinSky() {
       }
       ctx.fillStyle = '#4dd0e1';
       ctx.font = 'bold 13px ui-monospace, monospace';
-      ctx.fillText(dual ? 'qsim batched marginals · A/B' : 'qsim batched marginals', 14, 22);
+      ctx.fillText(multi ? 'qsim batched marginals · A/B · multi-pass' : (dual ? 'qsim batched marginals · A/B' : 'qsim batched marginals'), 14, 22);
       ctx.fillStyle = '#7f99a8';
       ctx.font = '10px ui-monospace, monospace';
-      ctx.fillText(`bp ${rec.bp}${dual ? ` / B ${rec2.bp}` : ''} · ${rec.ones} ones · draw ${rec.draw} · ${fmtMs(rec.dt)}`, 14, 40);
+      ctx.fillText(`${multi ? `${multi.passes} passes · ${multi.dispatches} dispatches` : `bp ${rec.bp}`} · ${rec.ones} ones · draw ${rec.draw} · ${fmtMs(rec.dt)}${rec2 ? ` · B bp ${rec2.bp}` : ''}`, 14, 40);
       const hist = [];
       for (let i = 0; i < 6 && i < QMIN.history.length; i++) hist.push(QMIN.history[i]);
       if (dual) {
