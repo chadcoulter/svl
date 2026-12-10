@@ -169,7 +169,7 @@ class TypeVar(Type):
         super().__init__('var')
         self.id = TypeVar._counter
         self.name = name or f"t{self.id}"
-        self.bound: Optional['TypeVar'] = None
+        self.bound: Optional[Type] = None
     
     def __repr__(self):
         return f"'{self.name}"
@@ -282,19 +282,37 @@ class TypeInferencer:
         self.type_vars[var.id] = var
         return var
     
-    def find(self, var: TypeVar) -> TypeVar:
+    def find(self, var: TypeVar) -> Type:
         """Find representative of type variable (with path compression)."""
-        if var.bound is None:
+        if not isinstance(var, TypeVar):
             return var
-        var.bound = self.find(var.bound)
-        return var.bound
+        # The union-find is acyclic but can terminate at a concrete type: unifying
+        # a variable with a concrete type stores that type in `bound`. Walking a
+        # `bound` that is not a TypeVar must stop there instead of recursing.
+        path: List[TypeVar] = []
+        cur: Type = var
+        while isinstance(cur, TypeVar) and cur.bound is not None and isinstance(cur.bound, TypeVar):
+            path.append(cur)
+            cur = cur.bound
+        if isinstance(cur, TypeVar) and cur.bound is not None and not isinstance(cur.bound, TypeVar):
+            cur = cur.bound
+        root: Type = cur
+        for v in path:
+            v.bound = root
+        return root
     
     def union(self, v1: TypeVar, v2: TypeVar):
         """Union two type variables."""
         r1 = self.find(v1)
         r2 = self.find(v2)
         if r1 != r2:
-            r2.bound = r1
+            # `find` may stop at a concrete type; only link variables.
+            if isinstance(r1, TypeVar) and isinstance(r2, TypeVar):
+                r2.bound = r1
+            elif isinstance(r1, TypeVar):
+                r1.bound = r2
+            elif isinstance(r2, TypeVar):
+                r2.bound = r1
     
     def unify(self, t1: Type, t2: Type) -> Type:
         """Unify two types, returning the unified type."""
