@@ -63,6 +63,9 @@ const OS = {
   qminskyApp: null,
   sysinfoApp: null,
   lastRec: null,
+  lastRec2: null,
+  lastDual: null,
+  dual: false,
   fsListeners: [],
   commands: {},
   startedAt: 0,
@@ -80,6 +83,22 @@ const QMIN = {
   pc: 0,
   step: 0,
   seed: 0x9e3779b9,
+  calls: 0,
+  totalMs: 0,
+  history: [],
+  last: null,
+};
+
+// Second independent QMIN bank for dual-mode scheduling.  It has its own
+// counters, program counter, seed, and history; the two banks are advanced
+// by the same tick but do not share state.
+const QMIN2 = {
+  ctr: [0, 0, 5, 0],
+  ctl: [0, 0, 2, 0],
+  reg: 2,
+  pc: 0,
+  step: 0,
+  seed: 0x27d4eb2f,
   calls: 0,
   totalMs: 0,
   history: [],
@@ -147,15 +166,15 @@ function groverSearch(hashes, target, iters) {
 }
 
 /* ---------------------------------------------------------------- qminsky */
-function qminskyTick(runnable, tickId) {
+function qminskyTick(runnable, tickId, bank = QMIN) {
   if (!runnable.length) return null;
   const bp = Math.min(8, runnable.length);
-  const reg = QMIN.reg;
-  const sh = Math.trunc((173 * QMIN.ctr[reg] + 419 * QMIN.ctl[reg]) * 128 / 6283) | 0;
-  const seed = (QMIN.seed + (tickId | 0) * 0x9e3779b1 + 0x1234) | 0;
+  const reg = bank.reg;
+  const sh = Math.trunc((173 * bank.ctr[reg] + 419 * bank.ctl[reg]) * 128 / 6283) | 0;
+  const seed = (bank.seed + (tickId | 0) * 0x9e3779b1 + 0x1234) | 0;
   const { p, amps, dt } = callQsim(bp, sh, seed);
-  QMIN.calls++;
-  QMIN.totalMs += dt;
+  bank.calls++;
+  bank.totalMs += dt;
 
   const thrs = new Array(bp);
   const bits = new Array(bp);
@@ -174,25 +193,26 @@ function qminskyTick(runnable, tickId) {
     acc += p[q] / total;
     cum[q] = acc;
   }
-  const draw = (xs31((seed ^ (QMIN.step * 0x9e3779b1)) | 0) >>> 0) & 4095;
+  const draw = (xs31((seed ^ (bank.step * 0x9e3779b1)) | 0) >>> 0) & 4095;
   let sel = bp - 1;
   for (let q = 0; q < bp; q++) {
     if (draw < cum[q] * 4096) { sel = q; break; }
   }
   const selected = runnable[Math.min(sel, runnable.length - 1)];
 
-  const beforePc = QMIN.pc;
-  const beforeReg = QMIN.reg;
-  const beforeCtr = QMIN.ctr[reg];
-  const beforeCtl = QMIN.ctl[reg];
-  QMIN.ctr[reg] = (QMIN.ctr[reg] + ones) & 0xffff;
-  QMIN.ctl[reg] = (QMIN.ctl[reg] + 1) & 0xffff;
-  QMIN.reg = (QMIN.reg + 1) & 3;
-  QMIN.pc = (QMIN.pc + 1) % 6;
-  QMIN.step++;
+  const beforePc = bank.pc;
+  const beforeReg = bank.reg;
+  const beforeCtr = bank.ctr[reg];
+  const beforeCtl = bank.ctl[reg];
+  bank.ctr[reg] = (bank.ctr[reg] + ones) & 0xffff;
+  bank.ctl[reg] = (bank.ctl[reg] + 1) & 0xffff;
+  bank.reg = (bank.reg + 1) & 3;
+  bank.pc = (bank.pc + 1) % 6;
+  bank.step++;
 
   const rec = {
-    step: QMIN.step,
+    bank: bank === QMIN2 ? 'B' : 'A',
+    step: bank.step,
     tick: tickId,
     pc: beforePc,
     reg: beforeReg,
@@ -212,14 +232,43 @@ function qminskyTick(runnable, tickId) {
     selectedPid: selected.pid,
     sel: Math.min(sel, runnable.length - 1),
     dt,
-    calls: QMIN.calls,
-    totalMs: QMIN.totalMs,
-    qminsky: { ctr: QMIN.ctr.slice(), ctl: QMIN.ctl.slice(), reg: QMIN.reg, pc: QMIN.pc },
+    calls: bank.calls,
+    totalMs: bank.totalMs,
+    qminsky: { ctr: bank.ctr.slice(), ctl: bank.ctl.slice(), reg: bank.reg, pc: bank.pc },
   };
-  QMIN.history.unshift(rec);
-  if (QMIN.history.length > 12) QMIN.history.pop();
-  QMIN.last = rec;
+  bank.history.unshift(rec);
+  if (bank.history.length > 12) bank.history.pop();
+  bank.last = rec;
   return rec;
+}
+
+function qminskyDualTick(runnable, tickId) {
+  if (!OS.dual) {
+    OS.lastRec2 = null;
+    OS.lastDual = null;
+    return qminskyTick(runnable, tickId, QMIN);
+  }
+  const n = runnable.length;
+  let aList;
+  let bList;
+  if (n <= 8) {
+    // Both banks see the same candidate set and produce independent selections.
+    aList = runnable;
+    bList = runnable;
+  } else {
+    // Beyond eight candidates, split the runnable set so each 8-qubit bank
+    // still covers its half and the dual scheduler can run one per half.
+    // Interleave by sorted priority/pid order so both banks see a mix of
+    // priorities instead of one bank getting every high-priority process.
+    aList = [];
+    bList = [];
+    for (let i = 0; i < n; i++) (i % 2 === 0 ? aList : bList).push(runnable[i]);
+  }
+  const a = qminskyTick(aList, tickId, QMIN);
+  const b = qminskyTick(bList, tickId, QMIN2);
+  OS.lastDual = { a: aList, b: bList };
+  OS.lastRec2 = b || null;
+  return a || null;
 }
 
 /* ------------------------------------------------------------------ FS */
@@ -755,7 +804,14 @@ function updateTaskMetrics() {
   const memPct = clamp(used / OS_MEM, 0, 1);
   const cpu = clamp(Math.round(8 + (OS.tickId % 9) * 4 + memPct * 22 + (QMIN.last ? 6 : 0)), 0, 99);
   if (tbMetrics) tbMetrics.textContent = `cpu ${cpu}% · mem ${(used / (1024 * 1024)).toFixed(3)} / ${(OS_MEM / (1024 * 1024)).toFixed(0)} MB`;
-  if (taskQsim) taskQsim.textContent = `${QMIN.calls} calls · ${fmtMs(QMIN.last ? QMIN.last.dt : 0)}`;
+  if (taskQsim) {
+    if (OS.dual) {
+      const dt = Math.max(QMIN.last ? QMIN.last.dt : 0, QMIN2.last ? QMIN2.last.dt : 0);
+      taskQsim.textContent = `A ${QMIN.calls} · B ${QMIN2.calls} · ${fmtMs(dt)}`;
+    } else {
+      taskQsim.textContent = `${QMIN.calls} calls · ${fmtMs(QMIN.last ? QMIN.last.dt : 0)}`;
+    }
+  }
 }
 
 function renderTaskbar() {
@@ -1189,7 +1245,7 @@ const HELP = {
   qnn: 'train a QNN from the shell: qnn train [dataset] [layers] [samples] [lr] [restarts] or qnn text [file] [ctx] [qubits] [layers] [steps] [restarts] (qnn open | qnn help)',
   llm: 'train/sample a tiny GPT from the shell: llm train [file] [steps] [dModel] [layers] | llm sample [prompt] [n] | llm help',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|classical] | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'run one scheduler tick and show the qsim branch table',
+  qsim: 'run one scheduler tick and show the qsim branch table (qsim dual on|off|toggle uses two banks)',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process: kill <pid|name>',
@@ -1214,13 +1270,20 @@ const HELP = {
   clear: 'clear the terminal',
 };
 
+function selectedPids() {
+  const s = new Set();
+  if (OS.lastRec) s.add(OS.lastRec.selectedPid);
+  if (OS.lastRec2) s.add(OS.lastRec2.selectedPid);
+  return s;
+}
+
 function psLines() {
   return OS.processes
     .filter((p) => p.state !== 'terminated')
     .slice()
     .sort((a, b) => a.pid - b.pid)
     .map((p) => {
-      const sel = OS.lastRec && OS.lastRec.selectedPid === p.pid ? ' *' : '';
+      const sel = selectedPids().has(p.pid) ? ' *' : '';
       return `PID ${String(p.pid).padStart(2)}  ${p.state.padEnd(8)} prio ${String(p.priority).padStart(2)}  mem ${(p.mem / 1024).toFixed(0).padStart(4)}KB  cpu ${String(p.cpu).padStart(3)}  tick ${String(p.ticks).padStart(3)}  ${p.name}${sel}`;
     });
 }
@@ -1470,6 +1533,15 @@ async function browserRun(url, sh) {
   }
 }
 
+function qsimBranchRows(rec, list) {
+  const out = [L('  q    p_qsim   thr     bit  cum%   process', 'dim')];
+  for (let q = 0; q < rec.bp; q++) {
+    const p = list[q];
+    out.push(L(`  ${String(q).padEnd(2)}  ${(rec.p[q] * 100).toFixed(2).padStart(6)}%  ${String(rec.thrs[q]).padStart(5)}  ${rec.bits[q]}    ${(rec.cum[q] * 100).toFixed(1).padStart(5)}%   ${p ? esc(p.name) : '—'}`, q === rec.sel ? 'hl' : 'out'));
+  }
+  return out;
+}
+
 Object.assign(OS.commands, {
   help: () => [
     L('QMinSky OS commands', 'ok'),
@@ -1625,18 +1697,37 @@ Object.assign(OS.commands, {
   gui: (tokens, sh) => guiCommand(tokens, sh),
   ssh: (tokens, sh) => sshCommand(tokens, sh),
   qsim: (tokens, sh) => {
+    if (tokens[1] === 'dual') {
+      const arg = (tokens[2] || 'toggle').toLowerCase();
+      if (arg === 'on') OS.dual = true;
+      else if (arg === 'off') OS.dual = false;
+      else OS.dual = !OS.dual;
+      const rec = schedulerTick(++OS.tickId, true);
+      if (!rec) return [L(`qsim dual: ${OS.dual ? 'on' : 'off'}`, 'ok'), L('no runnable processes', 'warn')];
+      const out = [
+        L(`qsim dual: ${OS.dual ? 'on' : 'off'}`, 'ok'),
+        L(`  A: ${rec.selected} (pid ${rec.selectedPid}) · bp ${rec.bp} · ${fmtMs(rec.dt)}`, 'ok'),
+      ];
+      if (OS.dual && OS.lastRec2) {
+        out.push(L(`  B: ${OS.lastRec2.selected} (pid ${OS.lastRec2.selectedPid}) · bp ${OS.lastRec2.bp} · ${fmtMs(OS.lastRec2.dt)}`, 'dim'));
+      } else {
+        out.push(L('  B: idle (single-bank mode)', 'dim'));
+      }
+      out.push(L('  `qsim` prints the branch tables; `qsim dual on/off` sets the mode.', 'dim'));
+      return out;
+    }
     const rec = schedulerTick(++OS.tickId, true);
     if (!rec) return [L('no runnable processes', 'warn')];
     const out = [
-      L(`qsim tick ${rec.step}  pc ${rec.pc}  reg ${rec.reg}  ctr ${rec.ctr}  ctl ${rec.ctl}`, 'cyan'),
+      L(`qsim tick ${rec.step}  pc ${rec.pc}  reg ${rec.reg}  ctr ${rec.ctr}  ctl ${rec.ctl}${OS.dual ? '  (bank A)' : ''}`, 'cyan'),
       L(`  bp ${rec.bp}  ones ${rec.ones}  draw ${rec.draw}  dt ${fmtMs(rec.dt)}  calls ${rec.calls}`, 'dim'),
-      L('  q    p_qsim   thr     bit  cum%   process', 'dim'),
     ];
-    for (let q = 0; q < rec.bp; q++) {
-      const name = OS.processes.find((p) => p.pid === (q === rec.sel ? rec.selectedPid : OS.processes.filter((x) => x.state !== 'terminated')[q]?.pid))?.name || '';
-      out.push(L(`  ${String(q).padEnd(2)}  ${(rec.p[q] * 100).toFixed(2).padStart(6)}%  ${String(rec.thrs[q]).padStart(5)}  ${rec.bits[q]}    ${(rec.cum[q] * 100).toFixed(1).padStart(5)}%   ${name}`, q === rec.sel ? 'hl' : 'out'));
-    }
+    out.push(...qsimBranchRows(rec, OS.lastDual ? OS.lastDual.a : runnableProcesses()));
     out.push(L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'));
+    if (OS.dual && OS.lastRec2) {
+      out.push(L(`  secondary B: ${OS.lastRec2.selected} (pid ${OS.lastRec2.selectedPid}) · bp ${OS.lastRec2.bp} · ${fmtMs(OS.lastRec2.dt)}`, 'dim'));
+      out.push(...qsimBranchRows(OS.lastRec2, OS.lastDual ? OS.lastDual.b : runnableProcesses()));
+    }
     return out;
   },
   top: (tokens, sh) => {
@@ -1646,6 +1737,9 @@ Object.assign(OS.commands, {
       const rec = schedulerTick(++OS.tickId, true);
       if (!rec) break;
       out.push(L(`tick ${rec.step}  selected ${rec.selected}  pc ${rec.pc}  reg ${rec.reg}  ones ${rec.ones}  dt ${fmtMs(rec.dt)}`, i === 0 ? 'hl' : 'out'));
+      if (OS.dual && OS.lastRec2) {
+        out.push(L(`  B tick ${OS.lastRec2.step}  selected ${OS.lastRec2.selected}  bp ${OS.lastRec2.bp}  dt ${fmtMs(OS.lastRec2.dt)}`, 'dim'));
+      }
     }
     return out;
   },
@@ -2347,28 +2441,47 @@ function runnableProcesses() {
 }
 
 function schedulerTick(tickId, force = false) {
-  if (!OS.running || !OS.qsimEx) { OS.lastRec = null; return null; }
+  if (!OS.running || !OS.qsimEx) {
+    OS.lastRec = null;
+    OS.lastRec2 = null;
+    OS.lastDual = null;
+    return null;
+  }
   const runnable = runnableProcesses();
-  if (!runnable.length) { OS.lastRec = null; return null; }
+  if (!runnable.length) {
+    OS.lastRec = null;
+    OS.lastRec2 = null;
+    OS.lastDual = null;
+    return null;
+  }
   let rec;
   try {
-    rec = qminskyTick(runnable, tickId);
+    rec = qminskyDualTick(runnable, tickId);
   } catch (e) {
     console.error('qminskyTick failed', e);
     toast(`qsim error: ${e.message}`, 'error');
+    OS.lastRec2 = null;
     return null;
   }
-  if (!rec) return null;
+  if (!rec) {
+    OS.lastRec2 = null;
+    return null;
+  }
   OS.lastRec = rec;
+  const selected = new Map();
+  selected.set(rec.selectedPid, rec);
+  const rec2 = OS.dual ? OS.lastRec2 : null;
+  if (rec2 && rec2.selectedPid !== rec.selectedPid) selected.set(rec2.selectedPid, rec2);
   for (const p of runnable) {
-    if (p.pid === rec.selectedPid) {
+    const r = selected.get(p.pid);
+    if (r) {
       p.state = 'running';
       p.ticks++;
-      p.cpu = Math.round(rec.p[rec.sel] * 100);
-      p.lastTick = rec.step;
+      p.cpu = Math.round(r.p[r.sel] * 100);
+      p.lastTick = r.step;
       if (p.app && typeof p.app.onTick === 'function') {
         try {
-          const keep = p.app.onTick(p, rec);
+          const keep = p.app.onTick(p, r);
           if (keep === false) p.state = 'terminated';
         } catch (e) {
           console.warn('onTick failed for', p.name, e);
@@ -2845,6 +2958,7 @@ function makeBrowserApp(opts = {}) {
       else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
     }
     current = url;
+    if (urlEl) urlEl.value = url;
     render(st, url, ms, media, banner);
     statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
     return true;
@@ -3635,7 +3749,12 @@ function makeSysInfo() {
       const used = processMemUsed();
       const procs = OS.processes.filter((p) => p.state !== 'terminated');
       const rec = OS.lastRec;
-      const rows = procs.map((p) => `<tr class="${p.pid === (rec && rec.selectedPid) ? 'sel' : ''}">
+      const rec2 = OS.lastRec2;
+      const selPids = selectedPids();
+      const dualNote = OS.dual
+        ? `on · A ${QMIN.calls} calls · B ${QMIN2.calls} calls`
+        : `off · A ${QMIN.calls} calls · B ${QMIN2.calls} last (idle)`;
+      const rows = procs.map((p) => `<tr class="${selPids.has(p.pid) ? 'sel' : ''}">
         <td>${p.pid}</td><td>${p.state}</td><td>${p.priority}</td><td>${(p.mem / 1024).toFixed(0)}</td><td>${p.cpu}</td><td>${p.ticks}</td><td>${esc(p.name)}</td>
         <td>${p.pid <= 2 ? '<span class="dim">init</span>' : `<button class="kill" data-kill="${p.pid}">kill</button>`}</td>
       </tr>`).join('');
@@ -3649,15 +3768,17 @@ function makeSysInfo() {
           <dt>Grover</dt><dd>${OS.groverEx ? 'online' : 'offline'} · ${G_PAGES} pages</dd>
           <dt>OS RAM</dt><dd>${fmtBytes(used)} / ${fmtBytes(OS_MEM)}</dd>
           <dt>Filesystem</dt><dd>${Object.keys(OS.fs.files).length} files · ${OS.fs.dirs.length} dirs · ${fmtBytes(fsUsage())} used</dd>
-          <dt>QMinSky</dt><dd>step ${QMIN.step} · pc ${QMIN.pc} · reg ${QMIN.reg}</dd>
+          <dt>QMinSky</dt><dd>step A ${QMIN.step} · B ${QMIN2.step} · pc A ${QMIN.pc} · B ${QMIN2.pc} · reg A ${QMIN.reg} · B ${QMIN2.reg}</dd>
+          <dt>Dual banks</dt><dd>${dualNote}</dd>
         </dl></div>
         <div class="sys-card"><h4>Processes <span class="dim">(${procs.length})</span></h4>
           <table class="sys-table"><thead><tr><th>pid</th><th>state</th><th>pri</th><th>mem</th><th>cpu</th><th>tick</th><th>name</th><th></th></tr></thead>
           <tbody>${rows || '<tr><td colspan="8">no processes</td></tr>'}</tbody></table>
         </div>
-        <div class="sys-card"><h4>Scheduler <span class="dim">last tick ${rec ? rec.step : '—'}</span></h4>
+        <div class="sys-card"><h4>Scheduler A <span class="dim">last tick ${rec ? rec.step : '—'}</span></h4>
           <table class="sys-table"><thead><tr><th>q</th><th>p_qsim</th><th>thr</th><th>bit</th><th>cum%</th></tr></thead><tbody>${branch}</tbody></table>
-          <div class="app-hint" style="margin-top:8px">selected: ${rec ? `${esc(rec.selected)} (pid ${rec.selectedPid})` : '—'} · ${rec ? fmtMs(rec.dt) : '—'}</div>
+          <div class="app-hint" style="margin-top:8px">selected: A ${rec ? `${esc(rec.selected)} (pid ${rec.selectedPid})` : '—'} · B ${rec2 ? `${esc(rec2.selected)} (pid ${rec2.selectedPid})` : '—'} · ${rec ? fmtMs(rec.dt) : '—'}</div>
+          <div class="app-hint">B: bp ${rec2 ? rec2.bp : '—'} · ${rec2 ? fmtMs(rec2.dt) : '—'} · ${rec2 ? esc(rec2.selected) : '—'}</div>
         </div>
       </div>`;
       this.liveEl.textContent = rec ? 'live' : 'awaiting';
@@ -3824,23 +3945,35 @@ function makeQMinSky() {
     },
     renderAll() {
       const rec = QMIN.last;
-      this.branchEl.textContent = rec ? `bp ${rec.bp}` : 'bp 0';
+      const rec2 = OS.dual ? QMIN2.last : null;
+      const dual = !!(rec2 && OS.dual);
+      this.branchEl.textContent = rec ? `bp ${rec.bp}${dual ? ` / B ${rec2.bp}` : ''}` : 'bp 0';
       this.stateEl.textContent = OS.qsimEx ? 'live' : 'offline';
       this.stateEl.className = 'pill-soft ' + (OS.qsimEx ? 'ok' : 'warn');
-      this.callsEl.textContent = String(QMIN.calls);
-      this.dtEl.textContent = rec ? fmtMs(rec.dt) : '—';
-      const reg = QMIN.reg;
-      this.ctrEl.textContent = `${QMIN.ctr[reg]} / ${QMIN.ctl[reg]}`;
-      this.stepEl.textContent = `${QMIN.step} / ${QMIN.pc}`;
-      this.footEl.textContent = rec ? `tick ${rec.step} · ${rec.selected} · ${fmtMs(rec.dt)}` : 'awaiting first tick';
+      if (dual) {
+        this.callsEl.textContent = `A ${QMIN.calls} · B ${QMIN2.calls}`;
+        this.dtEl.textContent = `${fmtMs(rec.dt)} / ${fmtMs(rec2.dt)}`;
+        const reg = QMIN.reg;
+        const reg2 = QMIN2.reg;
+        this.ctrEl.textContent = `A ${QMIN.ctr[reg]} / ${QMIN.ctl[reg]} · B ${QMIN2.ctr[reg2]} / ${QMIN2.ctl[reg2]}`;
+        this.stepEl.textContent = `A ${QMIN.step} / ${QMIN.pc} · B ${QMIN2.step} / ${QMIN2.pc}`;
+        this.footEl.textContent = `A tick ${rec.step} · ${rec.selected} · B ${rec2.selected}`;
+      } else {
+        this.callsEl.textContent = String(QMIN.calls);
+        this.dtEl.textContent = rec ? fmtMs(rec.dt) : '—';
+        const reg = QMIN.reg;
+        this.ctrEl.textContent = `${QMIN.ctr[reg]} / ${QMIN.ctl[reg]}`;
+        this.stepEl.textContent = `${QMIN.step} / ${QMIN.pc}`;
+        this.footEl.textContent = rec ? `tick ${rec.step} · ${rec.selected} · ${fmtMs(rec.dt)}` : 'awaiting first tick';
+      }
       if (!rec) {
         this.tbody.innerHTML = '<tr><td colspan="6" style="color:var(--dim)">awaiting first tick</td></tr>';
         this.trace.innerHTML = '';
         return;
       }
-      const runnable = runnableProcesses();
+      const list = OS.lastDual ? OS.lastDual.a : runnableProcesses();
       this.tbody.innerHTML = Array.from({ length: rec.bp }, (_, q) => {
-        const p = runnable[q];
+        const p = list[q];
         return `<tr class="${q === rec.sel ? 'sel' : ''}"><td>${q}</td><td>${(rec.p[q] * 100).toFixed(2)}%</td><td>${rec.thrs[q]}</td><td>${rec.bits[q]}</td><td>${(rec.cum[q] * 100).toFixed(1)}%</td><td>${p ? esc(p.name) : '—'}</td></tr>`;
       }).join('');
       const ctx = this.ctx;
@@ -3865,11 +3998,16 @@ function makeQMinSky() {
       }
       ctx.fillStyle = '#4dd0e1';
       ctx.font = 'bold 13px ui-monospace, monospace';
-      ctx.fillText('qsim batched marginals', 14, 22);
+      ctx.fillText(dual ? 'qsim batched marginals · A/B' : 'qsim batched marginals', 14, 22);
       ctx.fillStyle = '#7f99a8';
       ctx.font = '10px ui-monospace, monospace';
-      ctx.fillText(`bp ${rec.bp} · ${rec.ones} ones · draw ${rec.draw} · ${fmtMs(rec.dt)}`, 14, 40);
-      this.trace.innerHTML = QMIN.history.slice(0, 12).map((r) => `<div class="trace-row ${r.step === rec.step ? 'sel' : ''}"><span>${r.step}</span><span>${esc(r.selected)}</span><span>pc ${r.pc} reg ${r.reg}</span><span>ones ${r.ones}</span><span>${fmtMs(r.dt)}</span></div>`).join('');
+      ctx.fillText(`bp ${rec.bp}${dual ? ` / B ${rec2.bp}` : ''} · ${rec.ones} ones · draw ${rec.draw} · ${fmtMs(rec.dt)}`, 14, 40);
+      const hist = [];
+      for (let i = 0; i < 6 && i < QMIN.history.length; i++) hist.push(QMIN.history[i]);
+      if (dual) {
+        for (let i = 0; i < 6 && i < QMIN2.history.length; i++) hist.push(QMIN2.history[i]);
+      }
+      this.trace.innerHTML = hist.map((r) => `<div class="trace-row ${r.bank === 'A' && r.step === rec.step ? 'sel' : ''}"><span>${r.bank} ${r.step}</span><span>${esc(r.selected)}</span><span>pc ${r.pc} reg ${r.reg}</span><span>ones ${r.ones}</span><span>${fmtMs(r.dt)}</span></div>`).join('');
     },
   };
   return app;
