@@ -1,0 +1,7 @@
+print(min(3, 7))
+print(max(3, 7))
+print(abs(-9))
+print(min(-3, -7))
+print(max(-3, -7))
+print(min(0, 0))
+print(max(-0, 0))

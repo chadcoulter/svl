@@ -1,0 +1,7 @@
+print(-5)
+print(0 - 5)
+print(-3 * -4)
+print(2 * -3)
+print(-(2 ** 2))
+print(2 ** 0)
+print(0 ** 5)
