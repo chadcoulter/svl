@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mzi-forge"
+version = "0.2.0"
+description = "Design-time synthesis and validation for 4-mode real MZI meshes"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.24",
+    "scipy>=1.10",
+]
+
+[project.scripts]
+mzi-forge = "mzi_forge.cli:main"
+
+[tool.setuptools]
+packages = ["mzi_forge"]
+package-data = { "mzi_forge" = ["examples/*.csv"] }

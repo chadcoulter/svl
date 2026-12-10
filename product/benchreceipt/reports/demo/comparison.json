@@ -1,0 +1,220 @@
+{
+  "baseline_manifest_sha256": "38aad2ff184d2ff738ef8d95a7f37e31fad465ab2753fda5719bcc21447b09aa",
+  "baseline_median_s": 0.037865,
+  "baseline_report": "reports/demo/baseline.json",
+  "baseline_run_id": "demo-baseline-001",
+  "candidate_manifest_sha256": "dac061ccfe3b45a095576d624372dde20dc30f98f85eb835edaf8de76953b0fb",
+  "candidate_median_s": 0.060112,
+  "candidate_report": "reports/demo/candidate.json",
+  "candidate_run_id": "demo-candidate-002",
+  "checks": [
+    {
+      "detail": "schema='benchreceipt/report/1'",
+      "name": "schema",
+      "ok": true
+    },
+    {
+      "detail": "product='benchreceipt'",
+      "name": "product",
+      "ok": true
+    },
+    {
+      "detail": "run_id is a non-empty string",
+      "name": "run_id",
+      "ok": true
+    },
+    {
+      "detail": "manifest matches evidence",
+      "name": "manifest",
+      "ok": true
+    },
+    {
+      "detail": "command is a non-empty list of non-empty strings",
+      "name": "command",
+      "ok": true
+    },
+    {
+      "detail": "runs is a positive integer equal to the timing/exit counts",
+      "name": "runs",
+      "ok": true
+    },
+    {
+      "detail": "timings are non-negative numbers",
+      "name": "timing_values",
+      "ok": true
+    },
+    {
+      "detail": "exit codes are integers",
+      "name": "exit_codes",
+      "ok": true
+    },
+    {
+      "detail": "median_s is statistics.median(timings_s) (0.037865)",
+      "name": "median_consistent",
+      "ok": true
+    },
+    {
+      "detail": "min_s/max_s match the timing range",
+      "name": "min_max_consistent",
+      "ok": true
+    },
+    {
+      "detail": "stdev_s matches the timing distribution (0.000827)",
+      "name": "stdev_consistent",
+      "ok": true
+    },
+    {
+      "detail": "verdict matches target_ms=50.0",
+      "name": "verdict_consistent",
+      "ok": true
+    },
+    {
+      "detail": "timed_out_runs is a list of booleans",
+      "name": "timed_out_values",
+      "ok": true
+    },
+    {
+      "detail": "verdict is one of the performance verdicts ('within_target')",
+      "name": "verdict_known",
+      "ok": true
+    },
+    {
+      "detail": "performance verdicts require all exit codes to be zero",
+      "name": "verdict_exit_zero_consistent",
+      "ok": true
+    },
+    {
+      "detail": "all benchmark exit codes are zero",
+      "name": "exit_codes_zero",
+      "ok": true
+    },
+    {
+      "detail": "output hashes are stable across runs",
+      "name": "output_stable",
+      "ok": true
+    },
+    {
+      "detail": "target_ms is positive or null",
+      "name": "target_ms",
+      "ok": true
+    },
+    {
+      "detail": "input hashes match files",
+      "name": "inputs_match",
+      "ok": true
+    },
+    {
+      "detail": "output hashes match files",
+      "name": "outputs_match",
+      "ok": true
+    },
+    {
+      "detail": "schema='benchreceipt/report/1'",
+      "name": "schema",
+      "ok": true
+    },
+    {
+      "detail": "product='benchreceipt'",
+      "name": "product",
+      "ok": true
+    },
+    {
+      "detail": "run_id is a non-empty string",
+      "name": "run_id",
+      "ok": true
+    },
+    {
+      "detail": "manifest matches evidence",
+      "name": "manifest",
+      "ok": true
+    },
+    {
+      "detail": "command is a non-empty list of non-empty strings",
+      "name": "command",
+      "ok": true
+    },
+    {
+      "detail": "runs is a positive integer equal to the timing/exit counts",
+      "name": "runs",
+      "ok": true
+    },
+    {
+      "detail": "timings are non-negative numbers",
+      "name": "timing_values",
+      "ok": true
+    },
+    {
+      "detail": "exit codes are integers",
+      "name": "exit_codes",
+      "ok": true
+    },
+    {
+      "detail": "median_s is statistics.median(timings_s) (0.060112)",
+      "name": "median_consistent",
+      "ok": true
+    },
+    {
+      "detail": "min_s/max_s match the timing range",
+      "name": "min_max_consistent",
+      "ok": true
+    },
+    {
+      "detail": "stdev_s matches the timing distribution (0.004496)",
+      "name": "stdev_consistent",
+      "ok": true
+    },
+    {
+      "detail": "verdict matches target_ms=200.0",
+      "name": "verdict_consistent",
+      "ok": true
+    },
+    {
+      "detail": "timed_out_runs is a list of booleans",
+      "name": "timed_out_values",
+      "ok": true
+    },
+    {
+      "detail": "verdict is one of the performance verdicts ('within_target')",
+      "name": "verdict_known",
+      "ok": true
+    },
+    {
+      "detail": "performance verdicts require all exit codes to be zero",
+      "name": "verdict_exit_zero_consistent",
+      "ok": true
+    },
+    {
+      "detail": "all benchmark exit codes are zero",
+      "name": "exit_codes_zero",
+      "ok": true
+    },
+    {
+      "detail": "output hashes are stable across runs",
+      "name": "output_stable",
+      "ok": true
+    },
+    {
+      "detail": "target_ms is positive or null",
+      "name": "target_ms",
+      "ok": true
+    },
+    {
+      "detail": "input hashes match files",
+      "name": "inputs_match",
+      "ok": true
+    },
+    {
+      "detail": "output hashes match files",
+      "name": "outputs_match",
+      "ok": true
+    }
+  ],
+  "created_utc": "2026-12-08T17:02:27Z",
+  "manifest_sha256": "574400666c3c8c7c5ebabfb8ea9f7d658bc92e6bb60170bd1e854b3642b855a6",
+  "product": "benchreceipt",
+  "ratio_candidate_over_baseline": 1.587535,
+  "schema": "benchreceipt/comparison/1",
+  "tolerance_rel": 0.25,
+  "verdict": "candidate_slower",
+  "version": "0.1.0"
+}

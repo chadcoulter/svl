@@ -17,9 +17,28 @@ from svl.parser_rd import (
 )
 from svl.serialization import to_binary
 from svl.type_lowering import (
-    infer_types, type_to_valtype, is_float, is_int, struct_name_of,
+    infer_types, type_to_valtype, is_float, is_float32, is_float64, is_int, struct_name_of,
 )
 from svl.type_inference import TypeVar
+
+import math
+import struct
+
+
+def _f32lit(v: float) -> str:
+    """Decimal that parses back to the same f32 (correctly rounded), for f32.const."""
+    return repr(struct.unpack('<f', struct.pack('<f', float(v)))[0])
+
+
+# sin(r) = r * S(z),  cos(r) = C(z),  z = r*r,  degree 7 in z.
+# On r in [0, pi/2] the first omitted term is < 1e-9, far inside f32 epsilon.
+# Index k is the coefficient of z^k (low -> high).
+_SIN_POLY = [((-1) ** k) / math.factorial(2 * k + 1) for k in range(8)]
+_COS_POLY = [((-1) ** k) / math.factorial(2 * k) for k in range(8)]
+# f64 sets: the same Taylor series, one term further out each side; degree 22 in z
+# gives a remainder < 1e-45 on |r| <= pi/2, far below f64 epsilon.
+_SIN_POLY_F64 = [((-1) ** k) / math.factorial(2 * k + 1) for k in range(23)]
+_COS_POLY_F64 = [((-1) ** k) / math.factorial(2 * k) for k in range(23)]
 
 
 # ============================================================================
@@ -31,6 +50,7 @@ class WasmValType(Enum):
     I64 = "i64"
     F32 = "f32"
     F64 = "f64"
+    V128 = "v128"
     FUNCREF = "funcref"
     EXTERNREF = "externref"
 
@@ -85,6 +105,9 @@ def lower_type_to_wasm(type_expr: TypeExpr) -> WasmValType:
         prim_map = {
             'int': WasmValType.I32,
             'float': WasmValType.F64,
+            'f64': WasmValType.F64,
+            'float32': WasmValType.F32,
+            'f32': WasmValType.F32,
             'bool': WasmValType.I32,
             'string': WasmValType.I32,  # pointer to string in linear memory
             'void': WasmValType.I32,    # dummy
@@ -92,6 +115,15 @@ def lower_type_to_wasm(type_expr: TypeExpr) -> WasmValType:
         }
         return prim_map.get(type_expr.value, WasmValType.I32)
     elif type_expr.kind in ('struct', 'generic'):
+        # A bare `f32`/`f64` annotation parses as a *struct-kind* type name (the
+        # parser's type-name whitelist is the builtin list), so map the float
+        # spellings before falling back to the i32 pointer default. Without this a
+        # `let a: f32 = amps[i]` declared an i32 local and then stored an f32 into
+        # it, producing invalid WAT that only failed inside wasmtime.
+        if type_expr.value == 'f32' or type_expr.value == 'float32':
+            return WasmValType.F32
+        if type_expr.value == 'f64' or type_expr.value == 'float':
+            return WasmValType.F64
         return WasmValType.I32  # pointer to heap object
     elif type_expr.kind == 'func':
         return WasmValType.FUNCREF
@@ -136,6 +168,7 @@ class CompilerState:
     globals: Dict[str, WasmGlobal] = field(default_factory=dict)
     struct_layouts: Dict[str, Dict[str, Tuple[int, WasmValType]]] = field(default_factory=dict)
     struct_sizes: Dict[str, int] = field(default_factory=dict)
+    struct_field_types: Dict[str, Dict[str, object]] = field(default_factory=dict)
     string_literals: Dict[str, int] = field(default_factory=dict)
     next_string_offset: int = 0
     memory_pages: int = 1  # 64KB; the emitter grows this when a program needs a heap
@@ -163,6 +196,10 @@ class WasmFunction:
     body: List[str]  # WASM instructions as strings
     is_async: bool = False
     is_export: bool = False
+    # SVL-level parameter type annotations, in declaration order. WASM types cannot
+    # distinguish an `int` (raw data pointer) from an array handle, but the codegen
+    # boundary does: an array value carries a 4-byte length word, an `int` does not.
+    svl_params: Optional[List[Any]] = None
 
 
 # ============================================================================
@@ -187,8 +224,9 @@ HOST_IMPORT_SIGS = {
 class WasmCompiler:
     """SVL to WASM compiler."""
     
-    def __init__(self, deterministic: bool = True):
+    def __init__(self, deterministic: bool = True, export_all: bool = False):
         self.deterministic = deterministic
+        self.export_all = export_all
         self.state = CompilerState()
         # Top-level const/var names whose initializer is not a constant expression
         # (the WASM MVP cannot lower those).
@@ -281,7 +319,8 @@ class WasmCompiler:
                         locals=[],
                         body=[],
                         is_async=False,  # TODO: detect ASYNC
-                        is_export=(item.name == 'main')
+                        is_export=(item.name == 'main' or self.export_all),
+                        svl_params=[p.type_ann for p in item.params],
                     )
                 elif isinstance(item, StructDecl):
                     if item.name not in self.state.sorted_structs:
@@ -365,10 +404,16 @@ class WasmCompiler:
         """
         def known(t):
             return (t is not None and not isinstance(t, TypeVar) and t.kind == 'prim'
-                    and bool(t.args) and t.args[0] in ('int', 'float', 'bool'))
+                    and bool(t.args) and t.args[0] in ('int', 'float', 'float32', 'bool'))
 
         if not (known(left) and known(right)):
             return None
+        if is_float32(left) or is_float32(right):
+            if is_float64(left) or is_float64(right):
+                return 'f64'
+            if is_int(left) or is_int(right):
+                return 'mixed'
+            return 'f32'
         if is_float(left) or is_float(right):
             return 'mixed' if (is_int(left) or is_int(right)) else 'f64'
         return 'i32'
@@ -383,6 +428,27 @@ class WasmCompiler:
         name = f"__{prefix}{self._temp_counter}"
         self._temp_counter += 1
         func.locals.append((name, WasmValType.I32))
+        return name
+
+    def _temp_v128_local(self, func: 'WasmFunction', prefix: str) -> str:
+        """Declare a fresh v128 scratch local and return its name."""
+        name = f"__{prefix}{self._temp_counter}"
+        self._temp_counter += 1
+        func.locals.append((name, WasmValType.V128))
+        return name
+
+    def _temp_f32_local(self, func: 'WasmFunction', prefix: str) -> str:
+        """Declare a fresh f32 scratch local and return its name."""
+        name = f"__{prefix}{self._temp_counter}"
+        self._temp_counter += 1
+        func.locals.append((name, WasmValType.F32))
+        return name
+
+    def _temp_f64_local(self, func: 'WasmFunction', prefix: str) -> str:
+        """Declare a fresh f64 scratch local and return its name."""
+        name = f"__{prefix}{self._temp_counter}"
+        self._temp_counter += 1
+        func.locals.append((name, WasmValType.F64))
         return name
 
     def _compute_struct_layouts(self, program: Program):
@@ -400,6 +466,9 @@ class WasmCompiler:
                         layout[field.name] = (offset, field_type)
                         offset += 4 if field_type in (WasmValType.I32, WasmValType.F32) else 8
                     self.state.struct_layouts[item.name] = layout
+                    self.state.struct_field_types[item.name] = {
+                        field.name: field.type_ann for field in item.fields
+                    }
                     # Round the size up to 4 bytes so consecutive allocations stay aligned.
                     self.state.struct_sizes[item.name] = (offset + 3) // 4 * 4
     
@@ -520,7 +589,9 @@ class WasmCompiler:
 
     def _callee_yields_value(self, name: str) -> bool:
         """True if calling `name` produces a result value."""
-        if name in ('print', 'print_int', 'putc', 'clear', 'free'):
+        if name in ('print', 'print_int', 'putc', 'clear', 'free', 'simd_add4',
+                   'simd_add4_at', 'simd_add16_at', 'simd_swap4_at', 'simd_h4_at',
+                   'simd_h16_at', 'simd_scale4'):
             return False                      # void host imports / builtins
         for fn_name, fn in self.state.functions.items():
             if fn_name == name or fn_name.endswith(f'${name}'):
@@ -533,10 +604,7 @@ class WasmCompiler:
         local_idx = self.state.local_counter
         self.state.local_counter += 1
         
-        # Compile value
-        self._compile_expr(stmt.value)
-        
-        # Store to local. The valtype comes from the annotation when there is one, and
+        # Compile value. The valtype comes from the annotation when there is one, and
         # from the type checker's inferred type otherwise -- `let x = 1.5` used to emit an
         # i32 local holding an f64 literal (invalid WAT that still parsed).
         func = self.state.current_function
@@ -545,6 +613,10 @@ class WasmCompiler:
         else:
             val_type = self._valtype_for_inferred(
                 self._inferred_local_type(func.name, stmt.name), WasmValType.I32)
+        if val_type == WasmValType.F32 or val_type == WasmValType.F64:
+            self._compile_value_as(stmt.value, val_type)
+        else:
+            self._compile_expr(stmt.value)
         func.locals.append((stmt.name, val_type))
         func.body.append(f'local.set ${stmt.name}')
         
@@ -569,11 +641,21 @@ class WasmCompiler:
             self._local_struct_types[(func.name, stmt.name)] = struct_name
 
         # Track which locals hold arrays ([len, e0, ...] handles) so `for x in a` can
-        # be lowered to an index scan instead of the (broken) iterator protocol.
-        if isinstance(stmt.value, (ArrayLit, CallExpr)) and (
-                isinstance(stmt.value, ArrayLit)
-                or (isinstance(stmt.value, CallExpr) and stmt.value.callee == 'zeros')):
-            self._array_locals.add(stmt.name)
+        # be lowered to an index scan instead of the (broken) iterator protocol.  Keys
+        # are (function, name) so same-named locals in different functions do not
+        # collide.  The annotation on an array local is usually plain `int` (SVL spells
+        # array handles as `int`), so the initializer matters, not the annotation.
+        value = stmt.value
+        if value is None:
+            return
+        if isinstance(value, (ArrayLit, CallExpr)) and (
+                isinstance(value, ArrayLit)
+                or (isinstance(value, CallExpr) and value.callee in ('zeros', 'zeros_f32', 'zeros_f64'))):
+            self._array_locals.add((func.name, stmt.name))
+        elif isinstance(value, Ident) and (func.name, value.name) in self._array_locals:
+            # Aliasing another handle keeps the header; indexing or passing it to a
+            # raw-`int` parameter must still treat it as an array.
+            self._array_locals.add((func.name, stmt.name))
 
     def _is_array_iterable(self, expr) -> bool:
         """True when `for var in <expr>` can be scanned as an array."""
@@ -582,7 +664,7 @@ class WasmCompiler:
         if isinstance(expr, CallExpr) and expr.callee == 'zeros':
             return True
         if isinstance(expr, Ident):
-            return expr.name in self._array_locals
+            return self._is_array_handle_expr(expr)
         t = self._inferred_expr_type(expr)
         return bool(t is not None and getattr(t, 'kind', None) in ('array', 'tuple'))
 
@@ -695,8 +777,79 @@ class WasmCompiler:
             f"this iterable is not supported (line {getattr(stmt, 'line', '?')})"
         )
 
+    def _literal_int(self, expr) -> int:
+        if isinstance(expr, Literal) and getattr(expr, 'literal_type', None) == 'int':
+            return int(expr.value)
+        raise SyntaxError(f"unsupported unrollable loop bound at line {getattr(expr, 'line', '?')}")
+
+    def _assigns_to_name(self, node, name: str) -> bool:
+        fields = getattr(node, '__dataclass_fields__', {})
+        for field in fields:
+            value = getattr(node, field, None)
+            if field == 'target' and isinstance(value, Ident) and value.name == name:
+                return True
+            if value is None:
+                continue
+            if hasattr(value, '__dataclass_fields__'):
+                if self._assigns_to_name(value, name):
+                    return True
+            elif isinstance(value, list):
+                for item in value:
+                    if hasattr(item, '__dataclass_fields__') and self._assigns_to_name(item, name):
+                        return True
+        return False
+
+    def _can_unroll_range(self, stmt: ForStmt, start_expr, end_expr) -> bool:
+        try:
+            start = self._literal_int(start_expr)
+            end = self._literal_int(end_expr)
+        except SyntaxError:
+            return False
+        if start < 0 or end < start or end - start > 8:
+            return False
+        if self._assigns_to_name(stmt.body, stmt.var):
+            return False
+        # Nested loops or control flow would make a blind copy observably different.
+        if self._has_nested_loop(stmt.body):
+            return False
+        return True
+
+    def _has_nested_loop(self, node) -> bool:
+        fields = getattr(node, '__dataclass_fields__', {})
+        for field in fields:
+            if field in ('var', 'name', 'callee'):
+                continue
+            value = getattr(node, field, None)
+            if value is None:
+                continue
+            if isinstance(value, (WhileStmt, ForStmt)):
+                return True
+            if hasattr(value, '__dataclass_fields__'):
+                if self._has_nested_loop(value):
+                    return True
+            elif isinstance(value, list):
+                for item in value:
+                    if isinstance(item, (WhileStmt, ForStmt)):
+                        return True
+        return False
+
     def _compile_range_for_stmt(self, stmt: ForStmt, start_expr, end_expr):
         """Lower `for <var> in <start>..<end>` to a counting loop over [start, end)."""
+        # Fixed, small, side-effect-free trip counts are unrolled. This is the
+        # loop-unrolling hook: a constant gate loop (e.g. 0..8 for three qubits)
+        # becomes straight-line code with no loop bookkeeping.
+        if self._can_unroll_range(stmt, start_expr, end_expr):
+            start = self._literal_int(start_expr)
+            end = self._literal_int(end_expr)
+            func = self.state.current_function
+            if stmt.var not in [name for name, _ in func.locals]:
+                func.locals.append((stmt.var, WasmValType.I32))
+            for k in range(end - start):
+                func.body.append(f'i32.const {start + k}')
+                func.body.append(f'local.set ${stmt.var}')
+                self._compile_block(stmt.body)
+            return
+
         func = self.state.current_function
         
         # var = start
@@ -932,7 +1085,11 @@ class WasmCompiler:
                 self._compile_expr(expr.value)
                 func.body.append(wasm_op)
             else:
-                self._compile_expr(expr.value)
+                val_type = (self.state.globals[target.name].val_type if is_global
+                            else self._valtype_for_inferred(
+                                self._inferred_local_type(func.name, target.name),
+                                WasmValType.I32))
+                self._compile_value_as(expr.value, val_type)
             func.body.append(f'{set_op} ${target.name}')
             return
 
@@ -940,7 +1097,8 @@ class WasmCompiler:
             addr = self._temp_local(func, 'lval')
             self._emit_element_addr(target)
             func.body.append(f'local.set ${addr}')
-            self._emit_store(addr, compound, expr.value, 0)
+            elem = self._array_elem_type(target.left)
+            self._emit_store(addr, compound, expr.value, 0, elem or 'i32')
             return
 
         if isinstance(target, FieldAccess):
@@ -965,6 +1123,7 @@ class WasmCompiler:
             '<<=': 'i32.shl', '>>=': 'i32.shr_s',
         }
         f64_ops = {'+=': 'f64.add', '-=': 'f64.sub', '*=': 'f64.mul', '/=': 'f64.div'}
+        f32_ops = {'+=': 'f32.add', '-=': 'f32.sub', '*=': 'f32.mul', '/=': 'f32.div'}
         val_type = None
         if is_global:
             val_type = self.state.globals[name].val_type
@@ -973,6 +1132,14 @@ class WasmCompiler:
                 if local_name == name:
                     val_type = local_type
                     break
+        if val_type == WasmValType.F32:
+            wasm_op = f32_ops.get(operator)
+            if wasm_op is None:
+                raise SyntaxError(
+                    f"unsupported compound assignment '{operator}' on a float32 "
+                    f"(line {getattr(self.state.current_function, 'name', '?')})"
+                )
+            return wasm_op
         if val_type == WasmValType.F64:
             wasm_op = f64_ops.get(operator)
             if wasm_op is None:
@@ -986,11 +1153,37 @@ class WasmCompiler:
             raise SyntaxError(f"unsupported assignment operator '{operator}'")
         return wasm_op
 
-    def _emit_store(self, addr_local: str, compound: Optional[str], value_expr, offset: int = 0):
-        """Emit `[addr, value] i32.store` for a memory target whose address is in a local."""
+    def _compile_value_as(self, value_expr, val_type: WasmValType):
+        """Compile a value, widening/narrowing to the target's WASM valtype."""
+        if val_type == WasmValType.F32:
+            if getattr(value_expr, 'callee', None) == 'f32':
+                self._compile_expr(value_expr)
+                return
+            vt = self._inferred_expr_type(value_expr)
+            if (isinstance(value_expr, Literal)
+                    and getattr(value_expr, 'literal_type', None) == 'float') or is_float64(vt):
+                self._compile_expr(value_expr)
+                self.state.current_function.body.append('f32.demote_f64')
+                return
+        elif val_type == WasmValType.F64:
+            vt = self._inferred_expr_type(value_expr)
+            if is_float32(vt):
+                self._compile_expr(value_expr)
+                self.state.current_function.body.append('f64.promote_f32')
+                return
+        self._compile_expr(value_expr)
+
+    def _emit_store(self, addr_local: str, compound: Optional[str], value_expr, offset: int = 0, valtype: str = 'i32'):
+        """Emit `[addr, value] store` for a memory target whose address is in a local."""
         func = self.state.current_function
-        load = f'i32.load offset={offset}' if offset else 'i32.load'
-        store = f'i32.store offset={offset}' if offset else 'i32.store'
+        if valtype == 'float32':
+            load, store = 'f32.load', 'f32.store'
+        elif valtype == 'float':
+            load, store = 'f64.load', 'f64.store'
+        else:
+            load, store = 'i32.load', 'i32.store'
+        load = f'{load} offset={offset}' if offset else load
+        store = f'{store} offset={offset}' if offset else store
         func.body.append(f'local.get ${addr_local}')
         if compound:
             func.body.append(f'local.get ${addr_local}')
@@ -998,7 +1191,12 @@ class WasmCompiler:
             self._compile_expr(value_expr)
             func.body.append(compound)
         else:
-            self._compile_expr(value_expr)
+            if valtype == 'float32':
+                self._compile_value_as(value_expr, WasmValType.F32)
+            elif valtype == 'float':
+                self._compile_value_as(value_expr, WasmValType.F64)
+            else:
+                self._compile_expr(value_expr)
         func.body.append(store)
     
     def _compile_ternary_expr(self, expr: TernaryExpr):
@@ -1038,9 +1236,8 @@ class WasmCompiler:
             func.body.append('end')
             return
 
-        self._compile_expr(expr.left)
-        self._compile_expr(expr.right)
-        
+        left_type = self._inferred_expr_type(expr.left)
+        right_type = self._inferred_expr_type(expr.right)
         func = self.state.current_function
         op_map = {
             '+': 'i32.add', '-': 'i32.sub', '*': 'i32.mul', '/': 'i32.div_s',
@@ -1052,25 +1249,31 @@ class WasmCompiler:
             '&': 'i32.and', '|': 'i32.or', '^': 'i32.xor',
             '<<': 'i32.shl', '>>': 'i32.shr_s',
         }
+        f32_map = {
+            '+': 'f32.add', '-': 'f32.sub', '*': 'f32.mul', '/': 'f32.div',
+            '==': 'f32.eq', '!=': 'f32.ne',
+            '<': 'f32.lt', '>': 'f32.gt', '<=': 'f32.le', '>=': 'f32.ge',
+        }
         f64_map = {
             '+': 'f64.add', '-': 'f64.sub', '*': 'f64.mul', '/': 'f64.div',
             '==': 'f64.eq', '!=': 'f64.ne',
             '<': 'f64.lt', '>': 'f64.gt', '<=': 'f64.le', '>=': 'f64.ge',
         }
-
-        # Type-directed operator selection. `&&`/`||` are boolean and stay i32; the
-        # arithmetic/comparison operators follow the inferred operand types. Emitting
-        # `i32.add` for two floats added the bit patterns of two doubles -- a silently
-        # wrong answer -- and a float compared with `i32.lt_s` is invalid WAT.
-        kind = self._arith_kind(self._inferred_expr_type(expr.left),
-                                self._inferred_expr_type(expr.right))
+        kind = self._arith_kind(left_type, right_type)
         if kind == 'mixed':
             raise SyntaxError(
                 f"cannot apply '{expr.operator}' to mixed int and float operands "
                 f"at line {getattr(expr, 'line', '?')} — SVL has no implicit numeric "
                 f"conversion; use an explicit cast"
             )
-        if kind == 'f64' and expr.operator not in ('&&', '||'):
+        if kind == 'f32' and expr.operator not in ('&&', '||'):
+            if expr.operator in ('&', '|', '^', '<<', '>>'):
+                raise SyntaxError(
+                    f"bitwise operator '{expr.operator}' on a float32 at line "
+                    f"{getattr(expr, 'line', '?')}"
+                )
+            wasm_op = f32_map.get(expr.operator)
+        elif kind == 'f64' and expr.operator not in ('&&', '||'):
             if expr.operator == '%':
                 raise SyntaxError(
                     f"float remainder (%) is not supported by the WASM backend "
@@ -1091,15 +1294,28 @@ class WasmCompiler:
                 f"unsupported binary operator '{expr.operator}' "
                 f"at line {getattr(expr, 'line', '?')}"
             )
+
+        # Operands are emitted after the operator is chosen so a mixed f32/f64 pair
+        # can be widened to f64 before the operation. WASM has no implicit conversion.
+        self._compile_operand_as(expr.left, left_type, kind)
+        self._compile_operand_as(expr.right, right_type, kind)
         func.body.append(wasm_op)
-    
+
+    def _compile_operand_as(self, expr, operand_type, kind: str):
+        """Compile an operand, widening f32 -> f64 when the operation is f64."""
+        self._compile_expr(expr)
+        if kind == 'f64' and is_float32(operand_type):
+            self.state.current_function.body.append('f64.promote_f32')
+        elif kind == 'f32' and is_float64(operand_type):
+            self.state.current_function.body.append('f32.demote_f64')
+
     def _compile_unary_expr(self, expr: UnaryExpr):
         func = self.state.current_function
         operand_type = self._inferred_expr_type(expr.operand)
         if expr.operator == '-':
-            if is_float(operand_type):
+            if is_float(operand_type) or is_float32(operand_type):
                 self._compile_expr(expr.operand)
-                func.body.append('f64.neg')
+                func.body.append('f32.neg' if is_float32(operand_type) else 'f64.neg')
                 return
             # Negation is `0 - operand`. The zero MUST be pushed BEFORE the operand:
             # compiling the operand first made this `operand - 0`, i.e. a silent no-op
@@ -1112,7 +1328,7 @@ class WasmCompiler:
         if expr.operator == '!':
             func.body.append('i32.eqz')
         elif expr.operator == '~':
-            if is_float(operand_type):
+            if is_float(operand_type) or is_float32(operand_type):
                 raise SyntaxError(
                     f"bitwise NOT (~) on a float at line {getattr(expr, 'line', '?')}"
                 )
@@ -1125,6 +1341,121 @@ class WasmCompiler:
                 f"at line {getattr(expr, 'line', '?')}"
             )
     
+    def _emit_poly(self, coeffs, z_loc: str, out_loc: str, is_f64: bool):
+        """Horner: out = c0 + c1*z + ... + c[n-1]*z^(n-1) (coeffs low->high)."""
+        f = 'f64' if is_f64 else 'f32'
+        lit = repr if is_f64 else _f32lit
+        func = self.state.current_function
+        func.body.append(f'{f}.const {lit(coeffs[-1])}')
+        func.body.append(f'local.set ${out_loc}')
+        for i in range(len(coeffs) - 2, -1, -1):
+            func.body.append(f'local.get ${out_loc}')
+            func.body.append(f'local.get ${z_loc}')
+            func.body.append(f'{f}.mul')
+            func.body.append(f'{f}.const {lit(coeffs[i])}')
+            func.body.append(f'{f}.add')
+            func.body.append(f'local.set ${out_loc}')
+
+    def _emit_trig(self, is_cos: bool, is_f64: bool):
+        """sin/cos: reduce the argument to [0, pi/2] (mod 2pi + quadrant), evaluate
+        the Taylor polynomial, then re-expand by quadrant and sign. Genuinely f32
+        or f64 -- the argument is never demoted. Accuracy is limited by the
+        reduction (good for all f32/f64 magnitudes; huge |x| loses absolute
+        precision because the quadrant count is a single f32/f64 division).
+        The argument must already be on the stack; leaves the result."""
+        func = self.state.current_function
+        f = 'f64' if is_f64 else 'f32'
+        lit = repr if is_f64 else _f32lit
+        T = (lambda p: self._temp_f64_local(func, p)) if is_f64 else (lambda p: self._temp_f32_local(func, p))
+        I = lambda p: self._temp_local(func, p)
+        C = lambda v: f'{f}.const {lit(v)}'
+        def op(n): return f'{f}.{n}'
+        x = T('x'); func.body.append(f'local.set ${x}')
+        # neg = x < 0
+        neg = I('neg')
+        func.body.append(f'local.get ${x}'); func.body.append(C(0.0)); func.body.append(op('lt'))
+        func.body.append('if'); func.body.append('i32.const 1'); func.body.append(f'local.set ${neg}')
+        func.body.append('else'); func.body.append('i32.const 0'); func.body.append(f'local.set ${neg}'); func.body.append('end')
+        # ax = neg ? -x : x
+        ax = T('ax')
+        func.body.append(f'local.get ${neg}'); func.body.append('if')
+        func.body.append(f'local.get ${x}'); func.body.append(op('neg')); func.body.append(f'local.set ${ax}')
+        func.body.append('else'); func.body.append(f'local.get ${x}'); func.body.append(f'local.set ${ax}'); func.body.append('end')
+        two_pi = T('two_pi'); func.body.append(C(2 * math.pi)); func.body.append(f'local.set ${two_pi}')
+        half = T('half'); func.body.append(C(math.pi / 2)); func.body.append(f'local.set ${half}')
+        # x1 = ax mod 2pi  (ax>=0 so trunc is floor)
+        q2 = I('q2')
+        func.body.append(f'local.get ${ax}'); func.body.append(f'local.get ${two_pi}'); func.body.append(op('div')); func.body.append(f'i32.trunc_{f}_s'); func.body.append(f'local.set ${q2}')
+        q2f = T('q2f'); func.body.append(f'local.get ${q2}'); func.body.append(f'{f}.convert_i32_s'); func.body.append(f'local.set ${q2f}')
+        x1 = T('x1')
+        func.body.append(f'local.get ${ax}'); func.body.append(f'local.get ${q2f}'); func.body.append(f'local.get ${two_pi}'); func.body.append(op('mul')); func.body.append(op('sub')); func.body.append(f'local.set ${x1}')
+        # hq = trunc(x1 / (pi/2)) in 0..3 ; r = x1 - hqf*half
+        hq = I('hq')
+        func.body.append(f'local.get ${x1}'); func.body.append(f'local.get ${half}'); func.body.append(op('div')); func.body.append(f'i32.trunc_{f}_s'); func.body.append(f'local.set ${hq}')
+        hqf = T('hqf'); func.body.append(f'local.get ${hq}'); func.body.append(f'{f}.convert_i32_s'); func.body.append(f'local.set ${hqf}')
+        r = T('r')
+        func.body.append(f'local.get ${x1}'); func.body.append(f'local.get ${hqf}'); func.body.append(f'local.get ${half}'); func.body.append(op('mul')); func.body.append(op('sub')); func.body.append(f'local.set ${r}')
+        # z = r*r
+        z = T('z')
+        func.body.append(f'local.get ${r}'); func.body.append(f'local.get ${r}'); func.body.append(op('mul')); func.body.append(f'local.set ${z}')
+        # sin_r = r*S(z), cos_r = C(z)
+        sp = T('sp'); self._emit_poly(_SIN_POLY_F64 if is_f64 else _SIN_POLY, z, sp, is_f64)
+        sin_r = T('sinr')
+        func.body.append(f'local.get ${r}'); func.body.append(f'local.get ${sp}'); func.body.append(op('mul')); func.body.append(f'local.set ${sin_r}')
+        cp = T('cp'); self._emit_poly(_COS_POLY_F64 if is_f64 else _COS_POLY, z, cp, is_f64)
+        cos_r = T('cosr'); func.body.append(f'local.get ${cp}'); func.body.append(f'local.set ${cos_r}')
+        # re-expand by quadrant (x1 in [0,2pi), hq in 0..3)
+        res = T('res')
+        table = ({0: (sin_r, False), 1: (cos_r, False), 2: (sin_r, True), 3: (cos_r, True)}
+                 if not is_cos else
+                 {0: (cos_r, False), 1: (sin_r, True), 2: (cos_r, True), 3: (sin_r, False)})
+        for qi in range(4):
+            func.body.append(f'local.get ${hq}'); func.body.append(f'i32.const {qi}'); func.body.append('i32.eq'); func.body.append('if')
+            base, negv = table[qi]
+            if negv: func.body.append(f'local.get ${base}'); func.body.append(op('neg'))
+            else: func.body.append(f'local.get ${base}')
+            func.body.append(f'local.set ${res}')
+            func.body.append('end')
+        # sin is odd: flip sign if x < 0 (cos is even, untouched)
+        if not is_cos:
+            func.body.append(f'local.get ${neg}'); func.body.append('if')
+            func.body.append(f'local.get ${res}'); func.body.append(op('neg')); func.body.append(f'local.set ${res}')
+            func.body.append('end')
+        func.body.append(f'local.get ${res}')
+
+    def _callee_function(self, callee: str):
+        """Look up the WasmFunction a resolved call target names (may be None)."""
+        key = callee[1:] if callee.startswith('$') else callee
+        return self.state.functions.get(key)
+
+    @staticmethod
+    def _is_raw_int_ann(ann) -> bool:
+        """True for an SVL `int` type annotation (a raw linear-memory pointer)."""
+        return (ann is not None and getattr(ann, 'kind', None) == 'prim'
+                and getattr(ann, 'value', None) == 'int')
+
+    def _is_array_handle_expr(self, expr) -> bool:
+        """True for an expression that evaluates to an array handle `[len, e0..]`.
+
+        Array literals, the `zeros` family, and identifiers the checker typed as an
+        array or generic handle all carry the header word; passing one where an `int`
+        (raw data pointer) is expected must add the 4-byte header.
+        """
+        if isinstance(expr, ArrayLit):
+            return True
+        if isinstance(expr, CallExpr) and expr.callee in ('zeros', 'zeros_f32', 'zeros_f64'):
+            return True
+        if isinstance(expr, Ident):
+            t = self._inferred_expr_type(expr)
+            if t is None:
+                t = self._inferred_local_type(self.state.current_function.name, expr.name)
+            if t is not None and getattr(t, 'kind', None) in ('array', 'generic', 'tuple'):
+                return True
+            # An `int`-annotated local can still hold a handle (SVL spells arrays
+            # `int`); the let-initializer map records which ones do.
+            return (self.state.current_function.name, expr.name) in self._array_locals
+        return False
+
     def _compile_call_expr(self, expr: CallExpr):
         # `len(x)` — a builtin, not a host import: word 0 of an array or string holds its
         # length, so this works uniformly for both.
@@ -1165,6 +1496,548 @@ class WasmCompiler:
             func.body.append('i32.const 0')
             func.body.append(f'local.get ${n_loc}')
             func.body.append('i32.const 4')
+            func.body.append('i32.mul')
+            func.body.append('memory.fill')
+            func.body.append(f'local.get ${ptr}')
+            return
+        if expr.callee == 'simd_add4' and len(expr.arguments) == 2:
+            func = self.state.current_function
+            a_loc = self._temp_local(func, 'a')
+            b_loc = self._temp_local(func, 'b')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${a_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${b_loc}')
+
+            # Require at least four elements. The array layout is [len, e0...], so
+            # word 0 is the length. Use unsigned compare so negative lengths trap.
+            for arr in (a_loc, b_loc):
+                func.body.append(f'local.get ${arr}')
+                func.body.append('i32.load')
+                func.body.append('i32.const 4')
+                func.body.append('i32.lt_u')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+
+            # One 128-bit load/add/store for the first four f32 lanes. The
+            # allocator does not promise 16-byte alignment, so use align=1. The
+            # v128 temp lets the store use the correct [addr, value] operand order.
+            simd_loc = self._temp_v128_local(func, 'simd')
+            a_ptr = self._temp_local(func, 'a_ptr')
+            func.body.append(f'local.get ${a_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')
+            func.body.append(f'local.set ${a_ptr}')
+            func.body.append(f'local.get ${a_ptr}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.get ${b_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')
+            func.body.append('v128.load align=1')
+            func.body.append('f32x4.add')
+            func.body.append(f'local.set ${simd_loc}')
+            func.body.append(f'local.get ${a_ptr}')
+            func.body.append(f'local.get ${simd_loc}')
+            func.body.append('v128.store align=1')
+            return
+        if expr.callee == 'simd_add4_at' and len(expr.arguments) == 3:
+            # dst[off..off+3] += src[off..off+3]. The offset is in f32 elements.
+            func = self.state.current_function
+            dst_loc = self._temp_local(func, 'dst')
+            src_loc = self._temp_local(func, 'src')
+            off_loc = self._temp_local(func, 'off')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${dst_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${src_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${off_loc}')
+
+            for arr in (dst_loc, src_loc):
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 0')
+                func.body.append('i32.lt_s')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${arr}')
+                func.body.append('i32.load')
+                func.body.append('i32.gt_u')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+
+            dst_data = self._temp_local(func, 'dst_data')
+            src_data = self._temp_local(func, 'src_data')
+            for arr_loc, data_loc in ((dst_loc, dst_data), (src_loc, src_data)):
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${data_loc}')
+
+            tmp_a = self._temp_v128_local(func, 'simd_a')
+            tmp_b = self._temp_v128_local(func, 'simd_b')
+            func.body.append(f'local.get ${dst_data}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.set ${tmp_a}')
+            func.body.append(f'local.get ${src_data}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.set ${tmp_b}')
+            func.body.append(f'local.get ${tmp_a}')
+            func.body.append(f'local.get ${tmp_b}')
+            func.body.append('f32x4.add')
+            func.body.append(f'local.set ${tmp_a}')
+            func.body.append(f'local.get ${dst_data}')
+            func.body.append(f'local.get ${tmp_a}')
+            func.body.append('v128.store align=1')
+            return
+        if expr.callee == 'simd_add16_at' and len(expr.arguments) == 3:
+            # dst[off..off+15] += src[off..off+15], four 128-bit vectors.
+            func = self.state.current_function
+            dst_loc = self._temp_local(func, 'dst')
+            src_loc = self._temp_local(func, 'src')
+            off_loc = self._temp_local(func, 'off')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${dst_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${src_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${off_loc}')
+
+            for arr in (dst_loc, src_loc):
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 0')
+                func.body.append('i32.lt_s')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 16')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${arr}')
+                func.body.append('i32.load')
+                func.body.append('i32.gt_u')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+
+            dst_data = self._temp_local(func, 'dst_data')
+            src_data = self._temp_local(func, 'src_data')
+            for arr_loc, data_loc in ((dst_loc, dst_data), (src_loc, src_data)):
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${data_loc}')
+
+            tmp_a = self._temp_v128_local(func, 'simd_a')
+            tmp_b = self._temp_v128_local(func, 'simd_b')
+            for k in range(4):
+                func.body.append(f'local.get ${dst_data}')
+                func.body.append(f'i32.const {k * 16}')
+                func.body.append('i32.add')
+                func.body.append('v128.load align=1')
+                func.body.append(f'local.set ${tmp_a}')
+                func.body.append(f'local.get ${src_data}')
+                func.body.append(f'i32.const {k * 16}')
+                func.body.append('i32.add')
+                func.body.append('v128.load align=1')
+                func.body.append(f'local.set ${tmp_b}')
+                func.body.append(f'local.get ${tmp_a}')
+                func.body.append(f'local.get ${tmp_b}')
+                func.body.append('f32x4.add')
+                func.body.append(f'local.set ${tmp_a}')
+                func.body.append(f'local.get ${dst_data}')
+                func.body.append(f'i32.const {k * 16}')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${tmp_a}')
+                func.body.append('v128.store align=1')
+            return
+        if expr.callee == 'simd_swap4_at' and len(expr.arguments) == 4:
+            # arr[oi+off..oi+off+3] <-> arr[oj+off..oj+off+3], four f32 lanes.
+            func = self.state.current_function
+            arr_loc = self._temp_local(func, 'arr')
+            oi_loc = self._temp_local(func, 'oi')
+            oj_loc = self._temp_local(func, 'oj')
+            off_loc = self._temp_local(func, 'off')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${arr_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${oi_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${oj_loc}')
+            self._compile_expr(expr.arguments[3])
+            func.body.append(f'local.set ${off_loc}')
+
+            for base_loc in (oi_loc, oj_loc):
+                idx_loc = self._temp_local(func, 'idx')
+                func.body.append(f'local.get ${base_loc}')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${idx_loc}')
+                func.body.append(f'local.get ${idx_loc}')
+                func.body.append('i32.const 0')
+                func.body.append('i32.lt_s')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+                func.body.append(f'local.get ${idx_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.load')
+                func.body.append('i32.gt_u')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+
+            a_data = self._temp_local(func, 'a_data')
+            b_data = self._temp_local(func, 'b_data')
+            for base_loc, data_loc in ((oi_loc, a_data), (oj_loc, b_data)):
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${base_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append('i32.add')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${data_loc}')
+
+            tmp_a = self._temp_v128_local(func, 'simd_a')
+            tmp_b = self._temp_v128_local(func, 'simd_b')
+            func.body.append(f'local.get ${a_data}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.set ${tmp_a}')
+            func.body.append(f'local.get ${b_data}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.set ${tmp_b}')
+            func.body.append(f'local.get ${b_data}')
+            func.body.append(f'local.get ${tmp_a}')
+            func.body.append('v128.store align=1')
+            func.body.append(f'local.get ${a_data}')
+            func.body.append(f'local.get ${tmp_b}')
+            func.body.append('v128.store align=1')
+            return
+        if expr.callee == 'simd_h4_at' and len(expr.arguments) == 4:
+            # a[off..off+3] <- (a+b)*h, b[off..off+3] <- (a-b)*h.
+            func = self.state.current_function
+            arr_loc = self._temp_local(func, 'arr')
+            oi_loc = self._temp_local(func, 'oi')
+            oj_loc = self._temp_local(func, 'oj')
+            off_loc = self._temp_local(func, 'off')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${arr_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${oi_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${oj_loc}')
+            self._compile_expr(expr.arguments[3])
+            func.body.append(f'local.set ${off_loc}')
+
+            for base_loc in (oi_loc, oj_loc):
+                idx_loc = self._temp_local(func, 'idx')
+                func.body.append(f'local.get ${base_loc}')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${idx_loc}')
+                func.body.append(f'local.get ${idx_loc}')
+                func.body.append('i32.const 0')
+                func.body.append('i32.lt_s')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+                func.body.append(f'local.get ${idx_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.load')
+                func.body.append('i32.gt_u')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+
+            a_data = self._temp_local(func, 'a_data')
+            b_data = self._temp_local(func, 'b_data')
+            for base_loc, data_loc in ((oi_loc, a_data), (oj_loc, b_data)):
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${base_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append('i32.add')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${data_loc}')
+
+            tmp_a = self._temp_v128_local(func, 'simd_a')
+            tmp_b = self._temp_v128_local(func, 'simd_b')
+            tmp_sum = self._temp_v128_local(func, 'simd_sum')
+            tmp_diff = self._temp_v128_local(func, 'simd_diff')
+            func.body.append(f'local.get ${a_data}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.set ${tmp_a}')
+            func.body.append(f'local.get ${b_data}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.set ${tmp_b}')
+            func.body.append(f'local.get ${tmp_a}')
+            func.body.append(f'local.get ${tmp_b}')
+            func.body.append('f32x4.add')
+            func.body.append(f'local.set ${tmp_sum}')
+            func.body.append(f'local.get ${tmp_a}')
+            func.body.append(f'local.get ${tmp_b}')
+            func.body.append('f32x4.sub')
+            func.body.append(f'local.set ${tmp_diff}')
+            func.body.append(f'local.get ${tmp_sum}')
+            func.body.append('f32.const 0.70710678118654752440')
+            func.body.append('f32x4.splat')
+            func.body.append('f32x4.mul')
+            func.body.append(f'local.set ${tmp_a}')
+            func.body.append(f'local.get ${tmp_diff}')
+            func.body.append('f32.const 0.70710678118654752440')
+            func.body.append('f32x4.splat')
+            func.body.append('f32x4.mul')
+            func.body.append(f'local.set ${tmp_b}')
+            func.body.append(f'local.get ${a_data}')
+            func.body.append(f'local.get ${tmp_a}')
+            func.body.append('v128.store align=1')
+            func.body.append(f'local.get ${b_data}')
+            func.body.append(f'local.get ${tmp_b}')
+            func.body.append('v128.store align=1')
+            return
+        if expr.callee == 'simd_h16_at' and len(expr.arguments) == 4:
+            # a[off..off+15] <- (a+b)*h, b[off..off+15] <- (a-b)*h,
+            # sixteen f32 lanes as four 128-bit vectors.
+            func = self.state.current_function
+            arr_loc = self._temp_local(func, 'arr')
+            oi_loc = self._temp_local(func, 'oi')
+            oj_loc = self._temp_local(func, 'oj')
+            off_loc = self._temp_local(func, 'off')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${arr_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${oi_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${oj_loc}')
+            self._compile_expr(expr.arguments[3])
+            func.body.append(f'local.set ${off_loc}')
+
+            for base_loc in (oi_loc, oj_loc):
+                idx_loc = self._temp_local(func, 'idx')
+                func.body.append(f'local.get ${base_loc}')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${idx_loc}')
+                func.body.append(f'local.get ${idx_loc}')
+                func.body.append('i32.const 0')
+                func.body.append('i32.lt_s')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+                func.body.append(f'local.get ${idx_loc}')
+                func.body.append('i32.const 16')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.load')
+                func.body.append('i32.gt_u')
+                func.body.append('if')
+                func.body.append('unreachable')
+                func.body.append('end')
+
+            a_data = self._temp_local(func, 'a_data')
+            b_data = self._temp_local(func, 'b_data')
+            for base_loc, data_loc in ((oi_loc, a_data), (oj_loc, b_data)):
+                func.body.append(f'local.get ${arr_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${base_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append(f'local.get ${off_loc}')
+                func.body.append('i32.const 4')
+                func.body.append('i32.mul')
+                func.body.append('i32.add')
+                func.body.append('i32.add')
+                func.body.append(f'local.set ${data_loc}')
+
+            tmp_a = self._temp_v128_local(func, 'simd_a')
+            tmp_b = self._temp_v128_local(func, 'simd_b')
+            tmp_sum = self._temp_v128_local(func, 'simd_sum')
+            tmp_diff = self._temp_v128_local(func, 'simd_diff')
+            for k in range(4):
+                func.body.append(f'local.get ${a_data}')
+                func.body.append(f'i32.const {k * 16}')
+                func.body.append('i32.add')
+                func.body.append('v128.load align=1')
+                func.body.append(f'local.set ${tmp_a}')
+                func.body.append(f'local.get ${b_data}')
+                func.body.append(f'i32.const {k * 16}')
+                func.body.append('i32.add')
+                func.body.append('v128.load align=1')
+                func.body.append(f'local.set ${tmp_b}')
+                func.body.append(f'local.get ${tmp_a}')
+                func.body.append(f'local.get ${tmp_b}')
+                func.body.append('f32x4.add')
+                func.body.append(f'local.set ${tmp_sum}')
+                func.body.append(f'local.get ${tmp_a}')
+                func.body.append(f'local.get ${tmp_b}')
+                func.body.append('f32x4.sub')
+                func.body.append(f'local.set ${tmp_diff}')
+                func.body.append(f'local.get ${tmp_sum}')
+                func.body.append('f32.const 0.70710678118654752440')
+                func.body.append('f32x4.splat')
+                func.body.append('f32x4.mul')
+                func.body.append(f'local.set ${tmp_a}')
+                func.body.append(f'local.get ${tmp_diff}')
+                func.body.append('f32.const 0.70710678118654752440')
+                func.body.append('f32x4.splat')
+                func.body.append('f32x4.mul')
+                func.body.append(f'local.set ${tmp_b}')
+                func.body.append(f'local.get ${a_data}')
+                func.body.append(f'i32.const {k * 16}')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${tmp_a}')
+                func.body.append('v128.store align=1')
+                func.body.append(f'local.get ${b_data}')
+                func.body.append(f'i32.const {k * 16}')
+                func.body.append('i32.add')
+                func.body.append(f'local.get ${tmp_b}')
+                func.body.append('v128.store align=1')
+            return
+        if expr.callee == 'simd_scale4' and len(expr.arguments) == 3:
+            # a[off..off+3] *= s. The offset is in f32 elements.
+            func = self.state.current_function
+            a_loc = self._temp_local(func, 'a')
+            s_loc = self._temp_f32_local(func, 's')
+            off_loc = self._temp_local(func, 'off')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${a_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${s_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${off_loc}')
+
+            func.body.append(f'local.get ${off_loc}')
+            func.body.append('i32.const 0')
+            func.body.append('i32.lt_s')
+            func.body.append('if')
+            func.body.append('unreachable')
+            func.body.append('end')
+            func.body.append(f'local.get ${off_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')
+            func.body.append(f'local.get ${a_loc}')
+            func.body.append('i32.load')
+            func.body.append('i32.gt_u')
+            func.body.append('if')
+            func.body.append('unreachable')
+            func.body.append('end')
+
+            a_data = self._temp_local(func, 'a_data')
+            func.body.append(f'local.get ${a_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')
+            func.body.append(f'local.get ${off_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.mul')
+            func.body.append('i32.add')
+            func.body.append(f'local.set ${a_data}')
+
+            tmp = self._temp_v128_local(func, 'simd_scale')
+            func.body.append(f'local.get ${a_data}')
+            func.body.append('v128.load align=1')
+            func.body.append(f'local.set ${tmp}')
+            func.body.append(f'local.get ${a_data}')
+            func.body.append(f'local.get ${s_loc}')
+            func.body.append('f32x4.splat')
+            func.body.append(f'local.get ${tmp}')
+            func.body.append('f32x4.mul')
+            func.body.append('v128.store align=1')
+            return
+        if expr.callee == 'f32_bits' and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._compile_value_as(expr.arguments[0], WasmValType.F32)
+            func.body.append('i32.reinterpret_f32')
+            return
+        if expr.callee == 'f32_to_i32' and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._compile_value_as(expr.arguments[0], WasmValType.F32)
+            func.body.append('i32.trunc_f32_s')
+            return
+        # `sin_f32`/`cos_f32` (and the f64 variants, computed in f32 then widened):
+        # embedded polynomial reduce/expand — no libm, no host import.
+        if expr.callee in ('sin_f32', 'cos_f32') and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._compile_value_as(expr.arguments[0], WasmValType.F32)
+            self._emit_trig(expr.callee == 'cos_f32', is_f64=False)
+            return
+        if expr.callee in ('sin_f64', 'cos_f64') and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._compile_value_as(expr.arguments[0], WasmValType.F64)
+            self._emit_trig(expr.callee == 'cos_f64', is_f64=True)
+            return
+        if expr.callee == 'f32' and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._compile_expr(expr.arguments[0])
+            func.body.append('f32.demote_f64')
+            return
+        # int -> float conversions.  `int_to_f32` was already in the type
+        # checker's builtin table but had no codegen; add the f64 form for the
+        # same reason (SVL has no implicit int<->float conversion).
+        if expr.callee == 'int_to_f32' and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._compile_expr(expr.arguments[0])
+            func.body.append('f32.convert_i32_s')
+            return
+        if expr.callee == 'int_to_f64' and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._compile_expr(expr.arguments[0])
+            func.body.append('f64.convert_i32_s')
+            return
+        # `zeros_f32(n)` / `zeros_f64(n)` allocate a flat, zeroed, type-tagged
+        # array. Layout is [len, e0, ...] with 4- or 8-byte elements; the type
+        # checker records the element type so index codegen picks f32/f64.load/store.
+        if expr.callee in ('zeros_f32', 'zeros_f64') and len(expr.arguments) == 1:
+            func = self.state.current_function
+            self._uses_heap = True
+            n_loc = self._temp_local(func, 'n')
+            ptr = self._temp_local(func, 'arr')
+            elem_bytes = 4 if expr.callee == 'zeros_f32' else 8
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${n_loc}')
+            func.body.append('i32.const 4')
+            func.body.append(f'local.get ${n_loc}')
+            func.body.append(f'i32.const {elem_bytes}')
+            func.body.append('i32.mul')
+            func.body.append('i32.add')
+            func.body.append('call $alloc')
+            func.body.append(f'local.set ${ptr}')
+            func.body.append(f'local.get ${ptr}')
+            func.body.append(f'local.get ${n_loc}')
+            func.body.append('i32.store')
+            func.body.append(f'local.get ${ptr}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')
+            func.body.append('i32.const 0')
+            func.body.append(f'local.get ${n_loc}')
+            func.body.append(f'i32.const {elem_bytes}')
             func.body.append('i32.mul')
             func.body.append('memory.fill')
             func.body.append(f'local.get ${ptr}')
@@ -1217,9 +2090,22 @@ class WasmCompiler:
                 f"print() does not support {tname or 'this'} argument "
                 f"(line {getattr(expr, 'line', '?')})"
             )
-        for arg in expr.arguments:
-            self._compile_expr(arg)
         func = self.state.current_function
+        target = self._callee_function(callee)
+        param_anns = target.svl_params if target is not None else None
+        for i, arg in enumerate(expr.arguments):
+            # An array value carries a 4-byte length word; an `int` parameter is a raw
+            # data pointer (see _is_int_expr), so hand it the data address. Without
+            # this the callee reads the length word as the first element and drops the
+            # last one.
+            if (param_anns is not None and i < len(param_anns)
+                    and self._is_raw_int_ann(param_anns[i])
+                    and self._is_array_handle_expr(arg)):
+                self._compile_expr(arg)
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
+            else:
+                self._compile_expr(arg)
         func.body.append(f'call {callee}')
 
     def _arg_type_name(self, expr) -> Optional[str]:
@@ -1339,8 +2225,19 @@ class WasmCompiler:
                     f"(at line {getattr(field_init, 'line', '?')})"
                 )
             offset, _ftype = layout[field_init.name]
+            svl_fields = self.state.struct_field_types.get(expr.name, {})
+            fann = svl_fields.get(field_init.name)
             func.body.append(f'local.get ${ptr}')
             self._compile_expr(field_init.value)
+            # An `int` field is a raw data pointer: when the initialiser is an array
+            # handle, store its data address, not the length-prefixed handle. Storing
+            # the handle made every later `s.mag` read the length word as element 0
+            # and drop the last limb (shifted copies through log_from_parts).
+            if (getattr(fann, 'kind', None) == 'prim'
+                    and getattr(fann, 'value', None) == 'int'
+                    and self._is_array_handle_expr(field_init.value)):
+                func.body.append('i32.const 4')
+                func.body.append('i32.add')
             func.body.append(f'i32.store offset={offset}' if offset else 'i32.store')
             provided.add(field_init.name)
         missing = [n for n in layout if n not in provided]
@@ -1463,14 +2360,88 @@ class WasmCompiler:
             )
         return layout[node.right.name]
 
+    def _array_elem_type(self, left) -> Optional[str]:
+        """Element primitive name of an array expression, or None for i32."""
+        # `c.re[i]` where `re` is an array field: the inferred expression type for a
+        # struct-field path can still be the backend's i32 slot, so read the field's
+        # declared type from the struct declaration.
+        if isinstance(left, FieldAccess):
+            struct_name = self._struct_type_of(left.left)
+            decls = self.state.struct_field_types.get(struct_name, {})
+            ann = decls.get(left.right.name)
+            if getattr(ann, 'kind', None) == 'array':
+                elem = getattr(ann, 'value', None)
+                # The element annotation may arrive as kind='prim' (e.g. `float32`)
+                # or kind='struct' (the parser treats a bare `f32` as a struct type
+                # name), so accept both and canonicalise the aliases. Without this
+                # `a.re[i] = x` on a `[f32]` field emitted an i32.store of an f32
+                # value and the module failed validation.
+                if (getattr(elem, 'kind', None) in ('prim', 'struct')
+                        and getattr(elem, 'value', None) in ('f32', 'f64', 'float32', 'float')):
+                    return {'f32': 'float32', 'f64': 'float'}.get(elem.value, elem.value)
+        t = self._inferred_expr_type(left)
+        if getattr(t, 'kind', None) != 'array':
+            # An index's base is often an Ident whose own expression type is not the
+            # recorded binding; fall back to the local's inferred type.
+            if isinstance(left, Ident):
+                t = self._inferred_local_type(self.state.current_function.name, left.name)
+        if t is not None and getattr(t, 'kind', None) == 'array' and getattr(t, 'args', None):
+            elem = t.args[0]
+            if getattr(elem, 'kind', None) == 'prim' and getattr(elem, 'args', None):
+                return {'f32': 'float32', 'f64': 'float'}.get(elem.args[0], elem.args[0])
+        return None
+
+    def _is_int_expr(self, expr) -> bool:
+        """True for an expression statically typed as SVL `int`.
+
+        `int` is a raw linear-memory pointer, so `p[i]` must be zero-based:
+        address `p + 4*i`. A `[i32]` array is passed with a 4-byte header (its
+        length), so data starts at `p + 4 + 4*i` and needs a bounds check.
+        Conflating the two was the bug that shifted every buffer by one word and
+        read the length word as the first pixel.
+        """
+        # An array handle annotated `int` still carries its header word; indexing
+        # it must be header-aware.  (The annotation alone cannot tell the two
+        # apart, so the initializer tracking wins.)
+        if self._is_array_handle_expr(expr):
+            return False
+        t = self._inferred_expr_type(expr)
+        if t is not None and getattr(t, 'kind', None) == 'prim' and t.args:
+            return t.args[0] == 'int'
+        if isinstance(expr, Ident):
+            t = self._inferred_local_type(self.state.current_function.name, expr.name)
+            if t is not None and getattr(t, 'kind', None) == 'prim' and t.args:
+                return t.args[0] == 'int'
+        return False
+
     def _emit_element_addr(self, node: IndexExpr):
         """Leave the address of `node`'s element on the stack, after a bounds check.
 
-        Out-of-range indexes trap instead of silently reading a neighbouring allocation.
+        Out-of-range indexes trap instead of silently reading a neighbouring
+        allocation. f32/f64 arrays use 4/8-byte element stride; the default is the
+        existing i32 word layout.
         """
         func = self.state.current_function
         base = self._temp_local(func, 'base')
         idx = self._temp_local(func, 'idx')
+        elem = self._array_elem_type(node.left)
+        if self._is_int_expr(node.left):
+            # Zero-based raw buffer: p + 4*i, no header word and no length check.
+            self._compile_expr(node.left)
+            func.body.append(f'local.set ${base}')
+            self._compile_expr(node.right)
+            func.body.append(f'local.set ${idx}')
+            func.body.append(f'local.get ${base}')
+            func.body.append(f'local.get ${idx}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.mul')
+            func.body.append('i32.add')
+            return
+        elem_bytes = 4
+        if elem == 'float32':
+            elem_bytes = 4
+        elif elem == 'float':
+            elem_bytes = 8
         self._compile_expr(node.left)
         func.body.append(f'local.set ${base}')
         self._compile_expr(node.right)
@@ -1490,12 +2461,12 @@ class WasmCompiler:
         func.body.append('if')
         func.body.append('unreachable')
         func.body.append('end')
-        # base + 4 + idx*4
+        # base + 4 + idx*elem_bytes
         func.body.append(f'local.get ${base}')
         func.body.append('i32.const 4')
         func.body.append('i32.add')
         func.body.append(f'local.get ${idx}')
-        func.body.append('i32.const 4')
+        func.body.append(f'i32.const {elem_bytes}')
         func.body.append('i32.mul')
         func.body.append('i32.add')
 
@@ -1510,7 +2481,13 @@ class WasmCompiler:
     def _compile_index_expr(self, expr: IndexExpr):
         """Read `a[i]` (bounds-checked)."""
         self._emit_element_addr(expr)
-        self.state.current_function.body.append('i32.load')
+        elem = self._array_elem_type(expr.left)
+        if elem == 'float32':
+            self.state.current_function.body.append('f32.load')
+        elif elem == 'float':
+            self.state.current_function.body.append('f64.load')
+        else:
+            self.state.current_function.body.append('i32.load')
     
     def _generate_wasm_module(self) -> str:
         """Generate WASM text format module."""
@@ -1801,7 +2778,8 @@ class WasmCompiler:
 # HIGH-LEVEL API
 # ============================================================================
 
-def compile_to_wasm(ast: Program, deterministic: bool = True) -> str:
+def compile_to_wasm(ast: Program, deterministic: bool = True,
+                    export_all: bool = False) -> str:
     """Compile SVL AST to WASM text format.
 
     The AST is scope-renamed first: the backend keeps one WASM local per NAME, so without
@@ -1810,14 +2788,15 @@ def compile_to_wasm(ast: Program, deterministic: bool = True) -> str:
     """
     from svl.scope import rename_scopes
     rename_scopes(ast)
-    compiler = WasmCompiler(deterministic=deterministic)
+    compiler = WasmCompiler(deterministic=deterministic, export_all=export_all)
     return compiler.compile(ast)
 
 
 def compile_file_to_wasm(source: str, deterministic: bool = True, strict: bool = True,
                          attest: bool = False, base_dir: Optional[str] = None,
                          prove: bool = False,
-                         extra_dirs: Optional[List[str]] = None) -> str:
+                         extra_dirs: Optional[List[str]] = None,
+                         export_all: bool = False) -> str:
     """Compile SVL source file to WASM.
 
     With ``strict=True`` (the default) the verification gate runs FIRST and the compile is
@@ -1869,7 +2848,7 @@ def compile_file_to_wasm(source: str, deterministic: bool = True, strict: bool =
         # that only appears after linking is still caught.
         assert_verified(source, ast=ast)
 
-    wat = compile_to_wasm(ast, deterministic)
+    wat = compile_to_wasm(ast, deterministic, export_all=export_all)
     if prove:
         from svl.smt_theorem import verify_with_smt
         from svl.verify_gate import SVLVerificationError

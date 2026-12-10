@@ -74,6 +74,22 @@ python3 examples/attest.py examples/sieve.svl --locate /tmp/stream.bin   # -> st
 python -m svl.lsp_server
 ```
 
+## Semantic receipts
+
+The compile gate proves static properties, but it cannot see every behavior change:
+`n += 30` → `n += 31` is type-correct, in bounds, and passes every contract. `svl.semantic_receipt`
+runs the old and patched source through the reference interpreter and the compiled WASM, requires
+the two backends to agree on each side, and refuses the build when the observable result
+(return value + stdout) differs. The result is a JSON receipt bound to source/WAT/WASM hashes;
+the CLI exits 1 on refusal. The design is differential execution, not an equivalence proof: it
+covers the entry point's own execution and does not see uncalled helpers or unpinned inputs.
+
+Measured on a 19-edit curated corpus over `examples/sieve.svl` (1 gate refusal, 11 behavior
+changes, 8 no-effect edits): **11/11 behavior changes caught after the gate passed, 0 missed,
+0 false alarms**. That is a smoke corpus, not a statistical sample. See
+[`docs/semantic_receipt.md`](docs/semantic_receipt.md) for the spec, non-claims, and how to run
+it; `tests/test_semantic_receipt.py` is the regression test.
+
 A complete program (see `examples/`):
 
 ```svl

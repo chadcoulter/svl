@@ -1,0 +1,67 @@
+module grover_os {
+  func grover(hashes: [i32], target: int, iters: int, amps: [f32], out: [f32]) type int {
+    let n: int = 64
+    let inv: f32 = 0.70710678
+    let i: int = 0
+    while i < n {
+      amps[i] = 0.0
+      i += 1
+    }
+    amps[0] = 1.0
+    let q: int = 0
+    while q < 6 {
+      let step: int = 1 << q
+      let i: int = 0
+      while i < n {
+        let j: int = i ^ step
+        if i < j then {
+          let a: f32 = amps[i]
+          let b: f32 = amps[j]
+          amps[i] = (a + b) * inv
+          amps[j] = (a - b) * inv
+        }
+        i += 1
+      }
+      q += 1
+    }
+    let it: int = 0
+    while it < iters {
+      let i: int = 0
+      while i < n {
+        if hashes[i] == target then { amps[i] = -amps[i] }
+        i += 1
+      }
+      let sum: f32 = 0.0
+      let i: int = 0
+      while i < n {
+        sum = sum + amps[i]
+        i += 1
+      }
+      let mean: f32 = sum / f32(64.0)
+      let i: int = 0
+      while i < n {
+        amps[i] = f32(2.0) * mean - amps[i]
+        i += 1
+      }
+      it += 1
+    }
+    let i: int = 0
+    while i < n {
+      out[i] = amps[i]
+      i += 1
+    }
+    let best: int = 0
+    let bestv: f32 = amps[0] * amps[0]
+    let i: int = 1
+    while i < n {
+      let v: f32 = amps[i] * amps[i]
+      if v > bestv then { bestv = v; best = i }
+      i += 1
+    }
+    return best
+  }
+
+  func main() type int {
+    return 0
+  }
+}

@@ -1,0 +1,17 @@
+<!doctype html><meta charset="utf-8"><title>bench</title>
+<body style="font:14px monospace"><pre id="o">running...</pre>
+<script>
+(async () => {
+  const res = await fetch('bench.wasm');
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  const { instance } = await WebAssembly.instantiate(bytes, {});
+  const b = instance.exports.bench;
+  const rows = [];
+  for (const n of [100000, 1000000, 5000000]) {
+    const t0 = performance.now(); b(n, 12345); const dt = performance.now() - t0;
+    rows.push(`iters=${n} ${dt.toFixed(3)}s ${(n/dt/1e6).toFixed(3)} Mcomp/s ${(n/dt/2/1e6).toFixed(3)} Mheader/s`);
+  }
+  document.getElementById('o').textContent = rows.join('\n');
+  document.title = 'DONE';
+})();
+</script>

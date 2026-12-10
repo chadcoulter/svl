@@ -1,0 +1,128 @@
+// Photonic feed-forward combinator for the Q-Minsky register machine, in SVL.
+//
+// Two register-aware Q-seed streams are advanced in lockstep.  The branch bit
+// from stream A controls a one-table-step phase advance on stream B's gate;
+// the branch bit is sampled first, then used to kick B.  This is a
+// measurement-driven phase kick, i.e. a minimal photonic feed-forward step.
+// use_control=0 is the uncontrolled baseline; use_control=1 enables the kick.
+// The stats are count, ones, the Q10000 sum of the output probabilities, and
+// the min/max.
+//
+// Run:  python3 examples/run_example.py examples/photonic_qminsky_ff.svl
+// Test: python3 -m pytest tests/test_svl_photonic_qminsky.py -q
+
+module photonic_qminsky_ff {
+  struct FFStats { count: int  ones: int  sump: int  minp: int  maxp: int }
+
+  func xs31(s: int) type int {
+    let x: int = s & 2147483647
+    x = x ^ ((x << 13) & 2147483647)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 2147483647)
+    return x & 2147483647
+  }
+
+  func gate(table: int, ps: int, shift_i: int) type int {
+    let s2: int = (ps + (shift_i << 24)) & 2147483647
+    let i: int = s2 >> 24
+    let frac: int = (s2 >> 14) & 1023
+    let t0: int = table[i]
+    let t1: int = table[i + 1]
+    return t0 + ((t1 - t0) * frac) / 1024
+  }
+
+  func shift_i(low: int, ctl: int) type int {
+    let mrad: int = 173 * low + 419 * ctl
+    return (mrad * 128) / 6283
+  }
+
+  func ff_combine(table: int, ctr_a: int, ctl_a: int, ctr_b: int, ctl_b: int,
+                  reg_a: int, reg_b: int, bp: int, seed_a: int, seed_b: int,
+                  use_control: int) type FFStats {
+    let sh_a: int = shift_i(ctr_a[reg_a], ctl_a[reg_a])
+    let sh_b: int = shift_i(ctr_b[reg_b], ctl_b[reg_b])
+    let ps_a: int = xs31(seed_a + 19088743)
+    let ts_a: int = xs31(seed_a + 165559113)
+    let ps_b: int = xs31(seed_b + 19088743)
+    let ts_b: int = xs31(seed_b + 165559113)
+    let ones: int = 0
+    let sump: int = 0
+    let minp: int = 10000
+    let maxp: int = 0
+    let i: int = 0
+    while i < bp {
+      ps_a = xs31(ps_a)
+      ts_a = xs31(ts_a)
+      let p_a: int = gate(table, ps_a, sh_a)
+      let thr_a: int = (ts_a >> 20) & 4095
+      let bit_a: int = if thr_a * 10000 < p_a * 4096 then 1 else 0
+      ps_b = xs31(ps_b)
+      ts_b = xs31(ts_b)
+      let ctrl: int = if use_control == 1 then bit_a else 0
+      let p_out: int = gate(table, ps_b, sh_b + ctrl)
+      let thr_b: int = (ts_b >> 20) & 4095
+      if thr_b * 10000 < p_out * 4096 then { ones += 1 } else { }
+      sump += p_out
+      if p_out < minp then { minp = p_out } else { }
+      if p_out > maxp then { maxp = p_out } else { }
+      i += 1
+    }
+    let st: FFStats = FFStats{count: bp, ones: ones, sump: sump, minp: minp, maxp: maxp}
+    return st
+  }
+
+  func emit(label: string, value: int) type void {
+    print(label)
+    print("=")
+    print_int(value)
+    print("\n")
+  }
+
+  func main() type int {
+    let table: int = [10000, 9994, 9976, 9946, 9904, 9850, 9785, 9708, 9619, 9520, 9410, 9289, 9157, 9016, 8865, 8705, 8536, 8358, 8172, 7978, 7778, 7571, 7357, 7138, 6913, 6684, 6451, 6215, 5975, 5734, 5490, 5245, 5000, 4755, 4510, 4266, 4025, 3785, 3549, 3316, 3087, 2862, 2643, 2429, 2222, 2022, 1828, 1642, 1464, 1295, 1135, 984, 843, 711, 590, 480, 381, 292, 215, 150, 96, 54, 24, 6, 0, 6, 24, 54, 96, 150, 215, 292, 381, 480, 590, 711, 843, 984, 1135, 1295, 1464, 1642, 1828, 2022, 2222, 2429, 2643, 2862, 3087, 3316, 3549, 3785, 4025, 4266, 4510, 4755, 5000, 5245, 5490, 5734, 5975, 6215, 6451, 6684, 6913, 7138, 7357, 7571, 7778, 7978, 8172, 8358, 8536, 8705, 8865, 9016, 9157, 9289, 9410, 9520, 9619, 9708, 9785, 9850, 9904, 9946, 9976, 9994, 10000]
+
+    // Register 1 is the control stream (low 0, control 0); register 2 is the
+    // target (low 0, control 2).  Six branch points per stream.
+    let ctr_f: int = zeros(4)
+    let ctl_f: int = zeros(4)
+    ctl_f[2] = 2
+
+    let ff0: FFStats = ff_combine(table, ctr_f, ctl_f, ctr_f, ctl_f, 1, 2, 6, 42, 42, 0)
+    let ff1: FFStats = ff_combine(table, ctr_f, ctl_f, ctr_f, ctl_f, 1, 2, 6, 42, 42, 1)
+    let ff2: FFStats = ff_combine(table, ctr_f, ctl_f, ctr_f, ctl_f, 1, 2, 6, 42, 43, 1)
+    let ff3: FFStats = ff_combine(table, ctr_f, ctl_f, ctr_f, ctl_f, 1, 2, 6, 43, 42, 1)
+
+    emit("F0_count", ff0.count)
+    emit("F0_ones", ff0.ones)
+    emit("F0_sump", ff0.sump)
+    emit("F0_min", ff0.minp)
+    emit("F0_max", ff0.maxp)
+    emit("F0_mean", ff0.sump / ff0.count)
+    emit("F1_count", ff1.count)
+    emit("F1_ones", ff1.ones)
+    emit("F1_sump", ff1.sump)
+    emit("F1_min", ff1.minp)
+    emit("F1_max", ff1.maxp)
+    emit("F1_mean", ff1.sump / ff1.count)
+    emit("F2_sump", ff2.sump)
+    emit("F2_ones", ff2.ones)
+    emit("F2_min", ff2.minp)
+    emit("F2_max", ff2.maxp)
+    emit("F3_sump", ff3.sump)
+    emit("F3_ones", ff3.ones)
+    emit("F3_min", ff3.minp)
+    emit("F3_max", ff3.maxp)
+
+    let failed: int = 0
+    if ff0.count != 6 then { failed = 1 } else { }
+    if ff0.ones != 5 || ff0.sump != 27321 || ff0.minp != 124 || ff0.maxp != 9959 then { failed = 1 } else { }
+    if ff1.ones != 4 || ff1.sump != 26978 || ff1.minp != 76 || ff1.maxp != 9984 then { failed = 1 } else { }
+    if ff2.ones != 5 || ff2.sump != 28924 || ff2.minp != 338 || ff2.maxp != 9290 then { failed = 1 } else { }
+    if ff3.ones != 4 || ff3.sump != 27330 || ff3.minp != 76 || ff3.maxp != 9959 then { failed = 1 } else { }
+    if ff0.sump == ff1.sump then { failed = 1 } else { }
+    if ff1.sump == ff2.sump then { failed = 1 } else { }
+    if ff1.sump == ff3.sump then { failed = 1 } else { }
+    if failed == 0 then { print("RESULT OK\n") } else { print("RESULT FAIL\n") }
+    return failed
+  }
+}

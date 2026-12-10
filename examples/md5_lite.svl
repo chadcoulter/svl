@@ -1,0 +1,264 @@
+// hashcat_lite.svl — a minimal hashcat-style attack core for MD5, in SVL.
+//
+// Scope (deliberate subset of hashcat):
+//   mode 0: wordlist  — hash every line of a wordlist, compare to the target
+//   mode 3: mask      — expand ?l ?u ?d ?s ?a and literals, hash each candidate
+//   MD5 is the repo's examples/md5.svl (verified against hashlib).
+//
+// Not included: hashcat's GPU/OpenCL backends, the full rule engine, custom
+// charsets, many hash modes, keyspace/ordering optimizations, and restore.
+// The point is the attack core: candidate generation, hashing, comparison and
+// the found/not-found result, with the host only supplying bytes and printing.
+//
+// Protocol with the host:
+//   hc_mode()            0 = wordlist, 3 = mask
+//   hc_len(0/1/2)        length of target hex / wordlist / mask
+//   hc_read(dst, which, len)  copy min(len, input length) bytes into SVL memory at dst
+//   out(p, n)            write n bytes at p to stdout (the candidate on a hit)
+//
+// Exit codes: 0 found, 1 exhausted, 2 invalid input/limit, 3 internal.
+
+import "md5.svl"
+
+module hashcat_lite {
+  const MAX_WORDS: int = 65536
+  const MAX_MASK: int = 64
+  const MAX_LINE: int = 1024
+  const MAX_TARGET: int = 64
+  const MAX_CANDIDATES: int = 100000000
+
+  extern "c" func hc_mode() type int
+  extern "c" func hc_len(which: int) type int
+  extern "c" func hc_read(dst: int, which: int, len: int) type int
+  extern "c" func out(p: int, n: int) type int
+
+  // ---------------------------------------------------------------- hex
+
+  func hex_val(c: int) type int {
+    if c >= 48 && c <= 57 then { return c - 48 }
+    if c >= 97 && c <= 102 then { return c - 87 }
+    if c >= 65 && c <= 70 then { return c - 55 }
+    return -1
+  }
+
+  func parse_hex(hex: int, len: int, out: int) type int {
+    if len != 32 then { return 0 }
+    let i: int = 0
+    let p: int = 0
+    while i + 1 < len {
+      let hi: int = hex_val(hex[i])
+      let lo: int = hex_val(hex[i + 1])
+      if hi < 0 then { return 0 }
+      if lo < 0 then { return 0 }
+      out[p] = (hi << 4) | lo
+      p += 1
+      i += 2
+    }
+    return 1
+  }
+
+  // ---------------------------------------------------------------- hash + compare
+
+  func check(buf: int, len: int, target: int) type int {
+    if len <= 0 then { return 0 }
+    let d: int = zeros(16)
+    md5(buf, len, d)
+    let i: int = 0
+    while i < 16 {
+      if d[i] != target[i] then {
+        free(d)
+        return 0
+      }
+      i += 1
+    }
+    print("FOUND ")
+    out(buf, len)
+    free(d)
+    return 1
+  }
+
+  // Copy a wordlist line into the caller's buffer and check it.  The caller
+  // (run_words) allocates one MAX_LINE buffer and reuses it for every line;
+  // allocating/freeing per line was a hidden 4KB-per-line cost.
+  func check_range(base: int, start: int, end: int, buf: int, target: int) type int {
+    let len: int = end - start
+    if len <= 0 then { return 0 }
+    if len > MAX_LINE then { return -1 }
+    let i: int = 0
+    while i < len {
+      buf[i] = base[start + i]
+      i += 1
+    }
+    return check(buf, len, target)
+  }
+
+  // ---------------------------------------------------------------- wordlist
+
+  func run_words(words: int, wlen: int, target: int) type int {
+    let buf: int = zeros(MAX_LINE)
+    let start: int = 0
+    let i: int = 0
+    while i < wlen {
+      if words[i] == 10 then {
+        let end: int = i
+        if end > start then {
+          let e: int = end
+          if words[e - 1] == 13 then { e = e - 1 }
+          let r: int = check_range(words, start, e, buf, target)
+          if r == 1 then { return 1 }
+          if r == -1 then { return 2 }
+        }
+        start = i + 1
+      }
+      i += 1
+    }
+    if start < wlen then {
+      let e: int = wlen
+      if words[e - 1] == 13 then { e = e - 1 }
+      let r: int = check_range(words, start, e, buf, target)
+      if r == 1 then { return 1 }
+      if r == -1 then { return 2 }
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- mask
+
+  func class_count(cls: int) type int {
+    if cls == 1 then { return 26 }
+    if cls == 2 then { return 26 }
+    if cls == 3 then { return 10 }
+    if cls == 4 then { return 33 }
+    if cls == 5 then { return 95 }
+    return 0
+  }
+
+  func class_char(cls: int, idx: int) type int {
+    if cls == 1 then { return 97 + idx }
+    if cls == 2 then { return 65 + idx }
+    if cls == 3 then { return 48 + idx }
+    if cls == 5 then { return 32 + idx }
+    // ?s: space plus the hashcat special set (33 chars).
+    let s: int = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+                 58, 59, 60, 61, 62, 63, 64, 91, 92, 93, 94, 95, 96, 123, 124, 125, 126]
+    return s[idx]
+  }
+
+  func run_mask(mask: int, mlen: int, target: int) type int {
+    if mlen == 0 || mlen > MAX_MASK then { print("ERR bad mask\n"); return 2 }
+    let mk: int = zeros(MAX_MASK)
+    let mv: int = zeros(MAX_MASK)
+    let mn: int = 0
+    let i: int = 0
+    while i < mlen {
+      if mask[i] == 63 && i + 1 < mlen then {
+        let c: int = mask[i + 1]
+        let cls: int = 0
+        if c == 108 then { cls = 1 } else {
+          if c == 117 then { cls = 2 } else {
+            if c == 100 then { cls = 3 } else {
+              if c == 115 then { cls = 4 } else {
+                if c == 97 then { cls = 5 } else { cls = 0 }
+              }
+            }
+          }
+        }
+        if cls == 0 then { print("ERR bad mask\n"); return 2 }
+        mk[mn] = cls
+        mv[mn] = 0
+        mn += 1
+        i += 2
+      } else {
+        mk[mn] = 0
+        mv[mn] = mask[i]
+        mn += 1
+        i += 1
+      }
+    }
+
+    let total: int = 1
+    let j: int = 0
+    while j < mn {
+      if mk[j] != 0 then {
+        let cnt: int = class_count(mk[j])
+        if cnt <= 0 then { print("ERR bad mask\n"); return 2 }
+        if total > MAX_CANDIDATES / cnt then { print("ERR mask too large\n"); return 2 }
+        total = total * cnt
+      }
+      j += 1
+    }
+
+    // `idx` is scratch, indexed as a raw int block. Note: a zeros block carries a
+    // 4-byte length header in word 0, and int indexing reads that header as element
+    // 0 — so clear the positions the odometer uses, or the first candidate of any
+    // mask starting with a wildcard would be built from the header value instead of 0.
+    let idx: int = zeros(MAX_MASK)
+    let z: int = 0
+    while z < mn {
+      idx[z] = 0
+      z += 1
+    }
+    let cand: int = zeros(MAX_MASK)
+    let done: int = 0
+    while done == 0 {
+      let p: int = 0
+      let j: int = 0
+      while j < mn {
+        if mk[j] == 0 then { cand[p] = mv[j] } else { cand[p] = class_char(mk[j], idx[j]) }
+        p += 1
+        j += 1
+      }
+      if check(cand, p, target) == 1 then { return 1 }
+
+      let k: int = mn - 1
+      let carry: int = 1
+      while k >= 0 && carry == 1 {
+        let nc: int = idx[k] + 1
+        if nc >= class_count(mk[k]) then {
+          idx[k] = 0
+          k -= 1
+        } else {
+          idx[k] = nc
+          carry = 0
+        }
+      }
+      if carry == 1 then { done = 1 }
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- main
+
+  func main() type int {
+    let mode: int = hc_mode()
+    let tlen: int = hc_len(0)
+    if tlen != 32 then { print("ERR target must be 32 hex chars\n"); return 2 }
+    let th: int = zeros(MAX_TARGET)
+    hc_read(th, 0, tlen)
+    let target: int = zeros(16)
+    if parse_hex(th, tlen, target) == 0 then { print("ERR bad target hex\n"); return 2 }
+
+    if mode == 0 then {
+      let wlen: int = hc_len(1)
+      if wlen > MAX_WORDS then { print("ERR wordlist too large\n"); return 2 }
+      let words: int = zeros(MAX_WORDS)
+      hc_read(words, 1, wlen)
+      let wr: int = run_words(words, wlen, target)
+      if wr == 1 then { print("\n"); return 0 }
+      if wr == 2 then { print("ERR wordlist line too long (max 1024)\n"); return 2 }
+      print("NOT FOUND\n")
+      return 1
+    } else {
+      if mode != 3 then { print("ERR mode must be 0 (wordlist) or 3 (mask)\n"); return 2 }
+      let mlen: int = hc_len(2)
+      if mlen > MAX_MASK then { print("ERR mask too long\n"); return 2 }
+      let mask: int = zeros(MAX_MASK)
+      hc_read(mask, 2, mlen)
+      let mr: int = run_mask(mask, mlen, target)
+      if mr == 1 then { print("\n"); return 0 }
+      if mr == 2 then { return 2 }
+      print("NOT FOUND\n")
+      return 1
+    }
+  }
+}

@@ -1,0 +1,229 @@
+// Superdense coding in SVL: two classical bits in one qubit.
+//
+// Alice and Bob share a Bell pair on qubits 1 and 2.  Alice applies one of
+// four Pauli operations to her half (qubit 1) to encode 00, 01, 10, 11; the
+// Bell measurement on qubits 1 and 2 then reveals one of four distinct
+// outcomes.  Noiselessly the four messages are 4/4.  A Pauli channel on
+// qubit 1 with probability p/1000 flips the two-bit outcome with that
+// probability; the table below uses 100 seeds x 4 messages per level.
+//
+// The link is logical: the Bell pair and the Pauli operations are the
+// photonic primitives; the Bell measurement is the destructive readout.
+//
+// Run:  python3 examples/run_example.py examples/superdense_coding.svl
+// Test: python3 -m pytest tests/test_svl_superdense_coding.py -q
+
+module superdense_coding {
+  struct NoiseSeeds { thr1: int  pauli1: int  thr2: int  pauli2: int }
+
+  func xs31(s: int) type int {
+    let x: int = s & 2147483647
+    x = x ^ ((x << 13) & 2147483647)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 2147483647)
+    return x & 2147483647
+  }
+  func isqrt(n: int) type int {
+    let lo: int = 0
+    let hi: int = 46340
+    while lo < hi {
+      let mid: int = (lo + hi + 1) / 2
+      if mid * mid <= n then { lo = mid } else { hi = mid - 1 }
+    }
+    return lo
+  }
+  func hadamard(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let base: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & base) == 0 then {
+        let j: int = i | base
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = (23170 * (a + b)) / 32768
+        amps[j] = (23170 * (a - b)) / 32768
+      }
+      i += 1
+    }
+    return 0
+  }
+  func cnot(amps: int, c: int, t: int) type int {
+    let bitc: int = 2 - c
+    let bitt: int = 2 - t
+    let bc: int = 1 << bitc
+    let bt: int = 1 << bitt
+    let i: int = 0
+    while i < 8 {
+      if ((i & bc) != 0) && ((i & bt) == 0) then {
+        let j: int = i ^ bt
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = b
+        amps[j] = a
+      }
+      i += 1
+    }
+    return 0
+  }
+  func pauli_x(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let bt: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & bt) == 0 then {
+        let j: int = i | bt
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = b
+        amps[j] = a
+      }
+      i += 1
+    }
+    return 0
+  }
+  func pauli_z(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let bt: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & bt) != 0 then {
+        let v: int = amps[i]
+        amps[i] = -v
+      }
+      i += 1
+    }
+    return 0
+  }
+  func measure(amps: int, q: int, seed: int) type int {
+    let bitpos: int = 2 - q
+    let base: int = 1 << bitpos
+    let p0: int = 0
+    let p1: int = 0
+    let i: int = 0
+    while i < 8 {
+      let prob: int = (amps[i] * amps[i]) / 32768
+      if (i & base) == 0 then { p0 += prob } else { p1 += prob }
+      i += 1
+    }
+    let r: int = xs31(seed) & 32767
+    let m: int = if r < p0 then 0 else 1
+    let i2: int = 0
+    while i2 < 8 {
+      if ((i2 >> bitpos) & 1) != m then { amps[i2] = 0 }
+      i2 += 1
+    }
+    let norm2: int = 0
+    let i3: int = 0
+    while i3 < 8 {
+      if ((i3 >> bitpos) & 1) == m then { norm2 += amps[i3] * amps[i3] }
+      i3 += 1
+    }
+    let root: int = isqrt(norm2)
+    let scale: int = 1073741824 / root
+    let i4: int = 0
+    while i4 < 8 {
+      if ((i4 >> bitpos) & 1) == m then { amps[i4] = (amps[i4] * scale) / 32768 }
+      i4 += 1
+    }
+    return m
+  }
+  func hash31(x: int) type int {
+    let z: int = (x + 506952121) & 2147483647
+    z = ((z ^ (z >> 16)) * 99338871) & 2147483647
+    z = ((z ^ (z >> 13)) * 1119006269) & 2147483647
+    z = z ^ (z >> 16)
+    return z & 2147483647
+  }
+  func noise_seeds(seed: int) type NoiseSeeds {
+    return NoiseSeeds{thr1: hash31(seed ^ 1), pauli1: hash31(seed ^ 2), thr2: hash31(seed ^ 3), pauli2: hash31(seed ^ 4)}
+  }
+  func noisy_pauli(amps: int, q: int, thr_seed: int, pauli_seed: int, p: int) type void {
+    let r: int = xs31(thr_seed) >> 16
+    if r * 1000 < 32768 * p then {
+      let which: int = (xs31(pauli_seed) >> 16) & 3
+      if which == 0 then {
+        pauli_x(amps, q)
+      } else {
+        if which == 1 then {
+          pauli_z(amps, q)
+        } else {
+          if which == 2 then {
+            pauli_x(amps, q)
+            pauli_z(amps, q)
+          } else { }
+        }
+      }
+    }
+  }
+
+  func superdense(msg: int, p: int, noise_seed: int, seed1: int, seed2: int) type int {
+    let amps: int = zeros(8)
+    amps[0] = 32768
+    hadamard(amps, 1)
+    cnot(amps, 1, 2)
+    if msg == 1 then {
+      pauli_x(amps, 1)
+    } else {
+      if msg == 2 then {
+        pauli_z(amps, 1)
+      } else {
+        if msg == 3 then {
+          pauli_x(amps, 1)
+          pauli_z(amps, 1)
+        } else { }
+      }
+    }
+    let ns: NoiseSeeds = noise_seeds(noise_seed)
+    noisy_pauli(amps, 1, ns.thr1, ns.pauli1, p)
+    cnot(amps, 1, 2)
+    hadamard(amps, 1)
+    let m1: int = measure(amps, 1, seed1)
+    let m2: int = measure(amps, 2, seed2)
+    return (m1 << 1) | m2
+  }
+
+  func main() type int {
+    let msg: int = 0
+    let ok: int = 0
+    while msg < 4 {
+      let out: int = superdense(msg, 0, 0, 1, 2)
+      if out == msg then { ok += 1 } else { }
+      print_int(msg)
+      print(" -> ")
+      print_int(out)
+      if out == msg then { print("  ok") } else { print("  FAIL") }
+      print("\n")
+      msg += 1
+    }
+    print("noiseless: ")
+    print_int(ok)
+    print(" / 4\n")
+
+    let p: int = 100
+    while p <= 500 {
+      let bad: int = 0
+      let total: int = 0
+      let s: int = 0
+      while s < 100 {
+        let i: int = 0
+        while i < 4 {
+          let out: int = superdense(i, p, s, 1, 2)
+          if out != i then { bad += 1 } else { }
+          total += 1
+          i += 1
+        }
+        s += 1
+      }
+      print("p=")
+      print_int(p)
+      print("/1000 errors: ")
+      print_int(bad)
+      print(" / ")
+      print_int(total)
+      print("\n")
+      p += 100
+    }
+    return 0
+  }
+}

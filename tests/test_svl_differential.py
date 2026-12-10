@@ -15,6 +15,8 @@ PROGRAMS = {
                   "while i <= 5 { s += i i += 1 } return s } }"),
     "for_range": ("module m { func main() type int { let s = 0 for i in 0..5 { s += i } "
                   "return s } }"),
+    "for_range_unroll": ("module m { func main() type int { let s = 0 "
+                        "for i in 0..8 { s += i } return s } }"),
     "for_array": ("module m { func main() type int { let a = [1,2,3] let s = 0 "
                   "for x in a { s += x } return s } }"),
     "array_write": ("module m { func main() type int { let a = [10,20,30] a[1] = 99 "

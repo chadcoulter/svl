@@ -1,0 +1,354 @@
+# MZI Studio
+
+A browser studio for 4-mode, 6-MZI photonic meshes. It compares:
+
+- **Target** — an exact real SO(4) matrix at six synthesis angles.
+- **Table** — the same mesh compiled by SVL to the shipped 129-point Q10000
+  0..π table, run in WebAssembly.
+- **Qsim** — an ideal single-photon f32 mesh at the same six table indices.
+
+All three 4x4 amplitude matrices are computed by the compiled SVL module in
+the browser. The page also shows the six-MZI program, a selected-cell error
+heatmap, unitarity/basis-sum metrics, and a numeric cell inspector.
+
+The product is a simulation surface, not a chip model: no loss, drift,
+fabrication tolerance, or hardware characterization is claimed.
+
+## Build and run
+
+From the repository root:
+
+```bash
+cd product/qmesh_studio
+make all          # build wasm, regenerate presets, run verify.py
+make serve        # serve site/ + /proxy on http://127.0.0.1:8000
+```
+
+Then open <http://127.0.0.1:8000/>. The page must be served over HTTP; the
+wasm and preset JSON are fetched, so `file://` will not work.
+
+The underlying commands are:
+
+```bash
+python3 build.py                 # qmesh.svl -> site/qmesh_studio.wasm
+python3 generate_presets.py      # exact/real synthesis + table search -> site/presets.json
+python3 verify.py                # wasm vs integer model, exact target, identity, negative control
+```
+
+`build.py` defaults to `site/qmesh_studio.wasm`; `generate_presets.py`
+defaults to `site/presets.json`; `verify.py` defaults to both. Pass
+`--out`/`--wasm`/`--presets` to override.
+
+The SVL source is `qmesh.svl`. The build runs the SVL compiler's
+verification gate, emits the WAT, converts it with Wasmtime, and exports the
+two kernels:
+
+- `qmesh_studio_table4(buf, t0..t5)` — integer Q10000 table mesh.
+- `qmesh_studio_qsim4(buf, t0..t5)` — ideal real f32 mesh.
+
+The page feeds the six table indices, calls each kernel once per one-photon
+input basis (4 bases), and assembles the 4x4 matrix from the four
+one-photon columns. The table input buffer is a 4-int length header plus the
+Q10000 basis amplitudes; the qsim buffer is the same layout for the 16
+amplitudes. Both live in the last 64 KiB of the module's 16-page memory,
+above the module allocator.
+
+## The model
+
+Six MZIs act on the mode pairs
+
+```
+(0,1) (2,3) (1,2) (0,1) (2,3) (1,2)
+```
+
+with real rotations `[[c,-s],[s,c]]`. A table index `t` means
+`θ = t/128·π`; the shipped table has 129 points over 0..π. The SVL table
+kernel applies truncating integer Q10000 division, so the table output is
+the fixed-point mesh, not the ideal real mesh.
+
+For each preset, `presets.json` stores both the exact synthesis angles and
+the six table indices chosen by `generate_presets.py`:
+
+- `target` — the exact real SO(4) at the synthesis angles.
+- `angles` — the exact synthesis angles in radians.
+- `indices` — the best 129-point table approximation.
+- `table_err` — the generator's table error diagnostic.
+
+The studio reports three different errors because they answer different
+questions:
+
+| Metric | Meaning |
+|---|---|
+| `tableTarget` | `max |table − target|`: index quantization plus Q10000 rounding. |
+| `qsimTarget` | `max |qsim − target|`: index quantization only; qsim uses the same six indices and ideal f32 trig. |
+| `tableQsim` | `max |table − qsim|`: Q10000 fixed-point rounding only, no index quantization. |
+
+For a 50/50 splitter, the synthesis angle is exactly π/4, which is index 32,
+so the index-quantization terms vanish: `tableTarget ≈ tableQsim ≈ 6.8e-6`
+and `qsimTarget ≈ 1.2e-8`. For the 0.90 rad phase plate, the nearest index
+is 37 (θ ≈ 0.908 rad), so the index-quantization term is the dominant
+`~6.4e-3`; the fixed-point term is only `~4.6e-5`. This is the distinction
+the studio is meant to make visible.
+
+`tableUnit`/`qsimUnit` are the max deviation of `MᵀM` from identity;
+`probDev` is the max basis-probability-sum deviation. `targetRepro` is the
+exact-real reconstruction of the embedded target from the six synthesis
+angles (a data check, not a hardware quantity).
+
+## Presets and measured results
+
+The studio ships three named presets (50/50 splitter, phase plate, two-mode
+mixer) and four random real SO(4) targets generated with a fixed seed. The
+current verified run:
+
+```
+preset     idx                       table-tgt   qsim-tgt     fixed   model d
+splitter   [32, 0, 0, 0, 0, 0]        6.78e-06   1.21e-08  6.77e-06  0.00e+00
+phase      [0, 37, 0, 0, 0, 0]        6.41e-03   6.38e-03  4.64e-05  0.00e+00
+mixer      [0, 0, 32, 0, 0, 0]        6.78e-06   1.21e-08  6.77e-06  0.00e+00
+random1    [113, 85, 82, 71, 107, 87]   6.53e-03   6.65e-03  1.48e-04  0.00e+00
+random2    [95, 38, 47, 89, 93, 89]    6.77e-03   6.61e-03  2.11e-04  0.00e+00
+random3    [70, 51, 21, 25, 121, 1]    8.25e-03   8.35e-03  1.45e-04  0.00e+00
+random4    [70, 23, 89, 105, 89, 96]   8.57e-03   8.45e-03  1.40e-04  0.00e+00
+identity: table maxdiff 0.00e+00, qsim maxdiff 0.00e+00
+negative control: perturbed index changes output: True
+RESULT OK (7 presets, identity, negative control)
+```
+
+The random presets are the four cleanest of the generated candidates, not
+the worst fit. The table error is dominated by the 129-point quantization
+for the random angles; the splitter/mixer show the pure fixed-point floor.
+
+## Browser contract
+
+After the first preset renders, the page sets:
+
+```js
+window.__qmeshReady === true
+window.__qmesh = {
+  ready, presetId, presetLabel, indices,
+  target, table, qsim, diff, targetRepro,
+  metrics: { tableTarget, qsimTarget, tableQsim, tableUnit, qsimUnit, probDev }
+}
+```
+
+The UI also supports:
+
+- clicking any preset chip;
+- `table − target`, `qsim − target`, `table − qsim` in the Error panel;
+- clicking any cell in any matrix or the heatmap to inspect the same cell
+  in all views;
+- `Copy indices` (copies the six comma-separated indices);
+- `Shuffle` (cycles the random SO(4) presets).
+
+The browser smoke exercised all seven presets, all three diff modes, cell
+selection, copy, and shuffle at desktop (1440×900) and mobile (390×844)
+viewports. The matrices contain 80 cells total (four 4x4 views), the six
+program cards render, and there is no horizontal overflow at 390 px.
+
+## QMinSky OS (separate page)
+
+`site/qminsky_os.html` is a second, standalone product in this directory: a
+browser operating system whose scheduler is evaluated by the batched SVL qsim
+and whose control plane is the qminsky 4×register machine. It is not the MZI
+studio and shares no code with it.
+
+- `site/qminsky_os.html` / `.js` / `.css` — the OS: terminal with a virtual
+  filesystem (localStorage), file manager, editor, calculator, task manager,
+  snake, a live QMinSky panel (qsim branch table + register trace), a
+  2-qubit QNN lab, and a `qnn` shell command that trains it asynchronously.
+- `site/qminsky_qsim_batch.wasm` — batched single-call qsim (up to 8 qubits,
+  one call for all gates and marginals), built from
+  `examples/qminsky_qsim_batch.svl`.
+- `site/qminsky_grover256.wasm` — 256-amplitude Grover kernel, built from
+  `qminsky_grover256.svl`.
+- `site/qnn_core.js` — the QNN core: ansatz (bidirectional CNOT ring for q=2),
+  exact parameter-shift gradients, validation-selected multi-restart training,
+  probability-averaged ensembles (top-k by val, k<=5), `trainPoolRange`
+  (pool for a fixed restart count) and `trainWithStagedEnsemble` (sync
+  6→10→16 staged pool + ensemble selection used by tests; the shell runs the
+  same policy chunked per restart).
+  `test_qnn_core.js` — node assertions for split sizes, selection, determinism,
+  the 10/16-restart rescues, the staged pool/ensemble path, and the ensemble helpers.
+- `site/svl_fetch.js` + `site/svl_fetch.wasm` — browser adapter and the SVL
+  HTTP/1.1 client (`examples/http_client/http_client.svl`). The wasm owns the
+  protocol (request build, status parse, Content-Length/chunked framing, body
+  copy/compare); the adapter supplies the byte stream from `/proxy`.
+- `proxy_server.py` — host-side server for the OS: static files plus
+  `/proxy?url=<http(s) url>`, which does DNS/TCP/TLS and the upstream GET and
+  returns the raw upstream response bytes. `make serve` runs it; the browser
+  page calls it same-origin, so no CORS.
+
+Build the two kernels and check they still match the shipped bytes:
+
+```bash
+cd product/qmesh_studio
+make kernels            # rebuild site/*.wasm through the SVL gate
+make verify-kernels     # (add) rebuild + compare sha256 with the checked-in files
+```
+
+`make kernels` writes the wasm; `python3 build_kernels.py --check` rebuilds to
+memory and fails if any artifact drifts from the checked-in bytes. As of this
+writing both rebuilds are byte-identical:
+
+```
+qminsky_qsim_batch.wasm  sha256=93af7eccd2d7c8ca  2027B
+qminsky_grover256.wasm   sha256=eb92dd1b1b8fd012  2201B
+```
+
+Serve and open it (must be HTTP, the wasm and fonts are fetched):
+
+```bash
+cd product/qmesh_studio && make serve     # http://127.0.0.1:8000/qminsky_os.html
+```
+
+`make serve` now runs `proxy_server.py`, which serves `site/` and adds the
+host-side `/proxy?url=...` endpoint used by the `fetch` command.
+`make serve-static` keeps the old plain `python3 -m http.server` if you only
+want static files (then `fetch` reports a proxy error).
+
+Verified in a real browser at the shipped 780×437 headless viewport (the page
+is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
+
+- boot completes, status `running`, no console/page errors; all eight apps
+  (terminal, files, tasks, QMinSky, QNN lab, editor, snake, calculator) open
+  and mount non-empty content;
+- `qgrep quantum` and `qfind scheduler.svl` return the correct candidate and
+  file with `p_target` ≈ 0.99997 (Grover kernel, 12 iterations, 256 entries);
+- filesystem round trip: `echo … > file`, `cat`, `mkdir`, `cp`, `mv`, `rm`,
+  `ls`, `ls -l`, `ls` on an empty directory, `qfind`, `top`, `mem`;
+- editor: type → Ctrl+S → the text is in the filesystem and readable from a
+  second surface (terminal `cat`);
+- snake: clicking a direction changes the canvas pixels (full-canvas hash
+  differs) and the score advances when food is eaten;
+- QNN lab: Train builds a restart pool (6, or 10/16 while the best validation
+  accuracy stays below 0.8/0.7), then averages the top-k models by validation
+  accuracy (k<=5, chosen on val; ties by val loss) and reports
+  `done · ensemble of k (top k by val) · val X% · test Y%` (or
+  `best of N by val` when k=1). Verified: default checker/L3/100 → test 100.0%
+  (val 100%, k=1, 6 restarts); moons/L3/100 → test 80.0% (val 73.3%, k=1,
+  extended to 10); moons/L3/60 → test 77.8% (val 55.6%, k=1, extended to 16);
+  circles/L4/160 → test 95.8% (k=1 in a fresh run, k=4 in an earlier run).
+- `qnn` shell command: `qnn train [dataset] [layers] [samples] [lr] [restarts N]`
+  trains asynchronously in chunks (UI stays responsive) and reports the staged
+  pool, best restart, ensemble k, and per-restart metrics; `restarts N` fixes
+  the pool; `qnn train ... > /qnn_report.txt` writes the report (verified with
+  `cat`); `qnn open [dataset] [layers] [samples]` opens the QNN Lab preconfigured.
+  Verified: `qnn train moons 3 100 0.08` → 10 restarts (6→10 at val 73.3%),
+  k=4, val 73.3%, test 80.0%; `qnn train moons 3 60 0.08` → 16 restarts
+  (6→16 at val 55.6%), k=1, val 55.6%, test 77.8%; `qnn train checker 3 60
+  0.08 restarts 16` → fixed 16, best restart 9, val 77.8%, test 77.8%, k=1.
+- `llm` shell commands: `llm train [file] [steps] [dModel] [layers]`,
+  `llm sample [prompt] [n] [temperature]`, and `> /llm_report.txt` redirect.
+  Verified in a real browser: `llm train demo 250 32 2` prints
+  `step 100/250` and `step 200/250` with running loss, then
+  `val loss after 3.7139 (ppl 41.01)` and `trained 250 steps in 21071 ms`.
+  With the tab hidden it prints the throttling note and does not train; after
+  the tab is focused it prints `resumed` and completes. A hidden-tab start
+  used to stall forever with the old chunk loop. `llm train 200 64 4`
+  (d64/L4, 206,464 params) runs ~96 s in headless Chrome (~0.48 s/step) and
+  stays responsive (`echo alive` mid-run); `llm sample` before any training
+  prints `no model yet`.
+- `fetch` shell command (SVL HTTP/1.1 client + host proxy): `fetch
+  https://example.com/` prints `STATUS 200 LEN 577` and the page body in
+  ~700 ms; `fetch http://127.0.0.1:8765/utf8` prints UTF-8 correctly
+  (`héllo — ✓ ünïcode ✓`, LEN 28); `fetch https://example.com/nope` prints
+  `STATUS 404 LEN 577` with the upstream 404 body, so status codes survive;
+  non-http schemes and missing args print errors. The same adapter under Node
+  against a local upstream: JSON 200/26, chunked 200/19 (`chunk one chunk
+  two`), empty 200/0, 404/4, example.com 200/577. GET only; redirects are not
+  followed and the terminal body display caps at 4 KB.
+- The demo plateau is capacity, not block size: at 400 steps d64/L4 b32
+  reaches 3.5505 (b16 3.6482, worse); a 320-char cyclic corpus gives NaN
+  val (short-val edge case, unrelated to the Tanakh path).
+- Tanakh corpus (WLC Hebrew, `site/tanakh.txt`, 2.66 MB / 1,455,831 chars):
+  the shell preloads it at boot and accepts `llm train tanakh ...` as the file.
+  Measured on the same core (block 32, d64/L4, 8 heads, batch 8, lr 0.1,
+  val capped at 40k tokens so each eval is seconds; train split 1,310,247
+  tokens; vocab 30 char-level): 800 steps take val 3.4221 → 3.2312,
+  1000 steps 3.2290, 1500 steps 3.2238 — at d64/L4 the curve flattens
+  near 3.22, so extra steps alone are not the lever. A d128/L6 lr0.05
+  1000-step run reached 3.2367 (worse than d64/L4's 3.2290 at 1000, with
+  noisier samples), and a d64/L6 lr0.1 1000-step run reached 3.2893 (worse
+  still), so width/depth in this range with this lr is not the lever either;
+  d64/L4 lr0.1 remains the best measured config (1500 steps: 3.2238).
+  (ppl 30.63 → 25.31, acc 0.131); sample from "בראשית" →
+  "בראשיתל יתתוימיריי טואי ונוא טלנואללנאמינתאמ וטו־מך ה לעותמטולתעמע".
+  That is Hebrew-shaped (letter/word statistics), not fluent at 800 steps
+  on this tiny char-level model. The shell defaults lr to 0.1 for tanakh, so
+  `llm train tanakh 300 64 4` is a ~3 min quick run (val ≈ 3.25 at step 300)
+  and `llm train tanakh 2000 64 4` the strong shell run; the 5th argument
+  overrides lr (`llm train tanakh 1000 64 4 0.05`).
+- QMinSky panel: live branch table (bp 2 with two runnable processes), call
+  counter and tick trace update every 500 ms.
+
+### QNN lab: architecture and selection
+
+- The 2-qubit ansatz now closes the CNOT ring in both directions for q=2
+  (CNOT 0→1 and 1→0 per layer), giving every layer a second entangling path.
+  Single-run mean over moons/circles at L3/L4, 3 seeds each: 0.706 before →
+  0.789 with the ring (circles L4 0.711→0.867, moons L4 0.644→0.756,
+  circles L3 0.756→0.822).
+- The lab uses a three-way split (70/15/15 for 100 samples, 112/24/24 for
+  160, 42/9/9 for 60). Training builds a pool of restarts from fresh inits on
+  the same split and keeps expanding it while the best validation accuracy is
+  weak: 6 restarts, 10 if val < 0.8, 16 if val < 0.7. It then averages the
+  top-k models by validation accuracy (k = 1..5, chosen by val accuracy, ties
+  by val loss), so the reported model is an ensemble when that improves val.
+  Test accuracy is reported for the selected model but never used to choose it.
+- The shell command and the tests share the staged policy and selection:
+  `qnn train` runs the same 6→10→16 rule and `selectEnsemble` (chunked per
+  restart so the UI stays responsive), while the tests exercise
+  `trainWithStagedEnsemble`/`trainPoolRange` directly.
+- Shipped-path bench (24 configs: moons/circles x L3/L4 x splits 11/7 x 3
+  inits): single best 0.786 mean / 0.733 worst → ensemble 0.839 mean / 0.733
+  worst (mean k 3.0; 18/24 configs used k>1); the hard moons split still
+  reaches 0.800 at k=3. A 16-restart pool rescues a basin that 10 misses
+  (moons split 11 init base 5: 0.53 at K=10 → 0.80 at K=16).
+- Limits of this approach: a few val-overfit cases stay at the selected model
+  (e.g. circles L3 split 11 base 10: val 0.93 / test 0.73 at every pool size),
+  and on these tiny 2-qubit models many restarts converge to the same basin
+  (e.g. checker 60: all 16 restarts identical; moons 100: restarts 3-9
+  identical), so extra restarts do not always add diversity; a bad basin can
+  still need the full 16. Pressing Train again draws a new init.
+
+Fixed during this pass:
+
+- the Calculator window crashed on open (`mount` queried three elements that
+  the app never inserted); it now renders its own `.calc-app` markup and
+  evaluates (`7 + 8 =` → 15, `12 / 4 =` → 3);
+- `ls -l <path>` treated `-l` as the path; flags are now skipped and the
+  first non-flag token is the path;
+- `ls` on an existing empty directory said "no such file or directory"; it
+  now prints `(empty)` in both modes, and a missing path still errors;
+- short-form `ls` returned a raw string where the shell expects line objects,
+  so it printed a blank line; it now returns an `L` line;
+- the taskbar memory readout printed a raw float (`0.000858306884765625 /
+  16 MB`); it is formatted to three decimals.
+
+Limits: the qsim is a classical statevector simulator, not hardware; the
+filesystem is localStorage per browser profile; the QNN lab is the JavaScript
+implementation in `qnn_core.js` (only the qsim and Grover kernels are SVL/
+WASM); each restart runs at most 240 steps, with 6/10/16 restarts depending on
+validation accuracy (below 0.8/0.7) and an ensemble of up to 5 models chosen
+on validation; nothing here
+claims timing or energy measurements on real hardware.
+
+## Files
+
+- `qmesh.svl` — the six-MZI table and qsim kernels.
+- `build.py` — SVL compile + Wasmtime conversion, exporting the kernels.
+- `generate_presets.py` — exact synthesis, 129-point index search, preset JSON.
+- `verify.py` — the build/browser gate: wasm vs `mesh_int` vs `mesh_real`,
+  identity, index/angle ranges, and a negative control.
+- `site/index.html`, `site/styles.css`, `site/app.js` — the studio.
+- `site/qmesh_studio.wasm`, `site/presets.json` — generated artifacts.
+
+## Limits
+
+Real SO(4) only: no complex phases, no 8/16-mode scaling, no loss/noise/
+drift, no calibration. The "phase plate" preset is a real 0.90 rad rotation
+on modes 2/3, not a complex single-mode phase; the studio's mesh is real
+SO(4). The 129-point table is the shipped table; the 2π table profile is
+not used by this studio. All numbers are code/tests/model measurements, not
+hardware measurements.

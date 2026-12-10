@@ -46,7 +46,8 @@ BUILTIN_SIGNATURES = {
     'putc':      (['int'], 'void'),
     'clear':     ([], 'void'),
     'read_key':  ([], 'int'),
-    'zeros':     (['int'], 'int'),   # allocates a length-n array, returns its pointer
+    'zeros':     (['int'], 'int'),   # call returns an array handle; see the
+    # synthesize() special case, which types it as [int] so len()/a[i] match a literal
     'len':       (['handle'], 'int'),  # length word of an array or string pointer
     'free':      (['handle'], 'void'), # return an allocation to the free list
 }
@@ -57,6 +58,16 @@ BUILTIN_SIGNATURES = {
 
 def _is_float(t: Any) -> bool:
     """True when `t` is the primitive `float` type (not a type variable)."""
+    return (t is not None and isinstance(t, Type) and not isinstance(t, TypeVar)
+            and t.kind == 'prim' and bool(t.args) and t.args[0] == 'float')
+
+
+def _is_float32(t: Any) -> bool:
+    return (t is not None and isinstance(t, Type) and not isinstance(t, TypeVar)
+            and t.kind == 'prim' and bool(t.args) and t.args[0] == 'float32')
+
+
+def _is_float64(t: Any) -> bool:
     return (t is not None and isinstance(t, Type) and not isinstance(t, TypeVar)
             and t.kind == 'prim' and bool(t.args) and t.args[0] == 'float')
 
@@ -368,7 +379,21 @@ class TypeInferencer:
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
         if ann.kind == 'prim':
-            return Type.prim(ann.value)
+            # Canonicalise the short aliases used in source (`f32`/`f64`) so
+            # they unify with the `float32`/`float` types the runtime uses;
+            # otherwise `let h: f32 = f32(0.5)` fails with
+            # "Kind mismatch: float32 vs f32" even though both lower to f32.
+            name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
+            return Type.prim(name)
+        if (ann.kind in ('struct', 'generic') and isinstance(ann.value, str)
+                and ann.value in ('f32', 'f64', 'float32', 'float')):
+            # The parser's type-name whitelist treats any identifier it does not
+            # know as a *struct* name, so `float32` arrives as kind='struct'
+            # value='float32'. Routing it through here keeps it a prim type and
+            # lets it unify with the inferred type instead of failing with
+            # "Kind mismatch: float32 vs float32".
+            name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
+            return Type.prim(name)
         elif ann.kind == 'struct':
             # Check if this is a user-defined struct (in env.structs)
             struct_name = ann.value
@@ -398,7 +423,7 @@ class TypeInferencer:
         elif ann.kind == 'tuple':
             return Type.tuple([self._type_ann_to_type(a, env) for a in ann.args])
         elif ann.kind == 'array':
-            return Type.array(self._type_ann_to_type(ann.args[0], env))
+            return Type.array(self._type_ann_to_type(ann.value, env))
         elif ann.kind == 'refinement':
             # A refinement `{ v: T | P(v) }` IS the base type plus an obligation.
             # Returning T keeps ordinary unification working; the predicate is
@@ -511,7 +536,7 @@ class TypeInferencer:
         if scheme:
             return scheme.instantiate()
         # Check primitives
-        if name in ('int', 'float', 'bool', 'void', 'never', 'string'):
+        if name in ('int', 'float', 'float32', 'bool', 'void', 'never', 'string'):
             return Type.prim(name)
         # Unknown identifier
         if self.strict:
@@ -524,8 +549,7 @@ class TypeInferencer:
         # FIELD NAME, not an expression, so it must NOT be synthesized.  Synthesizing it
         # made every struct-field read an "unknown identifier" under strict mode.
         if op == '.':
-            self.synthesize(expr.left, env)
-            return Type.prim('int')          # every struct field is an i32 slot
+            return self._synth_field_access(expr, env)
 
         left_type = self.synthesize(expr.left, env)
         right_type = self.synthesize(expr.right, env)
@@ -539,10 +563,13 @@ class TypeInferencer:
                 return first if isinstance(first, Type) else Type.prim('int')
             return Type.prim('int')          # backend element slot is i32
         if op in ('+', '-', '*', '/', '%'):
-            # Numeric operations. The type must PROPAGATE: returning a hard-coded `int`
-            # here made `1.5 + 2.5` infer `int`, so type-directed lowering could never
-            # see a float through arithmetic and emitted `i32.add` for two doubles.
-            if _is_float(left_type) or _is_float(right_type):
+            # Numeric operations. `float32` is the narrow type; it must stay
+            # distinct from `float` (f64) so codegen can emit f32 instructions.
+            if _is_float32(left_type) or _is_float32(right_type):
+                if _is_float64(left_type) or _is_float64(right_type):
+                    return Type.prim('float')
+                return Type.prim('float32')
+            if _is_float64(left_type) or _is_float64(right_type):
                 return Type.prim('float')
             return Type.prim('int')
         elif op in ('<<', '>>', '&', '|', '^'):
@@ -636,6 +663,135 @@ class TypeInferencer:
                 elem_type = self.synthesize(expr.arguments[0], env)
                 return Type.generic('List', [elem_type])
             return Type.generic('List', [Type.var()])
+
+        # Allocation builtins. These return the SVL array handle but the type
+        # checker needs to know the element width so `a[i]` can be typed f32/f64.
+        # `zeros` is the int element-width case; it returns an array handle, not a raw
+        # data pointer, so `len()` and `a[i]` use the same layout as a literal.
+        if callee_name == 'zeros':
+            if len(expr.arguments) != 1:
+                raise UnificationError("zeros takes 1 argument", expr, Type.prim('int'))
+            n_type = self.synthesize(expr.arguments[0], env)
+            self.unify(n_type, Type.prim('int'))
+            return Type.array(Type.prim('int'))
+        if callee_name == 'zeros_f32':
+            if len(expr.arguments) != 1:
+                raise UnificationError("zeros_f32 takes 1 argument", expr, Type.prim('int'))
+            n_type = self.synthesize(expr.arguments[0], env)
+            self.unify(n_type, Type.prim('int'))
+            return Type.array(Type.prim('float32'))
+        if callee_name == 'zeros_f64':
+            if len(expr.arguments) != 1:
+                raise UnificationError("zeros_f64 takes 1 argument", expr, Type.prim('int'))
+            n_type = self.synthesize(expr.arguments[0], env)
+            self.unify(n_type, Type.prim('int'))
+            return Type.array(Type.prim('float'))
+        if callee_name == 'f32':
+            if len(expr.arguments) != 1:
+                raise UnificationError("f32 takes 1 argument", expr, Type.prim('float'))
+            x_type = self.synthesize(expr.arguments[0], env)
+            self.unify(x_type, Type.prim('float'))
+            return Type.prim('float32')
+        if callee_name == 'f32_bits':
+            if len(expr.arguments) != 1:
+                raise UnificationError("f32_bits takes 1 argument", expr, Type.prim('int'))
+            x_type = self.synthesize(expr.arguments[0], env)
+            self.unify(x_type, Type.prim('float32'))
+            return Type.prim('int')
+        if callee_name == 'f32_to_i32':
+            if len(expr.arguments) != 1:
+                raise UnificationError("f32_to_i32 takes 1 argument", expr, Type.prim('int'))
+            x_type = self.synthesize(expr.arguments[0], env)
+            self.unify(x_type, Type.prim('float32'))
+            return Type.prim('int')
+        if callee_name == 'int_to_f32':
+            if len(expr.arguments) != 1:
+                raise UnificationError("int_to_f32 takes 1 argument", expr, Type.prim('f32'))
+            x_type = self.synthesize(expr.arguments[0], env)
+            self.unify(x_type, Type.prim('int'))
+            return Type.prim('float32')
+        if callee_name == 'int_to_f64':
+            if len(expr.arguments) != 1:
+                raise UnificationError("int_to_f64 takes 1 argument", expr, Type.prim('float'))
+            x_type = self.synthesize(expr.arguments[0], env)
+            self.unify(x_type, Type.prim('int'))
+            return Type.prim('float')
+        if callee_name in ('sin_f32', 'cos_f32'):
+            if len(expr.arguments) != 1:
+                raise UnificationError(f"{callee_name} takes 1 argument", expr, Type.prim('f32'))
+            x_type = self.synthesize(expr.arguments[0], env)
+            self.unify(x_type, Type.prim('float32'))
+            return Type.prim('float32')
+        if callee_name in ('sin_f64', 'cos_f64'):
+            if len(expr.arguments) != 1:
+                raise UnificationError(f"{callee_name} takes 1 argument", expr, Type.prim('float'))
+            x_type = self.synthesize(expr.arguments[0], env)
+            self.unify(x_type, Type.prim('float'))
+            return Type.prim('float')
+        if callee_name == 'simd_add4':
+            if len(expr.arguments) != 2:
+                raise UnificationError("simd_add4 takes 2 arguments", expr, Type.prim('void'))
+            for arg in expr.arguments:
+                arg_type = self.synthesize(arg, env)
+                self.unify(arg_type, Type.array(Type.prim('float32')))
+            return Type.prim('void')
+        if callee_name == 'simd_add4_at':
+            if len(expr.arguments) != 3:
+                raise UnificationError("simd_add4_at takes 3 arguments", expr, Type.prim('void'))
+            for arg in expr.arguments[:2]:
+                arg_type = self.synthesize(arg, env)
+                self.unify(arg_type, Type.array(Type.prim('float32')))
+            off_type = self.synthesize(expr.arguments[2], env)
+            self.unify(off_type, Type.prim('int'))
+            return Type.prim('void')
+        if callee_name == 'simd_add16_at':
+            if len(expr.arguments) != 3:
+                raise UnificationError("simd_add16_at takes 3 arguments", expr, Type.prim('void'))
+            for arg in expr.arguments[:2]:
+                arg_type = self.synthesize(arg, env)
+                self.unify(arg_type, Type.array(Type.prim('float32')))
+            off_type = self.synthesize(expr.arguments[2], env)
+            self.unify(off_type, Type.prim('int'))
+            return Type.prim('void')
+        if callee_name == 'simd_swap4_at':
+            if len(expr.arguments) != 4:
+                raise UnificationError("simd_swap4_at takes 4 arguments", expr, Type.prim('void'))
+            arr_type = self.synthesize(expr.arguments[0], env)
+            self.unify(arr_type, Type.array(Type.prim('float32')))
+            for arg in expr.arguments[1:4]:
+                arg_type = self.synthesize(arg, env)
+                self.unify(arg_type, Type.prim('int'))
+            return Type.prim('void')
+        if callee_name == 'simd_h4_at':
+            if len(expr.arguments) != 4:
+                raise UnificationError("simd_h4_at takes 4 arguments", expr, Type.prim('void'))
+            arr_type = self.synthesize(expr.arguments[0], env)
+            self.unify(arr_type, Type.array(Type.prim('float32')))
+            for arg in expr.arguments[1:3]:
+                arg_type = self.synthesize(arg, env)
+                self.unify(arg_type, Type.prim('int'))
+            off_type = self.synthesize(expr.arguments[3], env)
+            self.unify(off_type, Type.prim('int'))
+            return Type.prim('void')
+        if callee_name == 'simd_h16_at':
+            if len(expr.arguments) != 4:
+                raise UnificationError("simd_h16_at takes 4 arguments", expr, Type.prim('void'))
+            arr_type = self.synthesize(expr.arguments[0], env)
+            self.unify(arr_type, Type.array(Type.prim('float32')))
+            for arg in expr.arguments[1:4]:
+                arg_type = self.synthesize(arg, env)
+                self.unify(arg_type, Type.prim('int'))
+            return Type.prim('void')
+        if callee_name == 'simd_scale4':
+            if len(expr.arguments) != 3:
+                raise UnificationError("simd_scale4 takes 3 arguments", expr, Type.prim('void'))
+            a_type = self.synthesize(expr.arguments[0], env)
+            self.unify(a_type, Type.array(Type.prim('float32')))
+            s_type = self.synthesize(expr.arguments[1], env)
+            self.unify(s_type, Type.prim('float32'))
+            off_type = self.synthesize(expr.arguments[2], env)
+            self.unify(off_type, Type.prim('int'))
+            return Type.prim('void')
         
         # Unknown function
         if self.strict:
@@ -727,7 +883,12 @@ class TypeInferencer:
         return Type.prim('void')
     
     def _synth_index(self, expr: Any, env: TypeEnv) -> Type:
-        return Type.prim('void')
+        """Type of `a[i]` — the element type when known, else the backend's i32 slot."""
+        base = self.synthesize(expr.left, env)
+        self.synthesize(expr.right, env)
+        if base.kind in ('generic', 'array') and base.args:
+            return base.args[0] if isinstance(base.args[0], Type) else Type.prim('int')
+        return Type.prim('int')
     
     def check(self, expr: Any, expected: Type, env: TypeEnv) -> Type:
         """Check an expression against an expected type: synthesize, then unify.
@@ -769,7 +930,18 @@ class TypeChecker:
         try:
             # Setup initial environment with primitives
             self._init_env()
-            
+
+            # Struct definitions are global: register every struct in every module
+            # BEFORE any function signature is bound, so a call returning a struct
+            # declared in an imported module is the same Type kind as the annotation
+            # (`Log<>` vs `Log`) everywhere.
+            if hasattr(ast, 'modules'):
+                for module in ast.modules:
+                    if hasattr(module, 'body'):
+                        for stmt in module.body.statements:
+                            if getattr(stmt, 'type', None) == NodeType.STRUCT_DECL:
+                                self._check_struct_decl(stmt)
+
             # Bind top-level externs and function signatures FIRST.
             if hasattr(ast, 'items'):
                 for item in ast.items:
@@ -851,7 +1023,7 @@ class TypeChecker:
         code (`let n: int = len(a)`, `let a: int = zeros(n)`) with "void vs int" — which
         made a strict compile-time gate unusable (it rejected this repo's own examples).
         """
-        primitives = ['int', 'float', 'bool', 'void', 'never', 'string']
+        primitives = ['int', 'float', 'float32', 'bool', 'void', 'never', 'string']
         for p in primitives:
             self.env.bindings[p] = TypeScheme(vars=[], body=Type.prim(p))
         for name, (params, ret) in BUILTIN_SIGNATURES.items():
@@ -950,16 +1122,27 @@ class TypeChecker:
     def _check_let_stmt(self, stmt: Any):
         """Type check let binding."""
         value_type = self.inferencer.synthesize(stmt.value, self.env)
-        
+
         if stmt.type_ann:
             expected = self._type_ann_to_type(stmt.type_ann, self.env)
-            try:
-                self.inferencer.unify(value_type, expected)
-            except UnificationError as e:
-                if self._handle_annotation_ok(expected, value_type):
-                    pass
-                else:
-                    self.errors.append(f"Type mismatch in let: {e}")
+            # A float literal is an f64 literal in the source; assigning it to f32
+            # is the intended narrow, not a type error. Rejecting it made
+            # `let y: f32 = 2.5` unusable.
+            literal_float = (isinstance(stmt.value, Literal)
+                            and getattr(stmt.value, 'literal_type', None) == 'float')
+            narrow_float = (getattr(expected, 'kind', None) == 'prim'
+                            and bool(getattr(expected, 'args', None))
+                            and expected.args[0] == 'float32')
+            if literal_float and narrow_float:
+                value_type = expected
+            else:
+                try:
+                    self.inferencer.unify(value_type, expected)
+                except UnificationError as e:
+                    if self._handle_annotation_ok(expected, value_type):
+                        pass
+                    else:
+                        self.errors.append(f"Type mismatch in let: {e}")
         
         scheme = self.env.generalize(value_type, set())
         self.env = self.env.extend(stmt.name, scheme)
@@ -1230,7 +1413,21 @@ class TypeChecker:
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
         if ann.kind == 'prim':
-            return Type.prim(ann.value)
+            # Canonicalise the short aliases used in source (`f32`/`f64`) so
+            # they unify with the `float32`/`float` types the runtime uses;
+            # otherwise `let h: f32 = f32(0.5)` fails with
+            # "Kind mismatch: float32 vs f32" even though both lower to f32.
+            name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
+            return Type.prim(name)
+        if (ann.kind in ('struct', 'generic') and isinstance(ann.value, str)
+                and ann.value in ('f32', 'f64', 'float32', 'float')):
+            # The parser's type-name whitelist treats any identifier it does not
+            # know as a *struct* name, so `float32` arrives as kind='struct'
+            # value='float32'. Routing it through here keeps it a prim type and
+            # lets it unify with the inferred type instead of failing with
+            # "Kind mismatch: float32 vs float32".
+            name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
+            return Type.prim(name)
         elif ann.kind == 'struct':
             # Check if this is a user-defined struct (in env.structs)
             struct_name = ann.value
@@ -1260,7 +1457,7 @@ class TypeChecker:
         elif ann.kind == 'tuple':
             return Type.tuple([self._type_ann_to_type(a, env) for a in ann.args])
         elif ann.kind == 'array':
-            return Type.array(self._type_ann_to_type(ann.args[0], env))
+            return Type.array(self._type_ann_to_type(ann.value, env))
         elif ann.kind == 'refinement':
             # A refinement `{ v: T | P(v) }` IS the base type plus an obligation.
             # Returning T keeps ordinary unification working; the predicate is

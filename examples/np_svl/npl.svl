@@ -1,0 +1,476 @@
+// npl.svl -- a NumPy-style array library for SVL (f64 core).
+//
+// Scope: flat, contiguous, one-dimensional arrays of doubles.  An SVL array is a
+// handle to [len, e0, e1, ...]; every function here owns a flat buffer and never
+// assumes a shape.  This is the dtype=float64 subset of NumPy's array API that
+// SVL can express: creation, elementwise arithmetic and math, reductions, and
+// small dense linear algebra (dot / matmul / transpose).
+//
+// Not in this file, deliberately: n-d shapes and broadcasting (SVL has no shape
+// metadata), object/string/bool dtype arrays, axis-aware reductions, fancy
+// indexing, and any Python/numpy call inside the library.  float32 is a separate
+// SVL type; the f32 path is a mechanical specialization, not included here.
+//
+// Ownership: allocation-returning functions hand a new buffer to the caller; the
+// caller frees it with `free`.  `*_out` functions write into a caller-provided
+// buffer and allocate nothing.  In-place variants are the aliasing-safe forms
+// (`a += b`, etc.) for elementwise ops, where each output element is read before
+// it is written.
+//
+// Run the differential suite with:
+//   python3 examples/np_svl/npl_test.py
+
+module npl {
+  // ---------------------------------------------------------------- creation
+
+  func np_zeros(n: int) type [float] {
+    return zeros_f64(n)
+  }
+
+  func np_ones(n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = 1.0
+      i += 1
+    }
+    return out
+  }
+
+  func np_full(n: int, v: float) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = v
+      i += 1
+    }
+    return out
+  }
+
+  // arange with a float step.  The count is found by walking the interval, which
+  // avoids an f64->i32 cast (SVL has none).  A zero step is rejected by returning
+  // an empty array rather than spinning forever; numpy raises instead.
+  func np_arange(start: float, stop: float, step: float) type [float] {
+    if step == 0.0 then {
+      return zeros_f64(0)
+    } else { }
+    let count: int = 0
+    if step > 0.0 then {
+      let x: float = start
+      while x < stop {
+        count += 1
+        x = x + step
+      }
+    } else {
+      let x: float = start
+      while x > stop {
+        count += 1
+        x = x + step
+      }
+    }
+    let out = zeros_f64(count)
+    let i: int = 0
+    while i < count {
+      out[i] = start + int_to_f64(i) * step
+      i += 1
+    }
+    return out
+  }
+
+  // numpy.linspace: endpoint included, num >= 2 uses (stop-start)/(num-1).
+  // num == 1 is [start]; num <= 0 is empty.
+  func np_linspace(start: float, stop: float, num: int) type [float] {
+    if num <= 0 then {
+      return zeros_f64(0)
+    } else { }
+    let out = zeros_f64(num)
+    if num == 1 then {
+      out[0] = start
+    } else {
+      let step: float = (stop - start) / int_to_f64(num - 1)
+      let i: int = 0
+      while i < num {
+        out[i] = start + int_to_f64(i) * step
+        i += 1
+      }
+    }
+    return out
+  }
+
+  // -------------------------------------------------------- elementwise math
+
+  extern "c" func vnp_sqrt(x: float) type float
+  extern "c" func vnp_exp(x: float) type float
+  extern "c" func vnp_log(x: float) type float
+  extern "c" func vnp_pow(x: float, y: float) type float
+
+  func np_sqrt(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = vnp_sqrt(a[i])
+      i += 1
+    }
+    return out
+  }
+
+  func np_exp(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = vnp_exp(a[i])
+      i += 1
+    }
+    return out
+  }
+
+  func np_log(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = vnp_log(a[i])
+      i += 1
+    }
+    return out
+  }
+
+  func np_sin(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = sin_f64(a[i])
+      i += 1
+    }
+    return out
+  }
+
+  func np_cos(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = cos_f64(a[i])
+      i += 1
+    }
+    return out
+  }
+
+  func np_pow(a: [float], b: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = vnp_pow(a[i], b[i])
+      i += 1
+    }
+    return out
+  }
+
+  func np_neg(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = -a[i]
+      i += 1
+    }
+    return out
+  }
+
+  func np_abs(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      if a[i] < 0.0 then {
+        out[i] = -a[i]
+      } else {
+        out[i] = a[i]
+      }
+      i += 1
+    }
+    return out
+  }
+
+  // ------------------------------------------------------------ binary ops
+
+  func np_add_out(out: [float], a: [float], b: [float], n: int) type void {
+    let i: int = 0
+    while i < n {
+      out[i] = a[i] + b[i]
+      i += 1
+    }
+  }
+
+  func np_sub_out(out: [float], a: [float], b: [float], n: int) type void {
+    let i: int = 0
+    while i < n {
+      out[i] = a[i] - b[i]
+      i += 1
+    }
+  }
+
+  func np_mul_out(out: [float], a: [float], b: [float], n: int) type void {
+    let i: int = 0
+    while i < n {
+      out[i] = a[i] * b[i]
+      i += 1
+    }
+  }
+
+  func np_div_out(out: [float], a: [float], b: [float], n: int) type void {
+    let i: int = 0
+    while i < n {
+      out[i] = a[i] / b[i]
+      i += 1
+    }
+  }
+
+  func np_scale_out(out: [float], a: [float], s: float, n: int) type void {
+    let i: int = 0
+    while i < n {
+      out[i] = a[i] * s
+      i += 1
+    }
+  }
+
+  func np_add(a: [float], b: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    np_add_out(out, a, b, n)
+    return out
+  }
+
+  func np_sub(a: [float], b: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    np_sub_out(out, a, b, n)
+    return out
+  }
+
+  func np_mul(a: [float], b: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    np_mul_out(out, a, b, n)
+    return out
+  }
+
+  func np_div(a: [float], b: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    np_div_out(out, a, b, n)
+    return out
+  }
+
+  func np_scale(a: [float], s: float, n: int) type [float] {
+    let out = zeros_f64(n)
+    np_scale_out(out, a, s, n)
+    return out
+  }
+
+  // In-place / aliasing-safe elementwise forms.
+  func np_add_inplace(a: [float], b: [float], n: int) type void {
+    np_add_out(a, a, b, n)
+  }
+
+  func np_sub_inplace(a: [float], b: [float], n: int) type void {
+    np_sub_out(a, a, b, n)
+  }
+
+  func np_mul_inplace(a: [float], b: [float], n: int) type void {
+    np_mul_out(a, a, b, n)
+  }
+
+  func np_div_inplace(a: [float], b: [float], n: int) type void {
+    np_div_out(a, a, b, n)
+  }
+
+  // -------------------------------------------------------------- reductions
+
+  func np_sum(a: [float], n: int) type float {
+    let s: float = 0.0
+    let i: int = 0
+    while i < n {
+      s = s + a[i]
+      i += 1
+    }
+    return s
+  }
+
+  func np_prod(a: [float], n: int) type float {
+    let p: float = 1.0
+    let i: int = 0
+    while i < n {
+      p = p * a[i]
+      i += 1
+    }
+    return p
+  }
+
+  // Empty input: numpy raises; the library returns NaN so the caller can detect it.
+  func np_min(a: [float], n: int) type float {
+    if n <= 0 then {
+      return 0.0 / 0.0
+    } else { }
+    let m: float = a[0]
+    let i: int = 1
+    while i < n {
+      if a[i] < m then {
+        m = a[i]
+      } else { }
+      i += 1
+    }
+    return m
+  }
+
+  func np_max(a: [float], n: int) type float {
+    if n <= 0 then {
+      return 0.0 / 0.0
+    } else { }
+    let m: float = a[0]
+    let i: int = 1
+    while i < n {
+      if a[i] > m then {
+        m = a[i]
+      } else { }
+      i += 1
+    }
+    return m
+  }
+
+  func np_mean(a: [float], n: int) type float {
+    return np_sum(a, n) / int_to_f64(n)
+  }
+
+  // sqrt(sum(x^2)); overflows for large magnitudes exactly as numpy's norm does.
+  func np_norm2(a: [float], n: int) type float {
+    let s: float = 0.0
+    let i: int = 0
+    while i < n {
+      s = s + a[i] * a[i]
+      i += 1
+    }
+    return vnp_sqrt(s)
+  }
+
+  // First index of the minimum/maximum; -1 for an empty array.  Ties go to the
+  // first index, matching numpy.argmin/argmax.
+  func np_argmin(a: [float], n: int) type int {
+    if n <= 0 then {
+      return -1
+    } else { }
+    let best: int = 0
+    let i: int = 1
+    while i < n {
+      if a[i] < a[best] then {
+        best = i
+      } else { }
+      i += 1
+    }
+    return best
+  }
+
+  func np_argmax(a: [float], n: int) type int {
+    if n <= 0 then {
+      return -1
+    } else { }
+    let best: int = 0
+    let i: int = 1
+    while i < n {
+      if a[i] > a[best] then {
+        best = i
+      } else { }
+      i += 1
+    }
+    return best
+  }
+
+  func np_all_nonzero(a: [float], n: int) type int {
+    let i: int = 0
+    while i < n {
+      if a[i] == 0.0 then {
+        return 0
+      } else { }
+      i += 1
+    }
+    return 1
+  }
+
+  func np_any_nonzero(a: [float], n: int) type int {
+    let i: int = 0
+    while i < n {
+      if a[i] != 0.0 then {
+        return 1
+      } else { }
+      i += 1
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- linalg
+
+  func np_dot(a: [float], b: [float], n: int) type float {
+    let s: float = 0.0
+    let i: int = 0
+    while i < n {
+      s = s + a[i] * b[i]
+      i += 1
+    }
+    return s
+  }
+
+  // Row-major matmul: a is m x k, b is k x n, result is m x n.
+  func np_matmul_out(out: [float], a: [float], b: [float], m: int, k: int,
+                     n: int) type void {
+    let i: int = 0
+    while i < m {
+      let j: int = 0
+      while j < n {
+        let s: float = 0.0
+        let p: int = 0
+        while p < k {
+          s = s + a[i * k + p] * b[p * n + j]
+          p += 1
+        }
+        out[i * n + j] = s
+        j += 1
+      }
+      i += 1
+    }
+  }
+
+  func np_matmul(a: [float], b: [float], m: int, k: int, n: int) type [float] {
+    let out = zeros_f64(m * n)
+    np_matmul_out(out, a, b, m, k, n)
+    return out
+  }
+
+  // Transpose an n x m row-major matrix into an m x n row-major matrix.
+  func np_transpose(a: [float], n: int, m: int) type [float] {
+    let out = zeros_f64(n * m)
+    let i: int = 0
+    while i < n {
+      let j: int = 0
+      while j < m {
+        out[j * n + i] = a[i * m + j]
+        j += 1
+      }
+      i += 1
+    }
+    return out
+  }
+
+  // ---------------------------------------------------------------- memory
+
+  func np_copy(a: [float], n: int) type [float] {
+    let out = zeros_f64(n)
+    let i: int = 0
+    while i < n {
+      out[i] = a[i]
+      i += 1
+    }
+    return out
+  }
+
+  func np_slice(src: [float], start: int, count: int) type [float] {
+    let out = zeros_f64(count)
+    let i: int = 0
+    while i < count {
+      out[i] = src[start + i]
+      i += 1
+    }
+    return out
+  }
+}

@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>QMinSky Supercomputer — batched qsim register machine</title>
+  <meta
+    name="description"
+    content="A register machine whose Q-seeding branches are encoded as qubits of one 2^20 statevector and evaluated by a single batched SVL wasm call."
+  />
+  <link rel="stylesheet" href="qminsky.css" />
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="45" height="45" rx="11" />
+        <path d="M11 13h26M11 35h26M24 13v22" />
+        <path d="M11 24h26" opacity=".55" />
+        <path d="M18 18l12 12M30 18L18 30" opacity=".75" />
+        <circle cx="24" cy="24" r="3.4" />
+        <circle cx="15" cy="15" r="1.5" opacity=".8" />
+        <circle cx="33" cy="33" r="1.5" opacity=".8" />
+      </svg>
+      <div class="brand-text">
+        <div class="kicker">QMinSky · Q-seeding register machine</div>
+        <h1>QMinSky <span>Supercomputer</span></h1>
+        <p>One 2<sup>20</sup>-amplitude statevector · 20 branch marginals · one wasm call per step</p>
+      </div>
+    </div>
+    <div class="topmeta">
+      <a class="ghost link" href="index.html">← MZI studio</a>
+      <span class="pill" id="statusPill"><span class="dot"></span><span id="statusText">loading wasm…</span></span>
+      <span class="mono buildinfo">qminsky_qsim_batch.wasm</span>
+    </div>
+  </header>
+
+  <section class="hero">
+    <div class="hero-copy">
+      <p class="eyebrow">The register machine stops doing one branch at a time</p>
+      <h2>2<sup>20</sup> amplitudes is not a bigger grid. It is one 1,048,576-entry statevector evaluated in a single wasm call.</h2>
+      <p>
+        The old QMinSky path evaluates each branch with its own state copy and host round-trip.
+        The batched kernel encodes all <span class="mono">bp</span> branches as qubits of one
+        <span class="mono">2^bp</span> statevector, applies every <span class="mono">Ry(2πu_q)</span>,
+        and reads every <span class="mono">|0&gt;</span> marginal inside one wasm call. The page
+        feeds the resulting 20 marginals to the same 4096-level threshold the register machine uses.
+      </p>
+      <div class="hero-metrics" id="heroMetrics"></div>
+    </div>
+    <div class="hero-panel">
+      <div class="panel-label">Scale ladder — 2<sup>bp</sup> amplitudes</div>
+      <div class="scale-ladder" id="scaleLadder"></div>
+      <div class="live-callout" id="liveCallout">Waiting for the first call…</div>
+    </div>
+  </section>
+
+  <section class="controls" aria-label="Run controls">
+    <div class="bp-group" id="bpGroup" role="group" aria-label="State size"></div>
+    <div class="control-row">
+      <label class="field"><span>seed</span><input id="seedInput" type="number" value="42" min="0" max="2147483647" step="1" /></label>
+      <button class="primary" id="runBtn" type="button">Run 20 steps</button>
+      <button class="ghost" id="stepBtn" type="button">Step</button>
+      <button class="ghost" id="pauseBtn" type="button" disabled>Pause</button>
+      <button class="ghost" id="resetBtn" type="button">Reset</button>
+      <label class="field checkbox"><input id="fullField" type="checkbox" checked /> full field</label>
+      <span class="hint mono" id="stepHint">bp 20 · 1,048,576 amplitudes · 1 wasm call / step</span>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="panel machine-panel" aria-labelledby="machineHeading">
+      <div class="panel-head">
+        <div>
+          <h2 id="machineHeading">Register machine</h2>
+          <span class="hint">Q-seeding loop · illustrative register update</span>
+        </div>
+        <span class="mono tiny muted" id="machineState">pc 0 · reg 2 · ctr 5 · ctl 2</span>
+      </div>
+      <div class="machine-grid">
+        <div class="registers" id="registers"></div>
+        <div class="program" id="program"></div>
+      </div>
+      <div class="trace" id="trace"></div>
+    </section>
+
+    <section class="panel field-panel" aria-labelledby="fieldHeading">
+      <div class="panel-head">
+        <div>
+          <h2 id="fieldHeading">2<sup>bp</sup> statefield</h2>
+          <span class="hint" id="fieldHint">1024 × 1024 amplitudes · normalized |amp|²</span>
+        </div>
+        <span class="mono tiny muted" id="fieldMeta"></span>
+      </div>
+      <div class="field-stage">
+        <canvas id="fieldCanvas"></canvas>
+        <div class="field-overlay">
+          <div class="field-tag">|amp|²</div>
+          <div class="field-quote" id="fieldQuote">—</div>
+        </div>
+      </div>
+      <div class="field-foot">
+        <div class="legend" id="fieldLegend"></div>
+        <div class="field-note" id="fieldNote"></div>
+      </div>
+    </section>
+
+    <section class="panel branches-panel" aria-labelledby="branchesHeading">
+      <div class="panel-head">
+        <div>
+          <h2 id="branchesHeading">Branch pool</h2>
+          <span class="hint">one row per qubit · qsim marginal vs table vs decision</span>
+        </div>
+        <span class="mono tiny muted" id="branchMeta"></span>
+      </div>
+      <div class="branch-table" id="branchTable"></div>
+      <div class="branch-legend" id="branchLegend"></div>
+    </section>
+
+    <section class="panel cost-panel" aria-labelledby="costHeading">
+      <div class="panel-head">
+        <div>
+          <h2 id="costHeading">Cost cockpit</h2>
+          <span class="hint">live wasm call + the measured harness table</span>
+        </div>
+        <span class="mono tiny muted" id="costMeta"></span>
+      </div>
+      <div class="cost-top">
+        <div class="cost-big">
+          <div class="cost-label">last wasm call</div>
+          <div class="cost-value" id="lastCall">—</div>
+          <div class="cost-sub" id="lastCallSub">—</div>
+        </div>
+        <div class="cost-tile"><span>calls / step</span><b id="callsPerStep">1</b></div>
+        <div class="cost-tile"><span>marginals</span><b id="marginals">0</b></div>
+        <div class="cost-tile"><span>gates / step</span><b id="gatesPerStep">0</b></div>
+        <div class="cost-tile"><span>ops / step</span><b id="opsPerStep">0</b></div>
+      </div>
+      <div class="cost-bottom">
+        <div class="cost-table-wrap">
+          <div class="mini-label">SVL harness · ms per candidate, best of reps</div>
+          <div class="cost-table" id="costTable"></div>
+        </div>
+        <div class="cost-side">
+          <div class="mini-label">why one call is the point</div>
+          <div class="cost-bars" id="costBars"></div>
+          <div class="cost-note" id="costNote"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <section class="explain" aria-labelledby="explainHeading">
+    <div class="explain-head">
+      <h2 id="explainHeading">Why this is the actual QMinSky loop</h2>
+      <span class="hint">one wasm call carries the circuit and the marginal scan</span>
+    </div>
+    <div class="explain-grid">
+      <div class="explain-card">
+        <span class="step-no">01</span>
+        <h3>Encode</h3>
+        <p><span class="mono">bp</span> branches become qubits <span class="mono">0..bp−1</span> of one <span class="mono">2^bp</span> statevector. The branch index is a qubit; its <span class="mono">u</span> is an angle.</p>
+      </div>
+      <div class="explain-card">
+        <span class="step-no">02</span>
+        <h3>Rotate</h3>
+        <p>One <span class="mono">Ry(2πu_q)</span> per qubit. The kernel writes the new amplitude pairs in place — no full-state copy per gate and no host round-trip per gate.</p>
+      </div>
+      <div class="explain-card">
+        <span class="step-no">03</span>
+        <h3>Scan</h3>
+        <p>After qubit <span class="mono">q</span>'s rotation, the <span class="mono">|0&gt;</span> marginal is summed over the <span class="mono">2^(bp−1)</span> amplitudes with bit <span class="mono">q</span> clear. A product state's reduced state is final there, so <span class="mono">nmeas = bp</span> scans are exact.</p>
+      </div>
+      <div class="explain-card">
+        <span class="step-no">04</span>
+        <h3>Seed</h3>
+        <p>The page thresholds each marginal against the same 4096-level threshold the register machine uses, and the bits update the machine. The table version does the same with the 129-entry interpolation.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <span class="footer-item"><b>Qsim</b> one batched SVL kernel, f32, 2<sup>bp</sup> amplitudes</span>
+    <span class="footer-item"><b>Table</b> 129-point 0..π interpolation, for comparison only</span>
+    <span class="footer-item"><b>Scope</b> single-photon product state; no loss/noise/entanglement hardware claims</span>
+    <span class="footer-spacer"></span>
+    <span class="mono footer-metrics" id="footerMetrics"></span>
+  </footer>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+<script src="qminsky.js" defer></script>
+</body>
+</html>

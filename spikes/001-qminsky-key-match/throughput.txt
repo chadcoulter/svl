@@ -1,0 +1,49 @@
+Follow-up throughput measurement for spike 001.
+Same Q_TO_D generator, target D_RANDOM (not in the bound), fresh compile/run
+for each bound. Times include compile/host overhead; B=1 is the baseline.
+
+B=    1 time=0.201s attempts_out=1
+B=   64 time=0.671s attempts_out=64
+B=   64 time=0.672s attempts_out=64
+B=  256 time=2.471s attempts_out=256
+B=  256 time=2.640s attempts_out=256
+B= 1024 time=9.950s attempts_out=1024
+B= 2048 time=20.912s attempts_out=2048
+
+Marginal from B=1 baseline:
+B=   64 marginal=470.4ms for 63 extra attempts -> 7.467 ms/key, 133.9 keys/s
+B=   64 marginal=470.8ms for 63 extra attempts -> 7.473 ms/key, 133.8 keys/s
+B=  256 marginal=2269.9ms for 255 extra attempts -> 8.902 ms/key, 112.3 keys/s
+B=  256 marginal=2439.0ms for 255 extra attempts -> 9.565 ms/key, 104.6 keys/s
+B= 1024 marginal=9749.1ms for 1023 extra attempts -> 9.530 ms/key, 104.9 keys/s
+B= 2048 marginal=20711.1ms for 2047 extra attempts -> 10.118 ms/key, 98.8 keys/s
+
+Effective rate: about 100 keys/s (about 10 ms/candidate) in this pure-SVL
+Wasmtime harness. The loop is sequential; P independent lanes would multiply
+throughput by only P, not change the 2^256 search space.
+
+Classical reference in the same environment:
+  cryptography public-key derivation: 1,302.7 keys/s, 767.7 us/key
+  (the SVL loop is about 13x slower here; the absolute rate is
+  environment-dependent)
+
+Full 2^256 at various rates:
+  100/s       1.158e+75 s = 3.669e+67 years
+  1,302.7/s   8.889e+73 s = 2.817e+66 years
+  1,000/s     1.158e+74 s = 3.669e+66 years
+  1,000,000/s 1.158e+71 s = 3.669e+63 years
+  1,000,000,000/s 1.158e+68 s = 3.669e+60 years
+  1,000,000,000,000/s 1.158e+65 s = 3.669e+57 years
+  Universe age: about 1.38e10 years
+
+Candidate-list examples (N / rate):
+  1,000 @ 100/s: 10 s
+  1,000 @ 1,302.7/s: 0.768 s
+  1,000,000 @ 100/s: 2.78 h
+  1,000,000 @ 1,302.7/s: 12.8 min
+  1,000,000,000 @ 100/s: 115.7 days
+  1,000,000,000 @ 1,302.7/s: 8.88 days
+  1,000,000,000 @ 1e9/s: 1 s
+  1,000,000,000,000 @ 100/s: 317 years
+  1,000,000,000,000 @ 1,302.7/s: 24.3 years
+  1,000,000,000,000 @ 1e9/s: 16.7 min

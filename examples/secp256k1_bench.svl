@@ -1,0 +1,71 @@
+// Batch secp256k1 public-key derivation benchmark in SVL.
+//
+// For i = 0..31, d_i = D_RANDOM + i (D_RANDOM is the fixed 256-bit scalar
+// used by the core self-test).  Each key is derived with the imported library:
+//     Q_i = d_i * G
+// then the affine X/Y limbs are folded into a 16-bit checksum:
+//     acc = (acc * 31 + ax[j] + ay[j]) mod 65537, for j = 0..15
+// The harness recomputes the same checksum with an independent Python EC and
+// times the wasm entry (compile excluded) to get keys/s for the EC stage.
+//
+// All 16 limbs of d are assigned (D_RANDOM has no zero high limbs and the
+// 32 increments do not carry into a zero), which also keeps the SVL
+// array-argument scalar quirk out of the picture.
+
+import "secp256k1_lib.svl"
+
+module secp256k1_bench {
+  func inc16(a: int, out: int) type void {
+    let carry: int = 1
+    let i: int = 0
+    while i < 16 {
+      let t: int = a[i] + carry
+      if t >= 65536 then {
+        out[i] = t - 65536
+        carry = 1
+      } else {
+        out[i] = t
+        carry = 0
+      }
+      i += 1
+    }
+  }
+
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let two: int = zeros(16)
+    two[0] = 2
+    let exp: int = zeros(16)
+    sub16(p, two, exp)
+
+    let d: int = [525, 52974, 52057, 14694, 10051, 6050, 57452, 39875, 44363, 40928, 32869, 25552, 55046, 39502, 58072, 47952]
+    let nd: int = zeros(16)
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let rz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    let acc: int = 0
+    let i: int = 0
+
+    while i < 32 {
+      scalar_mul(d, gx, gy, rx, ry, rz, p)
+      to_affine(rx, ry, rz, ax, ay, p, exp)
+      let j: int = 0
+      while j < 16 {
+        acc = (acc * 31 + ax[j] + ay[j]) % 65537
+        j += 1
+      }
+      inc16(d, nd)
+      copy16(nd, d)
+      i += 1
+    }
+
+    print("BENCH 32 ")
+    print_int(acc)
+    print("\n")
+    return 0
+  }
+}
