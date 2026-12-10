@@ -66,7 +66,8 @@ const OS = {
   lastRec2: null,
   lastDual: null,
   lastMulti: null,
-  dual: false,
+  // Two-bank multi-pass is on by default; `qsim multi off` returns to single.
+  dual: true,
   fsListeners: [],
   commands: {},
   startedAt: 0,
