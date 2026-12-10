@@ -282,6 +282,50 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
 - QMinSky panel: live branch table (bp 2 with two runnable processes), call
   counter and tick trace update every 500 ms.
 
+### Comparing QNNText and LLMCore
+
+`node product/qmesh_studio/compare_text_models.js` runs both existing text
+models on the same 70/15/15 splits and adds an independent order-2 n-gram
+baseline. It is a small, fixed-seed comparison, not a compute-matched
+benchmark: QNNText uses full-batch parameter-shift updates, while LLMCore uses
+mini-batch Adam. QNNText also gets a restart pool selected on validation;
+LLMCore is a single run, so the comparison differs in selection as well as
+optimizer. The reported wall times and parameter counts make those
+differences explicit.
+
+Two tasks:
+
+- `cyclic4`: `'abcd'.repeat(80)`, 320 chars, vocab 4, QNN q=2. QNNText uses
+  L3/300 steps/4 restarts; LLMCore uses d32/L3/600 steps.
+- `natural-demo`: `LLMCore.demoCorpus()`, 742 chars, vocab 42, QNN q=6.
+  QNNText uses L2/100 steps/2 restarts; LLMCore uses d32/L3/600 steps.
+
+Measured results (val split):
+
+| task | model | params | steps | wall | val loss | val acc |
+|---|---|---:|---:|---:|---:|---:|
+| cyclic4 | order-2 n-gram | — | — | — | 0.0341 | 100.0% |
+| cyclic4 | QNNText q2/L3 | 12 | 300 x4 | 4.5 s | 0.2766 | 100.0% |
+| cyclic4 | LLMCore d32/L3 | 38,560 | 600 | 16.3 s | 0.7483 | 81.3% |
+| natural-demo | order-2 n-gram | — | — | — | 3.1636 | 27.0% |
+| natural-demo | QNNText q6/L2 | 24 | 100 x2 | 35.3 s | 4.2526 | 11.9% |
+| natural-demo | LLMCore d32/L3 | 40,992 | 600 | 19.0 s | 3.6297 | 12.5% |
+
+The QNN reaches 100% on the toy cyclic task with 12 parameters and about a
+quarter of the GPT's wall time at these settings, but the n-gram also reaches
+100%, so that task does not separate the models. On the tiny 742-char natural
+demo both neural models underfit, and the n-gram beats both: the QNN is worse
+than the GPT there, and the GPT is still worse than the n-gram. This is a
+budget comparison, not a claim that the QNN cannot learn longer text; it is a
+claim that the current `QNNText` is a tiny character model, not an LLM, and
+that the classical GPT is the practical text model in this OS.
+
+The harness also runs full cyclic4 determinism (two full runs, exact params
+and metrics), a short two-run determinism check, and a shuffled-label
+negative control (the GPT on shuffled training tokens should not generalize
+to the original validation split). It prints `RESULT OK` and exits 0 only
+when all assertions pass.
+
 ### QNN lab: architecture and selection
 
 - The 2-qubit ansatz now closes the CNOT ring in both directions for q=2
