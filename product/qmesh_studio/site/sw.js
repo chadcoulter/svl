@@ -9,7 +9,7 @@ const CACHE = 'qminsky-os-v73';
 const CORE = [
   './qminsky_os.html',
   './qminsky_os.css',
-  './qminsky_os.js?v=69',
+  './qminsky_os.js?v=73',
   './qnn_core.js?v=5',
   './qnn_text.js?v=5',
   './llm_core.js?v=7',
