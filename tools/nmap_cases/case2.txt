@@ -1,0 +1,49 @@
+Nmap scan report for 10.0.0.5
+Host is up (0.0001s latency).
+Not shown: 65535 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+
+Nmap scan report for 10.0.0.5
+Host is up.
+
+Nmap scan report for example.com (93.184.216.34)
+Host is up (0.01s latency).
+OS details: Apple macOS 12.0
+MAC Address: 00:00:00:00:00:00 (no vendor)
+
+Nmap scan report for 2001:db8::1
+Host is up (0.0005s latency).
+Device type: general purpose
+Running: Windows 10
+PORT   STATE SERVICE     VERSION
+443/tcp open  https
+
+Nmap scan report for 10.0.0.9
+Host is up (0.001s latency).
+Device type: specialized
+Running: Linux 4.19
+PORT   STATE SERVICE     VERSION
+1883/tcp open  mosquitto
+8883/tcp open  mucs
+
+Nmap scan report for 10.0.0.10
+Host is up (0.001s latency).
+PORT   STATE SERVICE     VERSION
+22/tcp open  ssh
+21/tcp open  ftp
+25/tcp open  smtp
+53/tcp open  domain
+80/tcp open  http
+123/udp open  ntp
+161/udp open  snmp
+5000/tcp open  upnp
+
+Nmap scan report for 10.0.0.11
+Host is up (0.001s latency).
+Device type: game console
+Running: Nintendo Switch
+PORT   STATE SERVICE     VERSION
+3074/udp open  udp
+9090/tcp open  unknown
+
+Nmap done -- 11 IP addresses (7 hosts up) scanned in 1.23 seconds

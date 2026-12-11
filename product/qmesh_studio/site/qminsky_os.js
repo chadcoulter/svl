@@ -1270,8 +1270,10 @@ const HELP = {
   browser: 'fetch a page and print its title/text/links: browser <url>',
   gui: 'open the graphical browser: gui [url]',
    ssh: 'open an SSH terminal: ssh [user@]host[:port] [keyfile] (key in ~/.ssh)',
+   nmap: 'scan a network: nmap <targets> [-p ports] — opens the Nmap GUI',
   vnc: 'open a VNC viewer: vnc [host] [port] (default 127.0.0.1:5900)',
   qnn: 'train a QNN from the shell: qnn train [dataset] [layers] [samples] [lr] [restarts] or qnn text [file] [ctx] [qubits] [layers] [steps] [restarts] (qnn open | qnn help)',
+  vault: 'open the Vault storage app: vault [demo] (QKD + h86v2 repair + node-loss reconstruction)',
   llm: 'train/sample a tiny GPT from the shell: llm train [file] [steps] [dModel] [layers] | llm sample [prompt] [n] | llm help',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|classical] | hybrid sample [prompt] [n] | hybrid help',
   qsim: 'run one scheduler tick and show the qsim branch table (qsim multi on|off|toggle uses 2-bank multi-pass; qsim dual is an alias)',
@@ -1529,6 +1531,25 @@ function sshCommand(tokens, sh) {
   return [L(`ssh ${target}`, 'dim')];
 }
 
+function nmapCommand(tokens, sh) {
+  // nmap <targets> [-p ports]  -> opens the Nmap GUI app
+  const positional = [];
+  let ports = '';
+  for (let i = 1; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (t === '-p') { ports = tokens[i + 1] || ''; i++; }
+    else if (t.startsWith('-p')) ports = t.slice(2);
+    else positional.push(t);
+  }
+  const targets = positional.join(',');
+  if (!targets) return [L('usage: nmap <targets> [-p ports]  (opens the Nmap GUI)', 'warn')];
+  if (/[^\w.:\[\],-]/.test(targets)) return [L(`nmap: bad target '${targets}'`, 'err')];
+  if (ports && /[^\d,\s-]/.test(ports)) return [L(`nmap: bad ports '${ports}'`, 'err')];
+  const w = launch('nmap', { targets, ports: ports || '22,80,443' });
+  if (!w) return [L('nmap: Nmap app unavailable', 'err')];
+  return [L(`nmap ${targets}` + (ports ? ` -p ${ports}` : ''), 'dim')];
+}
+
 function browserCommand(args, sh) {
   const url = (args[1] || '').trim();
   if (!url) return [L('usage: browser <http(s) url>', 'warn')];
@@ -1747,6 +1768,7 @@ Object.assign(OS.commands, {
   browser: (tokens, sh) => browserCommand(tokens, sh),
   gui: (tokens, sh) => guiCommand(tokens, sh),
   ssh: (tokens, sh) => sshCommand(tokens, sh),
+  nmap: (tokens, sh) => nmapCommand(tokens, sh),
   qsim: (tokens, sh) => {
     if (tokens[1] === 'multi' || tokens[1] === 'dual') {
       const arg = (tokens[2] || 'toggle').toLowerCase();
@@ -2476,6 +2498,10 @@ Object.assign(OS.commands, {
     launch('vnc', { host, port });
     return [];
   },
+  vault: (tokens) => {
+    launch('vault', { demo: tokens.includes('demo') });
+    return [];
+  },
 });
 
 
@@ -3003,7 +3029,7 @@ function makeBrowserApp(opts = {}) {
     bodyEl.appendChild(row);
   };
 
-  const commitResponse = (res, url, ms, banner, add) => {
+  const commitResponse = (res, url, ms, banner, add, shot) => {
     if (res.rc !== 0) {
       statusEl.textContent = `browser: engine failed (rc ${res.rc})`;
       bodyEl.innerHTML = '';
@@ -3022,14 +3048,31 @@ function makeBrowserApp(opts = {}) {
     }
     current = url;
     if (urlEl) urlEl.value = url;
-    render(st, url, ms, media, banner);
+    render(st, url, ms, media, banner, shot);
     statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
     return true;
   };
 
-  const render = (st, url, ms, media, banner) => {
+  const render = (st, url, ms, media, banner, shot) => {
     media = media || { images: [], forms: [] };
     bodyEl.innerHTML = '';
+    if (shot) {
+      const fig = document.createElement('figure');
+      fig.style.margin = '0 0 14px';
+      const img = document.createElement('img');
+      img.src = shot;
+      img.alt = 'Rendered page';
+      img.style.maxWidth = '100%';
+      img.style.height = 'auto';
+      img.style.border = '1px solid var(--line)';
+      fig.appendChild(img);
+      const cap = document.createElement('figcaption');
+      cap.className = 'dim';
+      cap.style.fontSize = '12px';
+      cap.textContent = 'tinybrowser render (CSS/JS); SVL extracted the text/links/forms below.';
+      fig.appendChild(cap);
+      bodyEl.appendChild(fig);
+    }
     if (banner) {
       const b = document.createElement('div');
       b.className = 'dim';
@@ -3102,10 +3145,44 @@ function makeBrowserApp(opts = {}) {
     if (goEl) { goEl.disabled = true; backEl.disabled = true; reloadEl.disabled = true; }
     const t0 = performance.now();
     try {
-      const res = await SvlBrowser.runFetch(url);
-      if (mine !== token) return;
-      const ms = Math.round(performance.now() - t0);
-      commitResponse(res, url, ms, null, true);
+      let done = false;
+      if (window.TinyBrowserApp && opts.tinybrowser !== false) {
+        try {
+          const tiny = await window.TinyBrowserApp.navigate(url);
+          if (tiny && tiny.html) {
+            const htmlBytes = new TextEncoder().encode(tiny.html);
+            const head = new TextEncoder().encode(
+              'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n' +
+              `Content-Length: ${htmlBytes.length}\r\n\r\n`
+            );
+            const raw = new Uint8Array(head.length + htmlBytes.length);
+            raw.set(head, 0);
+            raw.set(htmlBytes, head.length);
+            const res = await SvlBrowser.runResponse(raw);
+            if (res.rc === 0) {
+              if (mine !== token) return;
+              const ms = Math.round(performance.now() - t0);
+              commitResponse(
+                res,
+                tiny.url || url,
+                ms,
+                'Rendered by tinybrowser; text/links/forms extracted by SVL.',
+                true,
+                tiny.screenshot || null
+              );
+              done = true;
+            }
+          }
+        } catch (tinyErr) {
+          // fall through to the SVL proxy path
+        }
+      }
+      if (!done) {
+        const res = await SvlBrowser.runFetch(url);
+        if (mine !== token) return;
+        const ms = Math.round(performance.now() - t0);
+        commitResponse(res, url, ms, null, true, null);
+      }
     } catch (err) {
       if (mine !== token) return;
       statusEl.textContent = 'browser: request failed';
@@ -3289,6 +3366,137 @@ function makeSSHApp(opts = {}) {
       if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
       if (ws) { try { ws.close(); } catch (e) {} ws = null; }
       outEl = inputEl = statusEl = null;
+    },
+  };
+  return app;
+}
+
+function makeNmapApp(opts = {}) {
+  let targets = opts.targets || '';
+  let ports = opts.ports || '22,80,443';
+  let targetsEl = null, portsEl = null, pasteEl = null;
+  let statusEl = null, resultsEl = null;
+  let abort = null;
+
+  // category -> [icon, label]; mirrors the SVL core's 25 categories (0-24)
+  const CAT = {
+    0: ['📡', 'Router / AP'], 1: ['🖨️', 'Printer'], 2: ['📷', 'Camera'], 3: ['🎮', 'Game Console'],
+    4: ['📺', 'Media Device'], 5: ['📱', 'Phone'], 6: ['🗄️', 'NAS / Storage'], 7: ['🔀', 'Switch'],
+    8: ['🍇', 'Raspberry Pi'], 9: ['🔌', 'IoT Device'], 10: ['🍇', 'Raspberry Pi'], 11: ['🍎', 'Apple Device'],
+    12: ['🔌', 'IoT Device'], 13: ['🔊', 'Speaker'], 14: ['🔊', 'Smart Speaker'], 15: ['🏠', 'Google / Nest'],
+    16: ['📡', 'Router / AP'], 17: ['📺', 'Media Device'], 18: ['📱', 'Samsung Device'], 19: ['📱', 'Xiaomi Device'],
+    20: ['💻', 'Computer'], 21: ['🖥️', 'Server / Host'], 22: ['💻', 'Device'], 23: ['📶', 'Host (ping only)'],
+    24: ['❓', 'Unknown'],
+  };
+  const catInfo = (c) => CAT[c] || CAT[24];
+  const setStatus = (s) => { if (statusEl) statusEl.textContent = s; };
+
+  const portRows = (ports) => (ports || []).map((p) =>
+    `<tr><td>${esc(p.num)}</td><td>${esc(p.proto)}</td><td>${esc(p.service)}</td><td>${esc(p.version)}</td></tr>`).join('');
+
+  // Renders device cards. Every dynamic field (ip/host/mac/vendor/type/os and each
+  // port's num/proto/service/version) is passed through esc() below, so this
+  // innerHTML carries only fixed markup plus escaped values — safe from injection.
+  const render = (devices) => {
+    if (!resultsEl) return;
+    if (!devices || !devices.length) { resultsEl.innerHTML = `<div class="app-hint" style="padding:14px">No devices found.</div>`; return; }
+    resultsEl.innerHTML = devices.map((d) => {
+      const [ico, label] = catInfo(d.category);
+      const statusCls = d.status === 'up' ? 'ok' : 'err';
+      const ports = d.portlist || [];
+      return `<div class="nmap-dev">
+        <div class="nmap-dev-head">
+          <span class="nmap-ico">${ico}</span>
+          <span class="nmap-ip">${esc(d.ip)}</span>
+          ${d.host ? `<span class="nmap-host">${esc(d.host)}</span>` : ''}
+          <span class="nmap-badge ${statusCls}">${esc(d.status)}</span>
+          <span class="nmap-cat">${esc(label)}</span>
+        </div>
+        <div class="nmap-meta">
+          ${d.mac ? `<span>MAC ${esc(d.mac)}</span>` : ''}
+          ${d.vendor ? `<span>${esc(d.vendor)}</span>` : ''}
+          ${d.type ? `<span>type ${esc(d.type)}</span>` : ''}
+          ${d.os ? `<span>OS ${esc(d.os)}</span>` : ''}
+          <span>${d.ports || ports.length} port(s)</span>
+        </div>
+        ${ports.length
+          ? `<table class="nmap-ports"><thead><tr><th>Port</th><th>Proto</th><th>Service</th><th>Version</th></tr></thead><tbody>${portRows(ports)}</tbody></table>`
+          : `<div class="app-hint" style="padding:8px 12px">no open ports reported</div>`}
+      </div>`;
+    }).join('');
+  };
+
+  const scan = async () => {
+    targets = ((targetsEl && targetsEl.value) || targets).trim();
+    ports = ((portsEl && portsEl.value) || ports).trim();
+    if (!targets) { setStatus('enter at least one target (IP or host)'); return; }
+    if (abort) abort.abort();
+    abort = new AbortController();
+    setStatus('scanning…');
+    try {
+      const url = '/scan?targets=' + encodeURIComponent(targets) + '&ports=' + encodeURIComponent(ports);
+      const r = await fetch(url, { signal: abort.signal });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const devices = await r.json();
+      render(devices);
+      const nports = devices.reduce((n, d) => n + ((d.portlist || []).length), 0);
+      setStatus(`${devices.length} device(s) · ${nports} open port(s)`);
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      setStatus('scan failed: ' + (e && e.message ? e.message : e));
+    }
+  };
+
+  const parsePasted = async () => {
+    const text = ((pasteEl && pasteEl.value) || '').trim();
+    if (!text) { setStatus('paste nmap output first'); return; }
+    if (abort) abort.abort();
+    abort = new AbortController();
+    setStatus('parsing…');
+    try {
+      const r = await fetch('/scan', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text, signal: abort.signal });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const devices = await r.json();
+      render(devices);
+      setStatus(`${devices.length} device(s) parsed from pasted output`);
+    } catch (e) {
+      if (e && e.name === 'AbortError') return;
+      setStatus('parse failed: ' + (e && e.message ? e.message : e));
+    }
+  };
+
+  const app = {
+    label: 'Nmap', icon: '📡', defaultWidth: 1000, defaultHeight: 660, baseMem: 2048,
+    mount(body, win) {
+      body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+        <div style="display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex:0 0 auto;flex-wrap:wrap">
+          <span style="font-weight:600">📡 Nmap</span>
+          <input class="input" data-targets value="${esc(targets)}" placeholder="targets (e.g. 192.168.1.1,192.168.1.50)" aria-label="Targets" style="flex:1 1 320px" />
+          <input class="input" data-ports value="${esc(ports)}" placeholder="ports (22,80,443)" aria-label="Ports" style="flex:0 1 200px" />
+          <button class="btn primary" data-scan>Scan</button>
+        </div>
+        <div class="dim" data-status style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;flex:0 0 auto">idle</div>
+        <div style="display:flex;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line);flex:0 0 auto;align-items:center">
+          <span class="app-hint" style="margin:0">or paste nmap output:</span>
+          <textarea class="input textarea" data-paste rows="4" placeholder="paste nmap text here" aria-label="Pasted nmap output" style="flex:1 1 320px"></textarea>
+          <button class="btn ghost" data-parse>Parse</button>
+        </div>
+        <div data-results class="nmap-results"></div>
+      </div>`;
+      targetsEl = body.querySelector('[data-targets]');
+      portsEl = body.querySelector('[data-ports]');
+      pasteEl = body.querySelector('[data-paste]');
+      statusEl = body.querySelector('[data-status]');
+      resultsEl = body.querySelector('[data-results]');
+      body.querySelector('[data-scan]').addEventListener('click', scan);
+      body.querySelector('[data-parse]').addEventListener('click', parsePasted);
+      targetsEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') scan(); });
+      portsEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') scan(); });
+      if (targets && targets.trim()) scan();
+    },
+    destroy() {
+      if (abort) { try { abort.abort(); } catch (e) {} abort = null; }
+      targetsEl = portsEl = pasteEl = statusEl = resultsEl = null;
     },
   };
   return app;
@@ -3709,7 +3917,7 @@ function makeFileManager(opts = {}) {
         const entries = listDir(path);
         this.listEl.innerHTML = entries.length
           ? entries.map((e) => `<button class="fm-item ${e.type === 'dir' ? 'di-dir' : 'di'}" data-path="${esc(e.path)}">
-              <span class="fi-ico">${e.type === 'dir' ? '▸' : '·'}</span>
+              <span class="fi-ico">${e.type === 'dir' ? '▸' : (e.path.indexOf('/vault') === 0 ? '🔒' : '·')}</span>
               <span class="grow">${esc(e.name)}</span>
               <span class="fi-size">${e.type === 'dir' ? 'dir' : fmtBytes(e.size)}</span>
             </button>`).join('')
@@ -3719,6 +3927,28 @@ function makeFileManager(opts = {}) {
       this.renderPreview = (entry) => {
         if (!entry) {
           this.previewEl.innerHTML = '<div class="app-hint" style="padding:14px">Select a file to preview it, or a folder to inspect it.</div>';
+          return;
+        }
+        if (entry.path.indexOf('/vault') === 0) {
+          if (entry.type === 'dir') {
+            this.previewEl.innerHTML = `<div class="row between" style="margin-bottom:8px"><span class="mono" style="color:var(--cyan)">${esc(entry.path)}</span><span class="app-hint">vault directory</span></div>
+              <div class="app-hint">Protected shards + manifest. Plaintext and keys are not stored here.</div>
+              <div class="row" style="margin-top:8px"><button class="btn primary" data-open-vault>Open in Vault</button></div>`;
+            return;
+          }
+          const text = readFile(entry.path);
+          if (text === null) { this.previewEl.innerHTML = '<div class="app-hint">Not a file.</div>'; return; }
+          const size = new TextEncoder().encode(text).length;
+          const isManifest = /manifest\.json$/.test(entry.path);
+          this.previewEl.innerHTML = `<div class="row between" style="margin-bottom:6px;gap:8px">
+              <span class="mono" style="color:var(--cyan);font-size:10.5px;word-break:break-all">${esc(entry.path)}</span>
+              <span class="app-hint">${fmtBytes(size)} · ${isManifest ? 'manifest' : 'shard'} · 🔒</span>
+            </div>
+            <div class="app-hint" style="margin-bottom:6px">${isManifest ? 'Vault manifest · name, size, sha256, IV, key fingerprint. No key, no plaintext.' : 'Erasure shard (base64). Not usable without the vault key.'}</div>
+            <div style="max-height:calc(100% - 74px);overflow:auto;background:#061015;border:1px solid var(--line);border-radius:8px;padding:10px">
+              <pre style="margin:0;white-space:pre-wrap;word-break:break-word">${esc(text.slice(0, 20000))}</pre>
+            </div>
+            <div class="row" style="margin-top:8px"><button class="btn primary" data-open-vault>Open in Vault</button></div>`;
           return;
         }
         if (entry.type === 'dir') {
@@ -3763,6 +3993,14 @@ function makeFileManager(opts = {}) {
         if (e.key === 'Enter') { path = normalizePath(this.pathEl.value, '/'); this.previewPath = null; render(); }
       });
       this.previewEl.addEventListener('click', (e) => {
+        if (e.target.closest('[data-open-vault]')) {
+          const entry = listDir(path).find((x) => x.path === this.previewPath);
+          if (entry) {
+            if (window.vaultOpenPath) window.vaultOpenPath(entry.path);
+            else launch('vault', { path: entry.path, force: true });
+          }
+          return;
+        }
         if (!e.target.closest('[data-open-editor]')) return;
         const entry = listDir(path).find((x) => x.path === this.previewPath);
         if (entry) launch('editor', { path: entry.path });
@@ -4648,7 +4886,9 @@ const DESKTOP_APPS = [
   { name: 'sysinfo', label: 'Tasks', icon: '▦' },
   { name: 'qminsky', label: 'QMinSky', icon: '◆' },
   { name: 'qnn', label: 'QNN Lab', icon: '◈' },
+  { name: 'vault', label: 'Vault', icon: '▣' },
   { name: 'vnc', label: 'VNC', icon: '🖥' },
+  { name: 'nmap', label: 'Nmap', icon: '📡' },
 ];
 
 appRegistry.set('terminal', {
@@ -4670,6 +4910,11 @@ appRegistry.set('browser', {
     name: 'ssh', label: 'SSH', icon: '⏣', kind: 'app', priority: 1, baseMem: 1024,
     desc: 'interactive shell over ssh',
     create: (opts) => makeSSHApp(opts),
+  });
+  appRegistry.set('nmap', {
+    name: 'nmap', label: 'Nmap', icon: '📡', kind: 'app', priority: 1, baseMem: 2048,
+    desc: 'network scan via stub nmap + SVL core (wasm)',
+    create: (opts) => makeNmapApp(opts),
   });
 appRegistry.set('vnc', {
     name: 'vnc', label: 'VNC', icon: '🖥', kind: 'app', priority: 1, baseMem: 2048,
@@ -4705,6 +4950,11 @@ appRegistry.set('qnn', {
   name: 'qnn', label: 'QNN Lab', icon: '◈', kind: 'app', priority: 1, baseMem: 3072,
   desc: '2-qubit variational classifier · parameter-shift gradients',
   create: makeQNN,
+});
+appRegistry.set('vault', {
+  name: 'vault', label: 'Vault', icon: '▣', kind: 'app', priority: 1, baseMem: 4096,
+  desc: 'self-healing erasure-coded storage · h86v2 certificates · BB84/QKD keys',
+  create: (opts) => (window.makeVault ? makeVault(opts) : null),
 });
 
 /* ================================================================ boot UI */

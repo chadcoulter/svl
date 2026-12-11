@@ -1,0 +1,598 @@
+// nmap_core.svl — SVL port of nmap-gui's scan engine (parse / classify / sort).
+//
+// SVL owns: nmap output block splitting, header host/ip split, MAC/vendor,
+// device type / OS extraction, open-port extraction, IP dedupe (last wins),
+// IP sorting (IPv4 numeric, then non-IPv4 string), the 10 classify rules +
+// 10 vendor hints + fallbacks (exact order), and the canonical output lines.
+// The host supplies the input word-string and four string primitives
+// (starts_with, contains_ci, equals_ci, contains) with needle literals,
+// because SVL string literals cannot be char-indexed in this build.  All
+// field offsets are absolute char offsets into the input; printing uses
+// print_w(in_ptr()+4+off, len).
+//
+// Canonical output (matches nmap_ref.py / the GUI):
+//   DEVICE ip=.. host=.. mac=.. vendor=.. type=.. os=.. status=.. ports=N icon=.. label=..
+//   P <num>/<tcp|udp> open <service> <version>
+//   SUMMARY n=N
+
+module nmap_core {
+  const MAXDEV: int = 256
+  const MAXPORT: int = 4096
+
+  extern "c" func input() type string
+  extern "c" func in_ptr() type int
+  extern "c" func in_len() type int
+  extern "c" func print_w(p: int, n: int) type int
+  extern "c" func starts_with(soff: int, slen: int, needle: string) type int
+  extern "c" func contains_ci(doff: int, dlen: int, ooff: int, olen: int, needle: string) type int
+  extern "c" func equals_ci(soff: int, slen: int, needle: string) type int
+  extern "c" func contains(soff: int, slen: int, needle: string) type int
+  extern "c" func print_sub(soff: int, slen: int) type int
+  extern "c" func json_str(soff: int, slen: int) type int
+
+  func ipv4_ok(txt: string, o: int, l: int) type int {
+    let parts: int = 1
+    let i: int = o
+    let e: int = o + l
+    let have_digit: int = 0
+    while i < e {
+      let c: int = txt[i] & 255
+      if c == 46  then{
+        if have_digit == 0 then { return 0 }
+        parts += 1
+        if parts > 4 then { return 0 }
+        have_digit = 0
+      } else {
+        if c >= 48 && c <= 57 then { have_digit = 1 } else { return 0 }
+      }
+      i += 1
+    }
+    if have_digit == 0 then { return 0 }
+    if parts == 4 then { return 1 } else { return 0 }
+  }
+
+  func ipv4_oct(txt: string, o: int, l: int, idx: int) type int {
+    let part: int = 0
+    let val: int = 0
+    let i: int = o
+    let e: int = o + l
+    while i < e {
+      let c: int = txt[i] & 255
+      if c == 46  then{
+        if part == idx then { return val }
+        part += 1
+        val = 0
+      } else {
+        val = val * 10 + (c - 48)
+      }
+      i += 1
+    }
+    if part == idx then { return val }
+    return -1
+  }
+
+  func ip_eq(txt: string, o1: int, l1: int, o2: int, l2: int) type int {
+    if l1 != l2 then { return 0 }
+    let i: int = 0
+    while i < l1 {
+      if (txt[o1 + i] & 255) != (txt[o2 + i] & 255) then { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  func ip_key_cmp(txt: string, o1: int, l1: int, o2: int, l2: int) type int {
+    let v1: int = ipv4_ok(txt, o1, l1)
+    let v2: int = ipv4_ok(txt, o2, l2)
+    if v1 == 1 && v2 == 1  then{
+      let c0: int = ipv4_oct(txt, o1, l1, 0) - ipv4_oct(txt, o2, l2, 0)
+      if c0 != 0 then { if c0 > 0 then { return 1 } else { return -1 } }
+      let c1: int = ipv4_oct(txt, o1, l1, 1) - ipv4_oct(txt, o2, l2, 1)
+      if c1 != 0 then { if c1 > 0 then { return 1 } else { return -1 } }
+      let c2: int = ipv4_oct(txt, o1, l1, 2) - ipv4_oct(txt, o2, l2, 2)
+      if c2 != 0 then { if c2 > 0 then { return 1 } else { return -1 } }
+      let c3: int = ipv4_oct(txt, o1, l1, 3) - ipv4_oct(txt, o2, l2, 3)
+      if c3 != 0 then { if c3 > 0 then { return 1 } else { return -1 } }
+      return 0
+    } else {
+      if v1 == 1 then { return -1 } else {
+        if v2 == 1 then { return 1 } else {
+          let i: int = 0
+          while i < l1 && i < l2 {
+            let c1: int = txt[o1 + i] & 255
+            let c2: int = txt[o2 + i] & 255
+            if c1 != c2 then { if c1 > c2 then { return 1 } else { return -1 } }
+            i += 1
+          }
+          if l1 != l2 then { if l1 > l2 then { return 1 } else { return -1 } }
+          return 0
+        }
+      }
+    }
+  }
+
+  func main() type int {
+    let txt: string = input()
+    let n: int = len(txt)
+
+    let ip_off: int = zeros(MAXDEV)
+    let ip_len: int = zeros(MAXDEV)
+    let host_off: int = zeros(MAXDEV)
+    let host_len: int = zeros(MAXDEV)
+    let mac_off: int = zeros(MAXDEV)
+    let mac_len: int = zeros(MAXDEV)
+    let vendor_off: int = zeros(MAXDEV)
+    let vendor_len: int = zeros(MAXDEV)
+    let dtype_off: int = zeros(MAXDEV)
+    let dtype_len: int = zeros(MAXDEV)
+    let os_off: int = zeros(MAXDEV)
+    let os_len: int = zeros(MAXDEV)
+    let status: int = zeros(MAXDEV)
+    let port_start: int = zeros(MAXDEV)
+    let np: int = zeros(MAXDEV)
+
+    let p_num: int = zeros(MAXPORT)
+    let p_udp: int = zeros(MAXPORT)
+    let p_svc_off: int = zeros(MAXPORT)
+    let p_svc_len: int = zeros(MAXPORT)
+    let p_ver_off: int = zeros(MAXPORT)
+    let p_ver_len: int = zeros(MAXPORT)
+
+    let ord: int = zeros(MAXDEV)
+
+    let dev_count: int = 0
+    let port_count: int = 0
+    let cur_di: int = -1
+
+    let base: int = in_ptr() + 4
+
+    let pos: int = 0
+    while pos < n {
+//# find end of line (excluding \n; strip trailing \r)
+      let nl: int = pos
+      while nl < n && (txt[nl] & 255) != 10 {
+        nl += 1
+      }
+      let lend: int = nl
+      if lend > pos && (txt[lend - 1] & 255) == 13  then{
+        lend -= 1
+      }
+//# stripped range [s_start, s_end)
+      let s_start: int = pos
+      while s_start < lend && ((txt[s_start] & 255) == 32 || (txt[s_start] & 255) == 9) {
+        s_start += 1
+      }
+      let s_end: int = lend
+      while s_end > s_start && ((txt[s_end - 1] & 255) == 32 || (txt[s_end - 1] & 255) == 9) {
+        s_end -= 1
+      }
+
+//# header? (raw line starts with "Nmap scan report for")
+      if starts_with(pos, lend - pos, "Nmap scan report for") == 1  then{
+//# valid content after "Nmap scan report for " (21 chars)?
+          if s_end - s_start >= 21 && starts_with(s_start, s_end - s_start, "Nmap scan report for ") == 1  then{
+//# start a new device
+            cur_di = dev_count
+            dev_count += 1
+            status[cur_di] = 0
+            np[cur_di] = 0
+            port_start[cur_di] = port_count
+            mac_off[cur_di] = 0
+            mac_len[cur_di] = 0
+            vendor_off[cur_di] = 0
+            vendor_len[cur_di] = 0
+            dtype_off[cur_di] = 0
+            dtype_len[cur_di] = 0
+            os_off[cur_di] = 0
+            os_len[cur_di] = 0
+            host_off[cur_di] = 0
+            host_len[cur_di] = 0
+//# content = trimmed stripped-header after the 21-char prefix
+            let cs: int = s_start + 21
+            while cs < s_end && ((txt[cs] & 255) == 32 || (txt[cs] & 255) == 9) {
+              cs += 1
+            }
+            let ce: int = s_end
+            while ce > cs && ((txt[ce - 1] & 255) == 32 || (txt[ce - 1] & 255) == 9) {
+              ce -= 1
+            }
+//# split host/ip on [cs, ce)
+            ip_off[cur_di] = cs
+            ip_len[cur_di] = ce - cs
+            host_off[cur_di] = 0
+            host_len[cur_di] = 0
+            if ce > cs && (txt[ce - 1] & 255) == 41  then{
+//# ends with ')': find last " (" with valid ip inside
+              let lastk: int = -1
+              let k: int = cs
+              while k < ce - 1 {
+                if (txt[k] & 255) == 32 && (txt[k + 1] & 255) == 40  then{
+                  let inside_ok: int = 1
+                  if k + 2 >= ce - 1 then { inside_ok = 0 }
+                  let m: int = k + 2
+                  while m < ce - 1 {
+                    let c: int = txt[m] & 255
+                    if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c == 58 || c == 46)  then{
+                      inside_ok = 0
+                    }
+                    m += 1
+                  }
+                  if inside_ok == 1 then { lastk = k }
+                }
+                k += 1
+              }
+              if lastk >= 0  then{
+                host_off[cur_di] = cs
+                host_len[cur_di] = lastk - cs
+                ip_off[cur_di] = lastk + 2
+                ip_len[cur_di] = (ce - 1) - (lastk + 2)
+              }
+            }
+          } else {
+//# header without content: skip this block (previous device stands)
+            cur_di = -1
+          }
+        } else {
+//# body line for the current device (first-match-wins)
+          let handled: int = 0
+          if cur_di >= 0 && s_start < s_end  then{
+            if starts_with(s_start, s_end - s_start, "Host is up") == 1  then{
+              status[cur_di] = 0
+              handled = 1
+            }
+            if handled == 0 && contains(s_start, s_end - s_start, "Host seems down") == 1  then{
+              status[cur_di] = 1
+              handled = 1
+            }
+//# MAC Address: + 17 hex/colon + optional vendor in parens
+            if handled == 0 && starts_with(s_start, s_end - s_start, "MAC Address:") == 1  then{
+              let q: int = s_start + 12
+              while q < s_end && ((txt[q] & 255) == 32 || (txt[q] & 255) == 9) {
+                q += 1
+              }
+              let mac_ok: int = 1
+              let ms: int = q
+              let k2: int = 0
+              while k2 < 17 {
+                if q >= s_end  then{
+                  mac_ok = 0
+                } else {
+                  let c: int = txt[q] & 255
+                  if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) || c == 58)  then{
+                    mac_ok = 0
+                  }
+                  q += 1
+                }
+                k2 += 1
+              }
+              if mac_ok == 1  then{
+                mac_off[cur_di] = ms
+                mac_len[cur_di] = 17
+                let q2: int = q
+                while q2 < s_end && ((txt[q2] & 255) == 32 || (txt[q2] & 255) == 9) {
+                  q2 += 1
+                }
+                if q2 < s_end && (txt[q2] & 255) == 40  then{
+                  let vs: int = q2 + 1
+                  let ve: int = s_end
+                  if ve > vs && (txt[ve - 1] & 255) == 41  then{
+                    ve -= 1
+                  }
+                  vendor_off[cur_di] = vs
+                  vendor_len[cur_di] = ve - vs
+                }
+                handled = 1
+              }
+            }
+//# Device type: <value>
+            if handled == 0 && starts_with(s_start, s_end - s_start, "Device type:") == 1  then{
+              let q: int = s_start + 12
+              while q < s_end && ((txt[q] & 255) == 32 || (txt[q] & 255) == 9) {
+                q += 1
+              }
+              if q < s_end  then{
+                dtype_off[cur_di] = q
+                dtype_len[cur_di] = s_end - q
+                handled = 1
+              }
+            }
+//# Running: <value>  -> os_guess
+            if handled == 0 && starts_with(s_start, s_end - s_start, "Running:") == 1  then{
+              let q: int = s_start + 8
+              while q < s_end && ((txt[q] & 255) == 32 || (txt[q] & 255) == 9) {
+                q += 1
+              }
+              if q < s_end  then{
+                os_off[cur_di] = q
+                os_len[cur_di] = s_end - q
+                handled = 1
+              }
+            }
+//# OS details: <value> (only if os_guess not yet set)
+            if handled == 0 && starts_with(s_start, s_end - s_start, "OS details:") == 1 && os_len[cur_di] == 0  then{
+              let q: int = s_start + 11
+              while q < s_end && ((txt[q] & 255) == 32 || (txt[q] & 255) == 9) {
+                q += 1
+              }
+              if q < s_end  then{
+                os_off[cur_di] = q
+                os_len[cur_di] = s_end - q
+                handled = 1
+              }
+            }
+//# port line: num/proto state service [version]
+            if handled == 0  then{
+              let q: int = s_start
+              let num: int = 0
+              let digs: int = 0
+              while q < s_end && (txt[q] & 255) >= 48 && (txt[q] & 255) <= 57 {
+                num = num * 10 + ((txt[q] & 255) - 48)
+                q += 1
+                digs += 1
+              }
+              if digs > 0 && q < s_end && (txt[q] & 255) == 47  then{
+                q += 1
+                if q + 3 <= s_end && (equals_ci(q, 3, "tcp") == 1 || equals_ci(q, 3, "udp") == 1)  then{
+                  let is_udp: int = 0
+                  if equals_ci(q, 3, "udp") == 1 then { is_udp = 1 }
+                  q += 3
+                  let ws0: int = q
+                  while q < s_end && ((txt[q] & 255) == 32 || (txt[q] & 255) == 9) {
+                    q += 1
+                  }
+                  if q > ws0  then{
+                    let st0: int = q
+                    while q < s_end && (txt[q] & 255) != 32 && (txt[q] & 255) != 9 {
+                      q += 1
+                    }
+                    let st1: int = q
+                    while q < s_end && ((txt[q] & 255) == 32 || (txt[q] & 255) == 9) {
+                      q += 1
+                    }
+                    let sv0: int = q
+                    while q < s_end && (txt[q] & 255) != 32 && (txt[q] & 255) != 9 {
+                      q += 1
+                    }
+                    let sv1: int = q
+                    let ver0: int = sv1
+                    let ver1: int = s_end
+                    if sv1 < s_end  then{
+                      let qv: int = sv1
+                      while qv < s_end && ((txt[qv] & 255) == 32 || (txt[qv] & 255) == 9) {
+                        qv += 1
+                      }
+                      ver0 = qv
+                      ver1 = s_end
+                    }
+                    let is_open: int = equals_ci(st0, st1 - st0, "open")
+                    if is_open == 1  then{
+                      let pi: int = port_count
+                      p_num[pi] = num
+                      p_udp[pi] = is_udp
+                      p_svc_off[pi] = sv0
+                      p_svc_len[pi] = sv1 - sv0
+                      p_ver_off[pi] = ver0
+                      p_ver_len[pi] = ver1 - ver0
+                      port_count += 1
+                      np[cur_di] += 1
+                    }
+                    handled = 1
+                  }
+                }
+              }
+            }
+          }
+        }
+
+      if nl >= n then {
+        pos = n
+      } else {
+        pos = nl + 1
+      }
+    }
+
+//# dedupe: keep last device per ip (by ip string), build ord[]
+    let kept_count: int = 0
+    let di: int = 0
+    while di < dev_count {
+      let is_last: int = 1
+      let di2: int = di + 1
+      while di2 < dev_count {
+        if ip_eq(txt, ip_off[di], ip_len[di], ip_off[di2], ip_len[di2]) == 1 then {
+          is_last = 0
+        }
+        di2 += 1
+      }
+      if is_last == 1 then {
+        ord[kept_count] = di
+        kept_count += 1
+      }
+      di += 1
+    }
+
+//# bubble sort ord[] by ip_sort_key
+    let i: int = 0
+    while i < kept_count - 1 {
+      let j: int = 0
+      while j < kept_count - 1 - i {
+        let a: int = ord[j]
+        let b: int = ord[j + 1]
+        if ip_key_cmp(txt, ip_off[a], ip_len[a], ip_off[b], ip_len[b]) > 0 then {
+          let tmp: int = ord[j]
+          ord[j] = ord[j + 1]
+          ord[j + 1] = tmp
+        }
+        j += 1
+      }
+      i += 1
+    }
+
+// JSON mode: a leading "JSON" line switches output to a JSON array
+    let json_mode: int = 0
+    if n >= 5 then {
+      let e0: int = 0
+      while e0 < n && (txt[e0] & 255) != 10 {
+        e0 += 1
+      }
+      if equals_ci(0, e0, "JSON") == 1 then { json_mode = 1 }
+    }
+    if json_mode == 1 then { print("[") }
+
+    //# print in sorted order
+    let k: int = 0
+    while k < kept_count {
+      let di: int = ord[k]
+//# port booleans
+      let has_9100: int = 0
+      let has_631: int = 0
+      let has_554: int = 0
+      let has_22: int = 0
+      let has_3389: int = 0
+      let has_445: int = 0
+      let has_135: int = 0
+      let has_ipp: int = 0
+      let has_rtsp: int = 0
+      let pi: int = port_start[di]
+      let pe: int = port_start[di] + np[di]
+      while pi < pe {
+        if p_num[pi] == 9100 then { has_9100 = 1 }
+        if p_num[pi] == 631 then { has_631 = 1 }
+        if p_num[pi] == 554 then { has_554 = 1 }
+        if p_num[pi] == 22 then { has_22 = 1 }
+        if p_num[pi] == 3389 then { has_3389 = 1 }
+        if p_num[pi] == 445 then { has_445 = 1 }
+        if p_num[pi] == 135 then { has_135 = 1 }
+        if equals_ci(p_svc_off[pi], p_svc_len[pi], "ipp") == 1 then { has_ipp = 1 }
+        if equals_ci(p_svc_off[pi], p_svc_len[pi], "rtsp") == 1 then { has_rtsp = 1 }
+        pi += 1
+      }
+//# classification (exact rule order)
+      let cat: int = 24
+      let done: int = 0
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "router") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "wap") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "access point") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "broadband") == 1) then { cat = 0; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "printer") == 1 || has_9100 == 1 || has_631 == 1 || has_ipp == 1) then { cat = 1; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "webcam") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "camera") == 1 || has_554 == 1 || has_rtsp == 1) then { cat = 2; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "game console") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "playstation") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "xbox") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "nintendo") == 1) then { cat = 3; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "media device") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "chromecast") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "smart-tv") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "television") == 1) then { cat = 4; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "phone") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "android") == 1) then { cat = 5; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "storage") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "nas") == 1) then { cat = 6; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "switch") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "bridge") == 1) then { cat = 7; done = 1 }
+      if done == 0 && contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "raspberry") == 1 then { cat = 8; done = 1 }
+      if done == 0 && (contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "specialized") == 1 || contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "iot") == 1) then { cat = 9; done = 1 }
+//# vendor hints (after rules)
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "raspberry pi") == 1 then { cat = 10; done = 1 }
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "apple") == 1 then { cat = 11; done = 1 }
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "espressif") == 1 then { cat = 12; done = 1 }
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "sonos") == 1 then { cat = 13; done = 1 }
+      if done == 0 && (contains_ci(vendor_off[di], vendor_len[di], 0, 0, "amazon technologies") == 1 || contains_ci(vendor_off[di], vendor_len[di], 0, 0, "amazon.com") == 1) then { cat = 14; done = 1 }
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "google") == 1 then { cat = 15; done = 1 }
+      if done == 0 && (contains_ci(vendor_off[di], vendor_len[di], 0, 0, "ubiquiti") == 1 || contains_ci(vendor_off[di], vendor_len[di], 0, 0, "tp-link") == 1 || contains_ci(vendor_off[di], vendor_len[di], 0, 0, "netgear") == 1 || contains_ci(vendor_off[di], vendor_len[di], 0, 0, "mikrotik") == 1 || contains_ci(vendor_off[di], vendor_len[di], 0, 0, "d-link") == 1 || contains_ci(vendor_off[di], vendor_len[di], 0, 0, "asustek") == 1 || contains_ci(vendor_off[di], vendor_len[di], 0, 0, "cisco") == 1) then { cat = 16; done = 1 }
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "roku") == 1 then { cat = 17; done = 1 }
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "samsung") == 1 then { cat = 18; done = 1 }
+      if done == 0 && contains_ci(vendor_off[di], vendor_len[di], 0, 0, "xiaomi") == 1 then { cat = 19; done = 1 }
+      if done == 0 && contains_ci(dtype_off[di], dtype_len[di], os_off[di], os_len[di], "general purpose") == 1 then { cat = 20; done = 1 }
+      if done == 0 && (has_22 == 1 || has_3389 == 1 || has_445 == 1 || has_135 == 1) then { cat = 21; done = 1 }
+      if done == 0 && (mac_len[di] > 0 || np[di] > 0) then { cat = 22; done = 1 }
+      if done == 0 && status[di] == 0 then { cat = 23; done = 1 }
+//# else cat stays 24 (Unknown)
+
+      if json_mode == 1 then {
+        if k > 0 then { print(",") }
+        print("{")
+        print("\"ip\":"); json_str(ip_off[di], ip_len[di]); print(",")
+        print("\"host\":"); json_str(host_off[di], host_len[di]); print(",")
+        print("\"mac\":"); json_str(mac_off[di], mac_len[di]); print(",")
+        print("\"vendor\":"); json_str(vendor_off[di], vendor_len[di]); print(",")
+        print("\"type\":"); json_str(dtype_off[di], dtype_len[di]); print(",")
+        print("\"os\":"); json_str(os_off[di], os_len[di]); print(",")
+        print("\"status\":\""); if status[di] == 0 then { print("up") } else { print("down") }; print("\",")
+        print("\"category\":"); print_int(cat); print(",")
+        print("\"ports\":"); print_int(np[di]); print(",")
+        print("\"portlist\":[")
+        let q2: int = port_start[di]
+        let qe2: int = port_start[di] + np[di]
+        let qfirst: int = 1
+        while q2 < qe2 {
+          if qfirst == 0 then { print(",") }
+          qfirst = 0
+          print("{\"num\":"); print_int(p_num[q2])
+          print(",\"proto\":\""); if p_udp[q2] == 1 then { print("udp") } else { print("tcp") }; print("\",")
+          print("\"service\":"); json_str(p_svc_off[q2], p_svc_len[q2]); print(",")
+          print("\"version\":"); json_str(p_ver_off[q2], p_ver_len[q2])
+          print("}")
+          q2 += 1
+        }
+        print("]}")
+      } else {
+      print("DEVICE ip=")
+      print_sub(ip_off[di], ip_len[di])
+      print(" host=")
+      print_sub(host_off[di], host_len[di])
+      print(" mac=")
+      print_sub(mac_off[di], mac_len[di])
+      print(" vendor=")
+      print_sub(vendor_off[di], vendor_len[di])
+      print(" type=")
+      print_sub(dtype_off[di], dtype_len[di])
+      print(" os=")
+      print_sub(os_off[di], os_len[di])
+      print(" status=")
+      if status[di] == 0 then { print("up") } else { print("down") }
+      print(" ports=")
+      print_int(np[di])
+      print(" icon=")
+      if cat == 0 then { print("📡"); print(" label="); print("Router / AP") }
+      if cat == 1 then { print("🖨️"); print(" label="); print("Printer") }
+      if cat == 2 then { print("📷"); print(" label="); print("Camera") }
+      if cat == 3 then { print("🎮"); print(" label="); print("Game Console") }
+      if cat == 4 then { print("📺"); print(" label="); print("Media Device") }
+      if cat == 5 then { print("📱"); print(" label="); print("Phone") }
+      if cat == 6 then { print("🗄️"); print(" label="); print("NAS / Storage") }
+      if cat == 7 then { print("🔀"); print(" label="); print("Switch") }
+      if cat == 8 then { print("🍇"); print(" label="); print("Raspberry Pi") }
+      if cat == 9 then { print("🔌"); print(" label="); print("IoT Device") }
+      if cat == 10 then { print("🍇"); print(" label="); print("Raspberry Pi") }
+      if cat == 11 then { print("🍎"); print(" label="); print("Apple Device") }
+      if cat == 12 then { print("🔌"); print(" label="); print("IoT Device") }
+      if cat == 13 then { print("🔊"); print(" label="); print("Speaker") }
+      if cat == 14 then { print("🔊"); print(" label="); print("Smart Speaker") }
+      if cat == 15 then { print("🏠"); print(" label="); print("Google / Nest Device") }
+      if cat == 16 then { print("📡"); print(" label="); print("Router / AP") }
+      if cat == 17 then { print("📺"); print(" label="); print("Media Device") }
+      if cat == 18 then { print("📱"); print(" label="); print("Samsung Device") }
+      if cat == 19 then { print("📱"); print(" label="); print("Xiaomi Device") }
+      if cat == 20 then { print("💻"); print(" label="); print("Computer") }
+      if cat == 21 then { print("🖥️"); print(" label="); print("Server / Host") }
+      if cat == 22 then { print("💻"); print(" label="); print("Device") }
+      if cat == 23 then { print("📶"); print(" label="); print("Host (ping only)") }
+      if cat == 24 then { print("❓"); print(" label="); print("Unknown") }
+      print("\n")
+//# port lines
+      let pi2: int = port_start[di]
+      let pe2: int = port_start[di] + np[di]
+      while pi2 < pe2 {
+        print("P ")
+        print_int(p_num[pi2])
+        print("/")
+        if p_udp[pi2] == 1 then { print("udp") } else { print("tcp") }
+        print(" open ")
+        print_sub(p_svc_off[pi2], p_svc_len[pi2])
+        print(" ")
+        print_sub(p_ver_off[pi2], p_ver_len[pi2])
+        print("\n")
+        pi2 += 1
+      }
+      }
+      k += 1
+    }
+
+    if json_mode == 1 then {
+      print("]\n")
+    } else {
+      print("SUMMARY n=")
+      print_int(kept_count)
+      print("\n")
+    }
+    return 0
+  }
+}

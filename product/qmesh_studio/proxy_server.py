@@ -24,10 +24,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import http.client
 import json
 import re
 import subprocess
+import sys
 import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -41,6 +43,39 @@ except ImportError:  # pragma: no cover - HTTP mode still works without the brid
 
 HERE = Path(__file__).resolve().parent
 SITE = HERE / "site"
+
+# ---- /scan: stub nmap -> SVL core (prebuilt wasm) -> devices JSON ----------
+# The qmesh_os page has no sockets, so the host runs the stub nmap and the
+# precompiled SVL core (tools/nmap_core.wasm) and returns the devices array.
+REPO_ROOT = HERE.parent.parent            # .../svl
+SCAN_TOOLS = REPO_ROOT / "tools"
+SCAN_SVL = SCAN_TOOLS / "nmap_core.svl"
+SCAN_WASM = SCAN_TOOLS / "nmap_core.wasm"
+STUB_NMAP = SCAN_TOOLS / "nmap_stub.py"
+_nmh = None
+
+
+def _nmap_host_mod():
+    global _nmh
+    if _nmh is None:
+        import importlib.util
+        sys.path.insert(0, str(REPO_ROOT))
+        spec = importlib.util.spec_from_file_location(
+            "nmap_host_bridge", SCAN_TOOLS / "nmap_host.py")
+        if spec is None:
+            raise RuntimeError("cannot load nmap_host.py")
+        _nmh = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_nmh)
+    return _nmh
+
+
+def _scan_json(nmap_text):
+    """Run the precompiled SVL core on nmap text (JSON mode); return JSON array string."""
+    mod = _nmap_host_mod()
+    h = mod.Host(str(SCAN_SVL), "JSON\n" + nmap_text, wasm_path=str(SCAN_WASM))
+    h.build()
+    h.run()
+    return h.out_bytes.decode("utf-8", "replace")
 
 HOP_BY_HOP = {
     "connection",
@@ -314,8 +349,59 @@ def _start_ssh_bridge() -> None:
 class ProxyHandler(SimpleHTTPRequestHandler):
     """Static files for the site, plus /proxy?url=<absolute http(s) url>."""
 
+    def _scan_get(self):
+        qs = parse_qs(urlsplit(self.path).query)
+        targets = (qs.get("targets") or [""])[0]
+        ports = (qs.get("ports") or ["22,80,443"])[0]
+        if not targets:
+            self.send_error(400, "missing targets parameter")
+            return
+        try:
+            stub = subprocess.run(
+                [sys.executable, str(STUB_NMAP), targets, "--ports", ports],
+                capture_output=True, timeout=30, check=True)
+            nmap_text = stub.stdout.decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            self.send_error(500, f"stub nmap failed: {e}")
+            return
+        try:
+            body = _scan_json(nmap_text)
+            json.loads(body)  # validate it is a JSON array
+        except Exception as e:  # noqa: BLE001
+            self.send_error(500, f"svl scan failed: {e}")
+            return
+        data = body.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _scan_post(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        nmap_text = body.decode("utf-8", "replace")
+        if not nmap_text.strip():
+            self.send_error(400, "empty request body (expected nmap text)")
+            return
+        try:
+            out = _scan_json(nmap_text)
+            json.loads(out)
+        except Exception as e:  # noqa: BLE001
+            self.send_error(500, f"svl scan failed: {e}")
+            return
+        data = out.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
     def do_GET(self):  # noqa: N802 (http.server naming)
         path = self.path.split("?", 1)[0]
+        if path == "/scan":
+            self._scan_get()
+            return
         if path == "/proxy":
             self._proxy("GET")
             return
@@ -325,6 +411,12 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def do_POST(self):  # noqa: N802
+        if self.path.split("?", 1)[0] == "/scan":
+            self._scan_post()
+            return
+        if self.path.split("?", 1)[0] == "/api/hop":
+            self._hop()
+            return
         if self.path.split("?", 1)[0] == "/proxy":
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length else None
@@ -360,7 +452,8 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             return None
         return target
 
-    def _fetch(self, target, method="GET", body=None, extra_headers=None):
+    def _fetch(self, target, method="GET", body=None, extra_headers=None,
+              timeout=15, max_body=None):
         """Open a connection to target and return (status, reason, headers, body).
 
         The body is dechunked/decompressed-by-http.client as appropriate; the
@@ -393,13 +486,18 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         if method == "POST":
             headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
         if scheme == "https":
-            conn = http.client.HTTPSConnection(host, port, timeout=15)
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout)
         else:
-            conn = http.client.HTTPConnection(host, port, timeout=15)
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
         try:
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
-            resp_body = resp.read()
+            if max_body is None:
+                resp_body = resp.read()
+            else:
+                resp_body = resp.read(max_body + 1)
+                if len(resp_body) > max_body:
+                    raise ValueError("limit")
             return resp.status, resp.reason, resp.getheaders(), resp_body
         finally:
             conn.close()
@@ -437,6 +535,86 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(data)
+
+    def _hop_error(self, error: str) -> None:
+        meta = json.dumps({"error": error}, separators=(",", ":")).encode()
+        frame = len(meta).to_bytes(4, "big") + meta
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(frame)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(frame)
+
+    def _hop(self) -> None:
+        """Implement the tinybrowser hop transport: POST JSON, framed response."""
+        length = int(self.headers.get("Content-Length") or 0)
+        try:
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:
+            self._fail(400, "bad hop json")
+            return
+        url = req.get("url") or ""
+        if not url.lower().startswith(("http://", "https://")):
+            self._hop_error("connect")
+            return
+        method = (req.get("method") or "GET").upper()
+        headers = req.get("headers") or []
+        body = None
+        encoded_body = req.get("body")
+        if encoded_body:
+            try:
+                body = base64.b64decode(encoded_body)
+            except Exception:
+                self._hop_error("connect")
+                return
+        try:
+            max_body = int(req.get("maxBodyBytes") or 10_000_000)
+            timeout_ms = int(req.get("timeoutMs") or 15000)
+        except (TypeError, ValueError):
+            self._hop_error("connect")
+            return
+        hdrs = {}
+        for k, v in headers:
+            lk = k.lower()
+            if lk in HOP_BY_HOP or lk in ("host", "content-length", "transfer-encoding"):
+                continue
+            hdrs[k] = v
+        try:
+            status, _reason, upstream_headers, resp_body = self._fetch(
+                url, method, body, hdrs,
+                timeout=max(1.0, min(30.0, timeout_ms / 1000.0)),
+                max_body=max_body,
+            )
+        except TimeoutError:
+            self._hop_error("timeout")
+            return
+        except ValueError as exc:
+            self._hop_error("limit" if "limit" in str(exc) else "connect")
+            return
+        except Exception:
+            self._hop_error("connect")
+            return
+        if len(resp_body) > max_body:
+            self._hop_error("limit")
+            return
+        out_headers = [
+            [k, v] for k, v in upstream_headers
+            if k.lower() not in HOP_BY_HOP
+            and k.lower() not in ("transfer-encoding", "content-length")
+        ]
+        out_headers.append(["Content-Length", str(len(resp_body))])
+        meta = json.dumps(
+            {"status": status, "http2": False, "headers": out_headers},
+            separators=(",", ":"),
+        ).encode()
+        frame = len(meta).to_bytes(4, "big") + meta + resp_body
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(len(frame)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(frame)
 
     def _img(self, head_only: bool = False) -> None:
         """Proxy an image resource so the OS <img> element can fetch bytes
