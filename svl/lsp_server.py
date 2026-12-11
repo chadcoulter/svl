@@ -5,6 +5,7 @@
 from typing import Optional, List, Dict, Any, Union
 from dataclasses import dataclass, field
 import asyncio
+import inspect
 import json
 import sys
 
@@ -210,7 +211,9 @@ class SVLLanguageServer(LanguageServer):
 
     def _publish_diagnostics(self, uri: str, diagnostics: List[Diagnostic]):
         """Publish diagnostics to client."""
-        self.publish_diagnostics(PublishDiagnosticsParams(uri=uri, diagnostics=diagnostics))
+        self.text_document_publish_diagnostics(
+            PublishDiagnosticsParams(uri=uri, diagnostics=diagnostics)
+        )
 
     # ============================================================
     # LSP Features: Completion, Hover, Definition, Semantic Tokens
@@ -352,20 +355,30 @@ def main():
     logging.basicConfig(level=logging.INFO)
     
     server = SVLLanguageServer("svl-lsp", "0.1.0")
-    
-    # Register handlers.  Pass the UNBOUND functions: `server.feature(NAME)(server.method)`
-    # passes a bound method, and pygls's assign_help_attrs does setattr(f, ATTR_REGISTERED_NAME, ...)
-    # which bound methods reject with
-    # `AttributeError: 'method' object has no attribute 'reg_name'`.
-    server.feature(INITIALIZE)(SVLLanguageServer.initialize)
-    server.feature(TEXT_DOCUMENT_DID_OPEN)(SVLLanguageServer.did_open)
-    server.feature(TEXT_DOCUMENT_DID_CHANGE)(SVLLanguageServer.did_change)
-    server.feature(TEXT_DOCUMENT_DID_CLOSE)(SVLLanguageServer.did_close)
-    server.feature(TEXT_DOCUMENT_DID_SAVE)(SVLLanguageServer.did_save)
-    server.feature(TEXT_DOCUMENT_COMPLETION)(SVLLanguageServer.completion)
-    server.feature(TEXT_DOCUMENT_HOVER)(SVLLanguageServer.hover)
-    server.feature(TEXT_DOCUMENT_DEFINITION)(SVLLanguageServer.definition)
-    server.feature(TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL)(SVLLanguageServer.semantic_tokens_full)
+
+    # Register handlers with an explicit `ls` first parameter.  pygls's
+    # wrap_with_server prepends the server when the first parameter is named `ls`
+    # (or annotated with the server type); passing the unbound methods directly
+    # leaves pygls to call them with one argument, so `self` swallowed `params`
+    # and every request failed with "missing 1 required positional argument".
+    def _ls_feature(method):
+        if inspect.iscoroutinefunction(method):
+            async def wrapper(ls: SVLLanguageServer, *args, **kwargs):
+                return await method(ls, *args, **kwargs)
+        else:
+            def wrapper(ls: SVLLanguageServer, *args, **kwargs):
+                return method(ls, *args, **kwargs)
+        return wrapper
+
+    server.feature(INITIALIZE)(_ls_feature(SVLLanguageServer.initialize))
+    server.feature(TEXT_DOCUMENT_DID_OPEN)(_ls_feature(SVLLanguageServer.did_open))
+    server.feature(TEXT_DOCUMENT_DID_CHANGE)(_ls_feature(SVLLanguageServer.did_change))
+    server.feature(TEXT_DOCUMENT_DID_CLOSE)(_ls_feature(SVLLanguageServer.did_close))
+    server.feature(TEXT_DOCUMENT_DID_SAVE)(_ls_feature(SVLLanguageServer.did_save))
+    server.feature(TEXT_DOCUMENT_COMPLETION)(_ls_feature(SVLLanguageServer.completion))
+    server.feature(TEXT_DOCUMENT_HOVER)(_ls_feature(SVLLanguageServer.hover))
+    server.feature(TEXT_DOCUMENT_DEFINITION)(_ls_feature(SVLLanguageServer.definition))
+    server.feature(TEXT_DOCUMENT_SEMANTIC_TOKENS_FULL)(_ls_feature(SVLLanguageServer.semantic_tokens_full))
     
     # Run stdio server
     server.start_io()

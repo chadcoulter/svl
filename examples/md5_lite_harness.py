@@ -55,10 +55,10 @@ class MD5Lite:
     def hc_read(self, dst, which, length):
         data = self.inputs.get(which, b"")
         n = min(length, len(data))
-        # `dst` is a raw int buffer (md5_lite.svl annotates every scratch block
-        # `int` and indexes it at dst + 4*i), so there is no length header to skip.
+        # `dst` is a zeros block (md5_lite.svl declares it `int` and indexes it
+        # header-aware at dst + 4 + 4*i), so skip the 4-byte length word.
         for i in range(n):
-            self.mem.write(self.store, data[i:i + 1], dst + 4 * i)
+            self.mem.write(self.store, data[i:i + 1], dst + 4 + 4 * i)
         return n
 
     def out(self, p, n):

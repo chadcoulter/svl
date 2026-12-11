@@ -55,10 +55,10 @@ class HashcatLite:
     def hc_read(self, dst, which, length):
         data = self.inputs.get(which, b"")
         n = min(length, len(data))
-        # SVL arrays are 4-byte elements; each input byte goes in the low byte
-        # of element i (the upper three bytes stay zero).
+        # `dst` is a zeros block; the SVL indexes it header-aware at
+        # dst + 4 + 4*i, so skip the 4-byte length word.
         for i in range(n):
-            self.mem.write(self.store, data[i:i + 1], dst + 4 * i)
+            self.mem.write(self.store, data[i:i + 1], dst + 4 + 4 * i)
         return n
 
     def out(self, p, n):

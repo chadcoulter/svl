@@ -11,12 +11,12 @@ import re
 from typing import Any, Dict, List, Tuple
 
 
-def run_wasm(source: str) -> Tuple[Any, str]:
+def run_wasm(source: str, strict: bool = True) -> Tuple[Any, str]:
     """Compile and run a program, returning (export value, printed output)."""
     import wasmtime
     from svl.compiler_wasm import compile_file_to_wasm
 
-    wat = compile_file_to_wasm(source)
+    wat = compile_file_to_wasm(source, strict=strict)
     binary = wasmtime.wat2wasm(wat)
     engine = wasmtime.Engine()
     module = wasmtime.Module(engine, binary)
