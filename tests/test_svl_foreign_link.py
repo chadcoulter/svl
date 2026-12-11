@@ -123,7 +123,7 @@ class TestPlanLinks:
         """If a host stub is renamed here but not in foreign_link, the link would
         demand it from a foreign module.  Pin the set."""
         assert HOST_IMPORTS == {
-            "print", "print_int", "putc", "clear", "malloc", "iterator_next", "await",
+            "print", "print_int", "putc", "clear", "malloc", "iterator_next", "await", "str_at", "str_len",
         }
 
     def test_foreign_exports_indexes_functions_only(self):

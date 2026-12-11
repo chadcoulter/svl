@@ -99,7 +99,7 @@ module bit_transform_demo {
       
       // increment using let binding (shadowing)
       let next_i: int = i + 1
-      let i: int = next_i  // shadow previous i
+      i = next_i  // shadow previous i
     }
     
     print("All 20 symbols processed!\n")

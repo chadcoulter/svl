@@ -181,6 +181,11 @@ HOST_IMPORT_SIGS = {
     'malloc': '(func $malloc (param i32) (result i32))',
     'iterator_next': '(func $iterator_next (param i32) (result i32))',
     'await': '(func $await (param i32) (result i32))',
+    # String builtins: a string is an i32 pointer to [byte_len, utf8 bytes...].
+    # str_len/str_at are host imports (the host decodes UTF-8); str_concat/str_int
+    # are in-wasm builtins using $alloc (byte copy / ASCII digits).
+    'str_len': '(func $str_len (param i32) (result i32))',
+    'str_at': '(func $str_at (param i32 i32) (result i32))',
 }
 
 
@@ -1175,6 +1180,94 @@ class WasmCompiler:
             self._uses_heap = True
             self._compile_expr(expr.arguments[0])
             self.state.current_function.body.append('call $free')
+            return
+        # String builtins implemented in-wasm via the bump allocator ($alloc).
+        # Strings are i32 pointers to [byte_len, utf8 bytes...] (same layout as arrays).
+        # str_concat(a, b) -> new string: a_bytes ++ b_bytes (byte copy, no decode).
+        if expr.callee == 'str_concat' and len(expr.arguments) == 2:
+            self._uses_heap = True
+            func = self.state.current_function
+            self._compile_expr(expr.arguments[0])   # a
+            self._compile_expr(expr.arguments[1])   # b
+            la = self._temp_local(func, 'sca')     # ptr a
+            lb = self._temp_local(func, 'scb')     # ptr b
+            r  = self._temp_local(func, 'scr')     # result ptr
+            tot= self._temp_local(func, 'sct')     # total bytes
+            b = func.body
+            b.append(f'local.set ${lb}'); b.append(f'local.set ${la}')
+            b.append(f'local.get ${la}'); b.append('i32.load')        # la_len
+            b.append(f'local.get ${lb}'); b.append('i32.load')        # lb_len
+            b.append('i32.add'); b.append(f'local.set ${tot}')        # total
+            b.append(f'local.get ${tot}'); b.append('i32.const 4'); b.append('i32.add')
+            b.append('call $alloc'); b.append(f'local.set ${r}')
+            b.append(f'local.get ${r}'); b.append(f'local.get ${tot}'); b.append('i32.store')  # [r]=total
+            # memory.copy(r+4, a+4, la_len)
+            b.append(f'local.get ${r}'); b.append('i32.const 4'); b.append('i32.add')
+            b.append(f'local.get ${la}'); b.append('i32.const 4'); b.append('i32.add')
+            b.append(f'local.get ${la}'); b.append('i32.load'); b.append('memory.copy')
+            # memory.copy(r+4+la_len, b+4, lb_len)
+            b.append(f'local.get ${r}'); b.append('i32.const 4'); b.append('i32.add'); b.append(f'local.get ${la}'); b.append('i32.load'); b.append('i32.add')
+            b.append(f'local.get ${lb}'); b.append('i32.const 4'); b.append('i32.add')
+            b.append(f'local.get ${lb}'); b.append('i32.load'); b.append('memory.copy')
+            b.append(f'local.get ${r}')
+            return
+        # str_int(n) -> ASCII decimal string (in-wasm; handles sign and zero).
+        if expr.callee == 'str_int' and len(expr.arguments) == 1:
+            self._uses_heap = True
+            func = self.state.current_function
+            self._compile_expr(expr.arguments[0])   # n
+            ln = self._temp_local(func, 'sln')   # abs value
+            lc = self._temp_local(func, 'slc')   # digit count
+            ls = self._temp_local(func, 'sls')   # sign (1 if negative)
+            lr = self._temp_local(func, 'slr')   # result ptr
+            lt = self._temp_local(func, 'slt')   # pos / working
+            st = self._temp_local(func, 'sst')   # value being divided
+            b = func.body
+            b.append(f'local.set ${lt}')                       # lt = n
+            b.append(f'local.get ${lt}'); b.append('i32.const 0'); b.append('i32.lt_s')
+            b.append('if')
+            b.append('i32.const 0'); b.append(f'local.get ${lt}'); b.append('i32.sub'); b.append(f'local.set ${ln}')  # ln = -n
+            b.append(f'i32.const 1'); b.append(f'local.set ${ls}')   # ls=1
+            b.append('else')
+            b.append(f'local.get ${lt}'); b.append(f'local.set ${ln}')   # ln=n
+            b.append(f'i32.const 0'); b.append(f'local.set ${ls}')   # ls=0
+            b.append('end')
+            # lc = 0; lt = ln; while lt > 0 { lt/=10; lc++ }
+            b.append(f'i32.const 0'); b.append(f'local.set ${lc}')
+            b.append(f'local.get ${ln}'); b.append(f'local.set ${lt}')
+            b.append('block $sdone'); b.append('  loop $sloop')
+            b.append(f'    local.get ${lt}'); b.append('i32.const 0'); b.append('i32.le_s'); b.append('br_if $sdone')
+            b.append(f'    local.get ${lt}'); b.append('i32.const 10'); b.append('i32.div_u'); b.append(f'local.set ${lt}')
+            b.append(f'    local.get ${lc}'); b.append('i32.const 1'); b.append('i32.add'); b.append(f'local.set ${lc}')
+            b.append('    br $sloop'); b.append('  end'); b.append('end')
+            # lc == 0 (n == 0) -> "0"
+            b.append(f'local.get ${lc}'); b.append('i32.const 0'); b.append('i32.eq')
+            b.append('if'); b.append(f'i32.const 1'); b.append(f'local.set ${lc}'); b.append('end')
+            # lr = alloc(4 + lc + ls)
+            b.append(f'local.get ${lc}'); b.append(f'local.get ${ls}'); b.append('i32.add'); b.append('i32.const 4'); b.append('i32.add')
+            b.append('call $alloc'); b.append(f'local.set ${lr}')
+            b.append(f'local.get ${lr}'); b.append(f'local.get ${lc}'); b.append(f'local.get ${ls}'); b.append('i32.add'); b.append('i32.store')  # [r]=len
+            # pos = r + 4 + ls + lc - 1
+            b.append(f'local.get ${lr}'); b.append('i32.const 4'); b.append('i32.add'); b.append(f'local.get ${ls}'); b.append('i32.add'); b.append(f'local.get ${lc}'); b.append('i32.const 1'); b.append('i32.sub'); b.append('i32.add'); b.append(f'local.set ${lt}')
+            b.append(f'local.get ${ln}'); b.append(f'local.set ${st}')   # st = abs
+            b.append(f'local.get ${ln}'); b.append('i32.const 0'); b.append('i32.eq')
+            b.append('if')
+            b.append(f'    local.get ${lt}'); b.append('i32.const 48'); b.append('i32.store8')  # n==0 -> "0"
+            b.append('else')
+            b.append('  block $swdone'); b.append('  loop $swloop')
+            b.append(f'    local.get ${st}'); b.append('i32.const 0'); b.append('i32.le_s'); b.append('br_if $swdone')
+            b.append(f'    local.get ${lt}')                       # addr first
+            b.append(f'    local.get ${st}'); b.append('i32.const 10'); b.append('i32.rem_u'); b.append('i32.const 48'); b.append('i32.add')  # value on top
+            b.append('    i32.store8')
+            b.append(f'    local.get ${lt}'); b.append('i32.const 1'); b.append('i32.sub'); b.append(f'local.set ${lt}')
+            b.append(f'    local.get ${st}'); b.append('i32.const 10'); b.append('i32.div_u'); b.append(f'local.set ${st}')
+            b.append('    br $swloop'); b.append('  end'); b.append('end')
+            b.append('end')
+            # if negative, write '-' at r+4
+            b.append(f'local.get ${ls}'); b.append('if')
+            b.append(f'local.get ${lr}'); b.append('i32.const 4'); b.append('i32.add'); b.append('i32.const 45'); b.append('i32.store8')
+            b.append('end')
+            b.append(f'local.get ${lr}')
             return
         callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
         # `print` is a host import taking (ptr: i32, len: i32). A lone string-literal

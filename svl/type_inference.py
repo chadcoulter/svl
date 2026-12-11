@@ -49,6 +49,11 @@ BUILTIN_SIGNATURES = {
     'zeros':     (['int'], 'int'),   # allocates a length-n array, returns its pointer
     'len':       (['handle'], 'int'),  # length word of an array or string pointer
     'free':      (['handle'], 'void'), # return an allocation to the free list
+    # String builtins (string = pointer to [byte_len, utf8...]); see compiler_wasm.HOST_IMPORT_SIGS
+    'str_len':     (['string'], 'int'),      # codepoint count
+    'str_at':      (['string', 'int'], 'int'),  # codepoint at codepoint-index
+    'str_concat':  (['string', 'string'], 'string'),  # in-wasm, $alloc
+    'str_int':     (['int'], 'string'),      # in-wasm, $alloc, ASCII digits
 }
 
 # `extern "c" func name(...)` declarations are host imports, not user functions; they are

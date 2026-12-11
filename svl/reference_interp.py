@@ -354,6 +354,14 @@ class ReferenceInterpreter:
         if name == 'zeros':
             n = int(args[0])
             return [n] + [0] * n
+        if name == 'str_len':
+            return len(args[0])  # Python str len == codepoint count
+        if name == 'str_at':
+            return ord(args[0][int(args[1])])
+        if name == 'str_concat':
+            return args[0] + args[1]
+        if name == 'str_int':
+            return str(int(args[0]))
         if name in self.functions:
             return self._call_function(self.functions[name], args, env)
         raise KeyError(f"unknown function '{name}'")
