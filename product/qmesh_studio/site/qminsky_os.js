@@ -1709,8 +1709,12 @@ class Shell {
     if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync || out.__pyAsync)) return [];
     if (redirectPath) {
       const text = out.map((l) => l.text).join('\n') + (out.length ? '\n' : '');
-      writeFile(redirectPath, text, append);
-      return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }];
+      try {
+        writeFile(redirectPath, text, append);
+        return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }];
+      } catch (err) {
+        return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
+      }
     }
     return Array.isArray(out) ? out : [{ text: String(out), cls: 'out' }];
   }
