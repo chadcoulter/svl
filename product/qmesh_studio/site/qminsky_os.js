@@ -1144,6 +1144,7 @@ function focusWindow(win) {
     win.minimized = false;
     win.el.classList.remove('minimized');
   }
+  updateWindowLabels();
   for (const w of OS.windows) w.el.classList.toggle('focused', w === win);
   focusedWin = win;
   zTop += 1;
@@ -1265,6 +1266,7 @@ function installGlobalShortcuts() {
     const t = e.target;
     const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
     const mod = e.ctrlKey || e.metaKey;
+    if (e.shiftKey && mod && e.key.toLowerCase() === 'n') return; // shell notifications panel owns Ctrl+Shift+N
     if (!mod) return;
     const key = e.key.toLowerCase();
     if (typing) return;
@@ -1466,6 +1468,7 @@ class Window {
     this.onFocus = this.app.onFocus || null;
     focusWindow(this);
     renderTaskbar();
+    updateWindowLabels();
     return this;
   }
 }
@@ -2063,7 +2066,7 @@ function browserCommand(args, sh) {
   if (!/^https?:\/\//i.test(url)) return [L(`browser: unsupported scheme in '${url}' (only http/https through the host)`, 'err')];
   if (typeof SvlBrowser === 'undefined') return [L('browser: svl_browser.js failed to load', 'err')];
   sh.printLine(`browser ${url}`, 'dim');
-  sh.printLine('  via host proxy (SVL owns the parsing)', 'dim');
+  sh.printLine('  via host proxy (host runs JS; SVL parses the DOM)', 'dim');
   browserRun(url, sh);
   return { __llmAsync: true };
 }
@@ -3694,6 +3697,9 @@ function makeBrowserApp(opts = {}) {
   let goEl = null;
   let backEl = null;
   let reloadEl = null;
+  let jsEl = null;
+  let jsMode = typeof window !== 'undefined' && !!window.TinyBrowserApp &&
+    typeof SvlBrowser.runFetchJs === 'function';
 
   const resolve = (u, base) => {
     try { return new URL(u, base).href; } catch (e) { return null; }
@@ -3735,16 +3741,15 @@ function makeBrowserApp(opts = {}) {
         const p = line.split(' ');
         const depth = Number(p[1]);
         const tag = String(p[2] || '').toLowerCase();
-        // depth 0 is the root; never pop past the stack root (popping at
-        // depth 0 would loop forever because 0 > -1 stays true).
-        const parentDepth = Math.max(0, depth - 1);
-        while (stack.length > parentDepth) stack.pop();
+        // The stack is depth-indexed: pop any levels deeper than this node,
+        // then attach to stack[depth - 1] (the parent at the previous depth).
+        while (stack.length > depth) stack.pop();
         const node = { id: nodes.length, tag, attrs: {}, text: '', options: [], children: [] };
         nodes.push(node);
         if (depth > 0 && stack[depth - 1]) stack[depth - 1].children.push(node);
         stack[depth] = node;
         if (tag === 'form') {
-          currentForm = { attrs: node.attrs, controls: [], labels: [] };
+          currentForm = { attrs: node.attrs, controls: [], labels: [], node };
           forms.push(currentForm);
         } else if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {
           if (currentForm) currentForm.controls.push(node);
@@ -3774,6 +3779,9 @@ function makeBrowserApp(opts = {}) {
       im.alt = im.attrs.alt || '';
       im.src = im.attrs.src || '';
     }
+    // Attach the control list back to the form node in the tree; the renderer
+    // walks the tree, not the flat form list.
+    for (const f of forms) if (f.node) f.node.controls = f.controls;
     for (const f of forms) {
       for (const c of f.controls) {
         c.labelText = '';
@@ -3787,7 +3795,7 @@ function makeBrowserApp(opts = {}) {
         }
       }
     }
-    return { images, forms };
+    return { root: nodes[0] || null, images, forms };
   };
 
   const renderControl = (c, form) => {
@@ -4025,6 +4033,215 @@ function makeBrowserApp(opts = {}) {
     }
   };
 
+  // SVL DOM tree renderer. browser.wasm's dom_parse emits the full preorder
+  // NODE/ATTR/TEXT stream; this builds a small semantic tree and renders it
+  // with DOM APIs/textContent (no innerHTML), plus a minimal CSS layer. The
+  // SVL engine owns HTTP framing/HTML parsing; JS owns layout/rendering.
+  const SVL_SKIP_TAGS = new Set([
+    'head', 'title', 'script', 'style', 'link', 'meta', 'base', 'noscript',
+    'template', 'iframe', 'frame', 'frameset', 'object', 'embed', 'canvas',
+    'video', 'audio', 'source', 'track', 'svg', 'path', 'circle', 'rect',
+    'line', 'polyline', 'polygon', 'ellipse', 'g', 'defs', 'linearGradient',
+    'radialGradient', 'stop', 'use', 'image', 'math', 'mrow', 'msqrt', 'mi',
+    'mn', 'mo',
+  ]);
+  const SVL_FORM_CONTROLS = new Set(['input', 'select', 'textarea', 'button']);
+
+  const svlsResolve = (u, base) => {
+    try { return new URL(u, base).href; } catch (e) { return null; }
+  };
+
+  const svlsMakeImage = (node, baseUrl) => {
+    const img = document.createElement('img');
+    img.alt = node.attrs.alt || '';
+    const src = node.attrs.src || '';
+    if (/^(data|blob):/i.test(src)) {
+      img.src = src;
+    } else {
+      const abs = svlsResolve(src, baseUrl);
+      img.src = /^https?:/i.test(abs || '')
+        ? '/img?url=' + encodeURIComponent(abs)
+        : (abs || src);
+    }
+    img.style.maxWidth = '100%';
+    img.style.height = 'auto';
+    img.addEventListener('error', () => {
+      const ph = document.createElement('div');
+      ph.className = 'dim';
+      ph.style.padding = '12px';
+      ph.style.border = '1px dashed var(--line)';
+      ph.textContent = `Image unavailable: ${img.getAttribute('src') || ''}`;
+      img.replaceWith(ph);
+    });
+    return img;
+  };
+
+  const svlsTreeHasContent = (root) => {
+    if (!root) return false;
+    const body = root.tag === 'html'
+      ? (root.children || []).find((c) => c.tag === 'body')
+      : root;
+    if (!body) return false;
+    if ((body.text || '').trim()) return true;
+    return (body.children || []).some((c) => !SVL_SKIP_TAGS.has(c.tag));
+  };
+
+  const svlsRenderTree = (root, url, st, ms, media, banner) => {
+    if (!root) return false;
+    const body = root.tag === 'html'
+      ? (root.children || []).find((c) => c.tag === 'body')
+      : root;
+    if (!body || !svlsTreeHasContent(root)) return false;
+
+    const style = document.createElement('style');
+    style.textContent = `
+      .svl-page { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #111; }
+      .svl-page h1 { font-size: 22px; line-height: 1.2; margin: 18px 0 8px; }
+      .svl-page h2 { font-size: 18px; margin: 16px 0 6px; }
+      .svl-page h3 { font-size: 16px; margin: 14px 0 6px; }
+      .svl-page h4, .svl-page h5, .svl-page h6 { font-size: 14px; margin: 12px 0 4px; }
+      .svl-page p { margin: 8px 0; }
+      .svl-page a { color: #0b5fff; text-decoration: underline; }
+      .svl-page a:hover { text-decoration: none; }
+      .svl-page img { max-width: 100%; height: auto; }
+      .svl-page figure { margin: 12px 0; }
+      .svl-page figcaption { font-size: 12px; color: #555; }
+      .svl-page ul, .svl-page ol { margin: 8px 0 8px 22px; padding: 0; }
+      .svl-page li { margin: 2px 0; }
+      .svl-page table { border-collapse: collapse; margin: 10px 0; }
+      .svl-page th, .svl-page td { border: 1px solid #bbb; padding: 4px 7px; text-align: left; vertical-align: top; }
+      .svl-page th { background: #f2f4f7; }
+      .svl-page pre { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: #f6f8fa; border: 1px solid #d0d7de; border-radius: 4px; padding: 8px; overflow: auto; white-space: pre-wrap; }
+      .svl-page code { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: #f6f8fa; border-radius: 3px; padding: 1px 3px; }
+      .svl-page pre code { background: none; padding: 0; }
+      .svl-page blockquote { margin: 10px 0 10px 18px; padding-left: 10px; border-left: 3px solid #ccc; color: #333; }
+      .svl-page hr { border: 0; border-top: 1px solid #ccc; margin: 14px 0; }
+      .svl-page form { margin: 10px 0; padding: 10px; border: 1px solid #d0d7de; border-radius: 6px; background: #fafbfc; }
+      .svl-page fieldset { margin: 10px 0; padding: 8px 10px; border: 1px solid #d0d7de; border-radius: 6px; }
+      .svl-page label { display: block; margin: 6px 0 2px; font-size: 13px; }
+      .svl-page input, .svl-page select, .svl-page textarea { font: inherit; padding: 5px 7px; border: 1px solid #aaa; border-radius: 4px; box-sizing: border-box; }
+      .svl-page textarea { min-height: 60px; width: 100%; }
+      .svl-page button { font: inherit; padding: 5px 10px; border: 1px solid #888; border-radius: 4px; background: #eee; cursor: pointer; }
+      .svl-page button:hover { background: #e2e6ea; }
+      .svl-page [data-svl-block] { display: block; }
+      .svl-page [data-svl-inline] { display: inline; }
+    `;
+    bodyEl.appendChild(style);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'svl-page';
+    wrap.style.maxWidth = '980px';
+    wrap.style.margin = '0 auto';
+    bodyEl.appendChild(wrap);
+
+    const meta = document.createElement('div');
+    meta.className = 'dim';
+    meta.style.fontSize = '12px';
+    meta.style.margin = '0 0 12px';
+    meta.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${st.title || url}`;
+    wrap.appendChild(meta);
+
+    if (banner) {
+      const b = document.createElement('div');
+      b.className = 'dim';
+      b.style.margin = '0 0 10px';
+      b.style.padding = '6px 8px';
+      b.style.border = '1px solid var(--line)';
+      b.textContent = banner;
+      wrap.appendChild(b);
+    }
+
+    const renderNode = (node, container) => {
+      if (!node) return;
+      const tag = node.tag;
+      if (SVL_SKIP_TAGS.has(tag)) return;
+
+      if (tag === 'form') {
+        const form = document.createElement('form');
+        const method = String(node.attrs.method || 'get').toLowerCase();
+        const enctype = String(node.attrs.enctype || 'application/x-www-form-urlencoded').toLowerCase();
+        form.action = svlsResolve(node.attrs.action || '', url) || url;
+        form.method = method === 'post' ? 'post' : 'get';
+        form.enctype = enctype;
+        form.addEventListener('submit', (e) => {
+          e.preventDefault();
+          submitForm(form, node, method, enctype);
+        });
+        container.appendChild(form);
+        for (const c of node.controls || []) {
+          const el = renderControl(c, form);
+          if (el) form.appendChild(el);
+        }
+        return;
+      }
+
+      if (tag === 'img') {
+        container.appendChild(svlsMakeImage(node, url));
+        return;
+      }
+
+      if (tag === 'a') {
+        const href = node.attrs.href || '';
+        if (href.startsWith('#')) {
+          const span = document.createElement('span');
+          if (node.text) span.appendChild(document.createTextNode(node.text));
+          for (const child of node.children || []) renderNode(child, span);
+          container.appendChild(span);
+          return;
+        }
+        const abs = /^https?:/i.test(href) ? href : svlsResolve(href, url);
+        if (!abs || !/^https?:/i.test(abs)) {
+          const span = document.createElement('span');
+          if (node.text) span.appendChild(document.createTextNode(node.text));
+          for (const child of node.children || []) renderNode(child, span);
+          container.appendChild(span);
+          return;
+        }
+        const a = document.createElement('a');
+        a.href = abs;
+        if (node.text) a.appendChild(document.createTextNode(node.text));
+        for (const child of node.children || []) renderNode(child, a);
+        a.addEventListener('click', (e) => {
+          e.preventDefault();
+          navigate(abs, true);
+        });
+        container.appendChild(a);
+        return;
+      }
+
+      if (tag === 'br') { container.appendChild(document.createElement('br')); return; }
+      if (tag === 'hr') { container.appendChild(document.createElement('hr')); return; }
+
+      if (SVL_FORM_CONTROLS.has(tag)) {
+        // Standalone control (not inside a form): render a labeled row.
+        const row = document.createElement('div');
+        row.style.margin = '8px 0';
+        const label = document.createElement('label');
+        label.textContent = node.labelText || node.attrs.name || tag;
+        row.appendChild(label);
+        const ctrl = renderControl(node, { __hasFile: false });
+        if (ctrl) row.appendChild(ctrl);
+        container.appendChild(row);
+        return;
+      }
+
+      let el;
+      if (/^[a-z][a-z0-9-]*$/.test(tag)) {
+        el = document.createElement(tag);
+      } else {
+        el = document.createElement('div');
+        el.dataset.svlTag = tag;
+      }
+      if (node.text) el.appendChild(document.createTextNode(node.text));
+      for (const child of node.children || []) renderNode(child, el);
+      container.appendChild(el);
+    };
+
+    for (const child of body.children || []) renderNode(child, wrap);
+    if (body.text) wrap.appendChild(document.createTextNode(body.text));
+    return true;
+  };
+
   const showStart = () => {
     bodyEl.innerHTML = '';
     const h = document.createElement('h1');
@@ -4032,7 +4249,7 @@ function makeBrowserApp(opts = {}) {
     bodyEl.appendChild(h);
     const p = document.createElement('p');
     p.className = 'dim';
-    p.textContent = 'Type an http(s) URL above and press Go. Pages are fetched through the host proxy and parsed by browser.wasm, which is written in SVL.';
+    p.textContent = 'Type an http(s) URL above and press Go. Pages are fetched through the host proxy and parsed by browser.wasm, which is written in SVL. With TinyBrowser available, JS is executed and the final DOM is parsed.';
     bodyEl.appendChild(p);
     const row = document.createElement('p');
     const mk = (label, href) => {
@@ -4061,6 +4278,7 @@ function makeBrowserApp(opts = {}) {
     const st = parseTranscript(res.output);
     const media = parseDom(res.dom || '');
     window.__lastMedia = { domLen: (res.dom || '').length, images: media.images.length, forms: media.forms.length };
+    window.__lastDebug = { rc: res.rc, rcDom: res.rcDom, output: res.output, dom: res.dom };
     if (add) {
       if (hindex >= 0 && history[hindex] === url) history[hindex] = url;
       else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
@@ -4068,13 +4286,16 @@ function makeBrowserApp(opts = {}) {
     current = url;
     if (urlEl) urlEl.value = url;
     render(st, url, ms, media, banner, shot);
-    statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
+    const mode = res.mode === 'js' ? 'HTML + JS (TinyBrowser)' : 'static HTML (page JS/CSS not executed)';
+    statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url} · ${mode}`;
     return true;
   };
 
   const render = (st, url, ms, media, banner, shot) => {
     media = media || { images: [], forms: [] };
     bodyEl.innerHTML = '';
+    const tree = media && media.root;
+    if (tree && svlsRenderTree(tree, url, st, ms, media, banner)) return;
     if (shot) {
       const fig = document.createElement('figure');
       fig.style.margin = '0 0 14px';
@@ -4149,6 +4370,21 @@ function makeBrowserApp(opts = {}) {
     }
   };
 
+  const fetchPage = async (url) => {
+    if (jsMode && typeof SvlBrowser.runFetchJs === 'function') {
+      try {
+        const res = await SvlBrowser.runFetchJs(url, {});
+        if (res && res.rc === 0) return { res, finalUrl: res.finalUrl || url };
+      } catch (e) {
+        // Fall through to the static adapter; runFetchJs is supposed to fall
+        // back internally, but a host/TinyBrowser failure should not hide a
+        // working static path.
+      }
+    }
+    const res = await SvlBrowser.runFetch(url, {});
+    return { res, finalUrl: url };
+  };
+
   const navigate = async (raw, add = true) => {
     let url = String(raw || '').trim();
     if (!url) { statusEl.textContent = 'type a URL first'; return; }
@@ -4164,49 +4400,12 @@ function makeBrowserApp(opts = {}) {
     if (goEl) { goEl.disabled = true; backEl.disabled = true; reloadEl.disabled = true; }
     const t0 = performance.now();
     try {
-      let done = false;
-      if (window.TinyBrowserApp && opts.tinybrowser !== false) {
-        try {
-          const tiny = window.TinyBrowserApp.session
-            ? await window.TinyBrowserApp.session.navigate(url)
-            : await (async () => {
-                await window.TinyBrowserApp.open();
-                return window.TinyBrowserApp.session.navigate(url);
-              })();
-          if (tiny && tiny.html) {
-            const htmlBytes = new TextEncoder().encode(tiny.html);
-            const head = new TextEncoder().encode(
-              'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n' +
-              `Content-Length: ${htmlBytes.length}\r\n\r\n`
-            );
-            const raw = new Uint8Array(head.length + htmlBytes.length);
-            raw.set(head, 0);
-            raw.set(htmlBytes, head.length);
-            const res = await SvlBrowser.runResponse(raw);
-            if (res.rc === 0) {
-              if (mine !== token) return;
-              const ms = Math.round(performance.now() - t0);
-              commitResponse(
-                res,
-                tiny.url || url,
-                ms,
-                'Rendered by tinybrowser; text/links/forms extracted by SVL.',
-                true,
-                tiny.screenshot || null
-              );
-              done = true;
-            }
-          }
-        } catch (tinyErr) {
-          // fall through to the SVL proxy path
-        }
-      }
-      if (!done) {
-        const res = await SvlBrowser.runFetch(url);
-        if (mine !== token) return;
-        const ms = Math.round(performance.now() - t0);
-        commitResponse(res, url, ms, null, true, null);
-      }
+      const loaded = await fetchPage(url);
+      if (mine !== token) return;
+      const res = loaded.res;
+      const finalUrl = loaded.finalUrl || url;
+      const ms = Math.round(performance.now() - t0);
+      commitResponse(res, finalUrl, ms, null, true, null);
     } catch (err) {
       if (mine !== token) return;
       statusEl.textContent = 'browser: request failed';
@@ -4233,6 +4432,8 @@ function makeBrowserApp(opts = {}) {
           <input class="input grow" data-url placeholder="https://example.com" spellcheck="false" aria-label="URL" />
           <button class="btn primary" data-go>Go</button>
           <button class="btn ghost" data-reload title="Reload">⟳</button>
+          <button class="btn ghost" data-js title="Toggle JavaScript execution with TinyBrowser">JS: on</button>
+          <span class="dim" style="font-size:11px" title="SVL/WASM browser engine">SVL</span>
         </div>
         <div class="dim" data-status style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;flex:0 0 auto">…</div>
         <div data-body style="flex:1;min-height:0;overflow:auto;padding:14px 16px"></div>
@@ -4243,6 +4444,20 @@ function makeBrowserApp(opts = {}) {
       goEl = body.querySelector('[data-go]');
       backEl = body.querySelector('[data-back]');
       reloadEl = body.querySelector('[data-reload]');
+      jsEl = body.querySelector('[data-js]');
+      if (jsEl) {
+        jsEl.textContent = jsMode ? 'JS: on' : 'JS: off';
+        jsEl.disabled = !jsMode;
+        if (!jsMode) jsEl.title = 'TinyBrowser/JS execution is not available in this build';
+        jsEl.addEventListener('click', () => {
+          jsMode = !jsMode;
+          jsEl.textContent = jsMode ? 'JS: on' : 'JS: off';
+          jsEl.title = jsMode ? 'Toggle JavaScript execution with TinyBrowser' : 'Static HTML only (page JS/CSS not executed)';
+          statusEl.textContent = jsMode
+            ? 'JavaScript execution enabled (TinyBrowser) for the next page'
+            : 'JavaScript execution disabled (static HTML)';
+        });
+      }
       goEl.addEventListener('click', () => navigate(urlEl.value, true));
       reloadEl.addEventListener('click', () => navigate(current || urlEl.value, false));
       backEl.addEventListener('click', () => {
@@ -4256,7 +4471,7 @@ function makeBrowserApp(opts = {}) {
     load(url) { if (urlEl) navigate(url, true); },
     destroy() {
       token += 1;
-      urlEl = null; statusEl = null; bodyEl = null; goEl = null; backEl = null; reloadEl = null;
+      urlEl = null; statusEl = null; bodyEl = null; goEl = null; backEl = null; reloadEl = null; jsEl = null;
     },
   };
   return app;
@@ -4371,8 +4586,7 @@ function makeRealBrowserApp(opts = {}) {
         const p = line.split(' ');
         const depth = Number(p[1]);
         const tag = String(p[2] || '').toLowerCase();
-        const parentDepth = Math.max(0, depth - 1);
-        while (stack.length > parentDepth) stack.pop();
+        while (stack.length > depth) stack.pop();
         const node = { id: nodes.length, tag, attrs: {}, text: '', options: [], children: [] };
         nodes.push(node);
         if (depth > 0 && stack[depth - 1]) stack[depth - 1].children.push(node);
@@ -4888,8 +5102,11 @@ function makeRealBrowserApp(opts = {}) {
       b.addEventListener('click', () => go(b.dataset.goUrl, true));
     });
 
-    // Open a real page by default instead of leaving the viewport blank.
-    const DEFAULT_URL = 'http://localhost:8000/tinybrowser/ui_test.html';
+    // Open a real local page by default when possible; fall back to example.com
+    // when the OS is not being served over HTTP (file://, exotic origins).
+    const DEFAULT_URL = location.protocol.startsWith('http')
+      ? (location.origin + '/testpage.html')
+      : 'https://example.com/';
     // Add the starting page to history. If it is not recorded, Back has nowhere
     // to go after the first navigation.
     if (initial) go(initial, true);
@@ -6766,8 +6983,13 @@ appRegistry.set('calculator', {
 });
 appRegistry.set('browser', {
     name: 'browser', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
-    desc: 'fetch · parse · render pages',
-    create: (opts) => makeRealBrowserApp(opts),
+    desc: 'rendered browser · links, forms, CSS/JS · SVL transcript',
+    create: (opts) => (window.TinyBrowserApp ? makeRealBrowserApp(opts) : makeBrowserApp(opts)),
+  });
+  appRegistry.set('browser-svl', {
+    name: 'browser-svl', label: 'Browser (SVL)', icon: '◧', kind: 'app', priority: 2, baseMem: 4096,
+    desc: 'SVL/WASM browser · text/links/forms · JS via TinyBrowser when available',
+    create: (opts) => makeBrowserApp(opts),
   });
   appRegistry.set('ssh', {
     name: 'ssh', label: 'SSH', icon: '⏣', kind: 'app', priority: 1, baseMem: 1024,
@@ -6939,6 +7161,454 @@ function wireChrome() {
   wirePwaInstall();
 }
 
+/* ------------------------------------------------------------- shell hub:
+ * search (apps/files/commands), settings (theme/language), notifications.
+ * Everything is local to the browser and persisted in localStorage. */
+const THEME_KEY = 'qminsky_theme_v1';
+const LANG_KEY = 'qminsky_lang_v1';
+const NOTIFY_KEY = 'qminsky_notifications_v1';
+const I18N = {
+  en: {
+    'start.title': 'QMinSky OS',
+    'start.sub': 'processes · qsim · qminsky',
+    'start.shell': 'Shell',
+    'shell.title': 'Shell',
+    'shell.sub': 'search · settings · notifications',
+    'tabs.search': 'Search',
+    'tabs.settings': 'Settings',
+    'tabs.notifications': 'Notifications',
+    'common.close': 'Close',
+    'search.placeholder': 'Search apps, files, commands…',
+    'search.hint': 'Type to search apps, files, and commands.',
+    'search.noResults': 'No matches.',
+    'settings.theme': 'Theme',
+    'settings.language': 'Language',
+    'settings.dark': 'Dark',
+    'settings.light': 'Light',
+    'settings.english': 'English',
+    'settings.spanish': 'Spanish',
+    'settings.resetWorkspace': 'Reset workspace',
+    'settings.hint': 'Theme and language are stored locally in this browser.',
+    'notifications.empty': 'No notifications yet.',
+    'notifications.clear': 'Clear notifications',
+    'taskbar.search': 'Search',
+    'taskbar.notifications': 'Notifications',
+    'minimize': 'Minimize window',
+    'maximize': 'Maximize or restore window',
+    'close': 'Close window',
+    'resize': 'Resize window',
+    'notify.boot': 'QMinSky OS booted',
+    'notify.bootBody': 'Scheduler and control plane online.',
+    'notify.theme': 'Theme changed',
+    'notify.lang': 'Language changed'
+  },
+  es: {
+    'start.title': 'QMinSky OS',
+    'start.sub': 'procesos · qsim · qminsky',
+    'start.shell': 'Shell',
+    'shell.title': 'Shell',
+    'shell.sub': 'buscar · ajustes · notificaciones',
+    'tabs.search': 'Buscar',
+    'tabs.settings': 'Ajustes',
+    'tabs.notifications': 'Notificaciones',
+    'common.close': 'Cerrar',
+    'search.placeholder': 'Buscar apps, archivos, comandos…',
+    'search.hint': 'Escribe para buscar apps, archivos y comandos.',
+    'search.noResults': 'Sin coincidencias.',
+    'settings.theme': 'Tema',
+    'settings.language': 'Idioma',
+    'settings.dark': 'Oscuro',
+    'settings.light': 'Claro',
+    'settings.english': 'Inglés',
+    'settings.spanish': 'Español',
+    'settings.resetWorkspace': 'Restablecer espacio de trabajo',
+    'settings.hint': 'El tema y el idioma se guardan localmente en este navegador.',
+    'notifications.empty': 'Aún no hay notificaciones.',
+    'notifications.clear': 'Borrar notificaciones',
+    'taskbar.search': 'Buscar',
+    'taskbar.notifications': 'Notificaciones',
+    'minimize': 'Minimizar ventana',
+    'maximize': 'Maximizar o restaurar ventana',
+    'close': 'Cerrar ventana',
+    'resize': 'Redimensionar ventana',
+    'notify.boot': 'QMinSky OS iniciado',
+    'notify.bootBody': 'Planificador y plano de control en línea.',
+    'notify.theme': 'Tema cambiado',
+    'notify.lang': 'Idioma cambiado'
+  }
+};
+let currentTheme = 'dark';
+let currentLang = 'en';
+let notifications = [];
+let shellResults = [];
+let shellResultIndex = 0;
+let lastShellFocus = null;
+try {
+  currentTheme = localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark';
+  const savedLang = localStorage.getItem(LANG_KEY);
+  currentLang = savedLang && I18N[savedLang] ? savedLang : 'en';
+} catch (e) { /* private mode */ }
+document.documentElement.dataset.theme = currentTheme;
+document.documentElement.lang = currentLang;
+
+function t(key) {
+  const dict = I18N[currentLang] || I18N.en;
+  return Object.prototype.hasOwnProperty.call(dict, key) ? dict[key] : (I18N.en[key] || key);
+}
+
+function applyStaticI18n() {
+  document.documentElement.lang = currentLang;
+  document.querySelectorAll('[data-i18n]').forEach((el) => {
+    el.textContent = t(el.getAttribute('data-i18n'));
+  });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+    el.setAttribute('placeholder', t(el.getAttribute('data-i18n-placeholder')));
+  });
+  document.querySelectorAll('[data-i18n-aria]').forEach((el) => {
+    const v = t(el.getAttribute('data-i18n-aria'));
+    el.setAttribute('aria-label', v);
+    el.setAttribute('title', v);
+  });
+  renderSettingsControls();
+  renderStartMenuLabels();
+  updateWindowLabels();
+}
+
+function renderSettingsControls() {
+  const theme = $('#shellThemeSelect');
+  if (theme) {
+    theme.value = currentTheme;
+    const dark = theme.querySelector('option[value="dark"]');
+    const light = theme.querySelector('option[value="light"]');
+    if (dark) dark.textContent = t('settings.dark');
+    if (light) light.textContent = t('settings.light');
+  }
+  const lang = $('#shellLangSelect');
+  if (lang) {
+    lang.value = currentLang;
+    const en = lang.querySelector('option[value="en"]');
+    const es = lang.querySelector('option[value="es"]');
+    if (en) en.textContent = t('settings.english');
+    if (es) es.textContent = t('settings.spanish');
+  }
+}
+
+function renderStartMenuLabels() {
+  const title = $('#startMenuTitle');
+  if (title) title.textContent = t('start.title');
+  const sub = $('#startMenuSub');
+  if (sub) sub.textContent = t('start.sub');
+  const shellBtn = $('#shellOpenBtn');
+  if (shellBtn) shellBtn.textContent = t('start.shell');
+}
+
+function updateWindowLabels() {
+  for (const w of OS.windows || []) {
+    if (!w.el) continue;
+    const map = { min: 'minimize', max: 'maximize', close: 'close' };
+    for (const [cls, key] of Object.entries(map)) {
+      const b = w.el.querySelector(`.win-dot.${cls}`);
+      if (b) {
+        b.setAttribute('aria-label', t(key));
+        b.title = t(key);
+      }
+    }
+    const handle = w.el.querySelector('.resize-handle');
+    if (handle) {
+      handle.setAttribute('aria-label', t('resize'));
+      handle.title = t('resize');
+    }
+  }
+}
+
+function applyTheme(theme, opts = {}) {
+  currentTheme = theme === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = currentTheme;
+  try { localStorage.setItem(THEME_KEY, currentTheme); } catch (e) { /* private mode */ }
+  const sel = $('#shellThemeSelect');
+  if (sel) sel.value = currentTheme;
+  if (opts.notify) notify(t('notify.theme'), currentTheme === 'light' ? t('settings.light') : t('settings.dark'), 'ok');
+}
+
+function applyLanguage(lang, opts = {}) {
+  if (!I18N[lang]) lang = 'en';
+  currentLang = lang;
+  try { localStorage.setItem(LANG_KEY, currentLang); } catch (e) { /* private mode */ }
+  applyStaticI18n();
+  renderNotifications();
+  const sel = $('#shellLangSelect');
+  if (sel) sel.value = currentLang;
+  if (opts.notify) notify(t('notify.lang'), `${t('settings.language')}: ${currentLang === 'es' ? t('settings.spanish') : t('settings.english')}`, 'ok');
+}
+
+function loadNotifications() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(NOTIFY_KEY) || '[]');
+    notifications = Array.isArray(raw) ? raw.slice(0, 50) : [];
+  } catch (e) {
+    notifications = [];
+  }
+}
+
+function saveNotifications() {
+  try { localStorage.setItem(NOTIFY_KEY, JSON.stringify(notifications.slice(0, 50))); } catch (e) { /* private mode */ }
+}
+
+function notify(title, body = '', kind = 'info') {
+  notifications.unshift({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    title: String(title),
+    body: String(body || ''),
+    kind: ['ok', 'error', 'warn'].includes(kind) ? kind : 'info',
+    time: Date.now()
+  });
+  notifications = notifications.slice(0, 50);
+  saveNotifications();
+  renderNotifyBadge();
+  renderNotifications();
+  toast(title, kind === 'error' ? 'error' : kind === 'ok' ? 'ok' : '');
+}
+
+function renderNotifyBadge() {
+  const n = notifications.length;
+  const badge = $('#notifyBadge');
+  if (badge) {
+    badge.textContent = n > 9 ? '9+' : String(n);
+    badge.hidden = n === 0;
+  }
+  const count = $('#shellNotifyCount');
+  if (count) {
+    count.textContent = String(n);
+    count.hidden = n === 0;
+  }
+}
+
+function renderNotifications() {
+  const list = $('#shellNotifyList');
+  if (!list) return;
+  if (!notifications.length) {
+    list.innerHTML = `<div class="shell-empty-note">${esc(t('notifications.empty'))}</div>`;
+    return;
+  }
+  list.innerHTML = notifications.map((n) => `<div class="shell-notify ${esc(n.kind)}">
+      <div class="nn-top"><span>${esc(new Date(n.time).toLocaleTimeString())}</span></div>
+      <div class="nn-title">${esc(n.title)}</div>
+      ${n.body ? `<div class="nn-body">${esc(n.body)}</div>` : ''}
+    </div>`).join('');
+}
+
+function clearNotifications() {
+  notifications = [];
+  saveNotifications();
+  renderNotifyBadge();
+  renderNotifications();
+  toast(t('notifications.clear'), 'ok');
+}
+
+function shellSearch(query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return [];
+  const out = [];
+  const push = (r) => { if (out.length < 80) out.push(r); };
+  for (const d of appRegistry.values()) {
+    const hay = `${d.name} ${d.label} ${d.desc || ''}`.toLowerCase();
+    if (hay.includes(q)) push({ kind: 'app', name: d.name, label: d.label, desc: d.desc || '', icon: d.icon || '▪' });
+  }
+  for (const p of Object.keys(OS.fs.files || {})) {
+    if (p.toLowerCase().includes(q)) push({ kind: 'file', path: p, label: p.split('/').pop(), desc: p, icon: '·' });
+  }
+  for (const p of (OS.fs.dirs || [])) {
+    if (p.toLowerCase().includes(q)) push({ kind: 'dir', path: p, label: p.split('/').pop() || '/', desc: p, icon: '▸' });
+  }
+  for (const [cmd, desc] of Object.entries(HELP)) {
+    if (`${cmd} ${desc}`.toLowerCase().includes(q)) push({ kind: 'command', cmd, label: cmd, desc, icon: '›' });
+  }
+  for (const cmd of Object.keys(OS.commands || {})) {
+    if (!(cmd in HELP) && cmd.toLowerCase().includes(q)) push({ kind: 'command', cmd, label: cmd, desc: 'qminsky command', icon: '›' });
+  }
+  return out;
+}
+
+function renderShellResults() {
+  const input = $('#shellSearchInput');
+  const box = $('#shellSearchResults');
+  if (!input || !box) return;
+  const q = input.value.trim();
+  shellResults = q ? shellSearch(q) : [];
+  shellResultIndex = 0;
+  if (!q) {
+    box.innerHTML = `<div class="shell-empty">${esc(t('search.hint'))}</div>`;
+    return;
+  }
+  if (!shellResults.length) {
+    box.innerHTML = `<div class="shell-empty">${esc(t('search.noResults'))}</div>`;
+    return;
+  }
+  box.innerHTML = shellResults.map((r, i) => `<div class="shell-result${i === 0 ? ' selected' : ''}" role="option" aria-selected="${i === 0}" data-i="${i}">
+      <span class="sr-ico">${esc(r.icon || '▪')}</span>
+      <span class="sr-t"><span class="sr-n">${esc(r.label)}</span><br><span class="sr-d">${esc(r.desc || '')}</span></span>
+      <span class="sr-k">${esc(r.kind)}</span>
+    </div>`).join('');
+}
+
+function paintShellSelection() {
+  const box = $('#shellSearchResults');
+  if (!box) return;
+  const results = box.querySelectorAll('.shell-result');
+  results.forEach((el, i) => {
+    const sel = i === shellResultIndex;
+    el.classList.toggle('selected', sel);
+    el.setAttribute('aria-selected', String(sel));
+  });
+  const selected = results[shellResultIndex];
+  if (selected && selected.scrollIntoView) selected.scrollIntoView({ block: 'nearest' });
+}
+
+function activateShellResult(index) {
+  const r = shellResults[index];
+  if (!r) return;
+  closeShellPanel();
+  if (r.kind === 'app') {
+    launch(r.name);
+    return;
+  }
+  if (r.kind === 'file' || r.kind === 'dir') {
+    for (const w of [...OS.windows]) if (w.app && w.app.name === 'filemanager') closeWindow(w);
+    const openPath = r.kind === 'file'
+      ? (r.path.lastIndexOf('/') > 0 ? r.path.slice(0, r.path.lastIndexOf('/')) : '/')
+      : r.path;
+    launch('filemanager', { path: openPath, force: true });
+    return;
+  }
+  if (r.kind === 'command') {
+    const sh = OS.shells && OS.shells[0];
+    if (sh) {
+      if (sh.win) focusWindow(sh.win);
+      sh.run(r.cmd);
+    } else {
+      launch('terminal');
+    }
+  }
+}
+
+function setShellTab(tab) {
+  document.querySelectorAll('.shell-tab').forEach((b) => {
+    const on = b.dataset.shellTab === tab;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', String(on));
+  });
+  document.querySelectorAll('.shell-pane').forEach((p) => { p.hidden = p.dataset.pane !== tab; });
+  if (tab === 'search') {
+    const input = $('#shellSearchInput');
+    if (input) { input.value = ''; renderShellResults(); input.focus(); }
+  } else if (tab === 'settings') {
+    renderSettingsControls();
+  } else if (tab === 'notifications') {
+    renderNotifications();
+  }
+}
+
+function openShellPanel(tab = 'search') {
+  const panel = $('#shellPanel');
+  if (!panel) return;
+  lastShellFocus = document.activeElement;
+  panel.hidden = false;
+  setShellTab(tab);
+  const searchBtn = $('#shellSearchBtn');
+  if (searchBtn) searchBtn.setAttribute('aria-expanded', 'true');
+  const notifyBtn = $('#shellNotifyBtn');
+  if (notifyBtn) notifyBtn.setAttribute('aria-expanded', String(tab === 'notifications'));
+}
+
+function closeShellPanel() {
+  const panel = $('#shellPanel');
+  if (!panel || panel.hidden) return;
+  panel.hidden = true;
+  const searchBtn = $('#shellSearchBtn');
+  if (searchBtn) searchBtn.setAttribute('aria-expanded', 'false');
+  const notifyBtn = $('#shellNotifyBtn');
+  if (notifyBtn) notifyBtn.setAttribute('aria-expanded', 'false');
+  if (lastShellFocus && typeof lastShellFocus.focus === 'function') lastShellFocus.focus();
+}
+
+function wireShellPanel() {
+  const panel = $('#shellPanel');
+  if (!panel) return;
+  const openBtn = $('#shellOpenBtn');
+  if (openBtn) openBtn.addEventListener('click', () => openShellPanel('search'));
+  const searchBtn = $('#shellSearchBtn');
+  if (searchBtn) searchBtn.addEventListener('click', () => openShellPanel('search'));
+  const notifyBtn = $('#shellNotifyBtn');
+  if (notifyBtn) notifyBtn.addEventListener('click', () => openShellPanel('notifications'));
+  const closeBtn = $('#shellCloseBtn');
+  if (closeBtn) closeBtn.addEventListener('click', closeShellPanel);
+  panel.addEventListener('click', (e) => { if (e.target === panel) closeShellPanel(); });
+  document.querySelectorAll('.shell-tab').forEach((b) => b.addEventListener('click', () => setShellTab(b.dataset.shellTab)));
+  const input = $('#shellSearchInput');
+  if (input) {
+    input.addEventListener('input', renderShellResults);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        shellResultIndex = Math.min(shellResults.length - 1, shellResultIndex + 1);
+        paintShellSelection();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        shellResultIndex = Math.max(0, shellResultIndex - 1);
+        paintShellSelection();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        activateShellResult(shellResultIndex);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeShellPanel();
+      }
+    });
+  }
+  const results = $('#shellSearchResults');
+  if (results) {
+    results.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-i]');
+      if (!b) return;
+      activateShellResult(Number(b.dataset.i));
+    });
+  }
+  const themeSel = $('#shellThemeSelect');
+  if (themeSel) themeSel.addEventListener('change', () => applyTheme(themeSel.value, { notify: true }));
+  const langSel = $('#shellLangSelect');
+  if (langSel) langSel.addEventListener('change', () => applyLanguage(langSel.value, { notify: true }));
+  const reset = $('#shellResetWorkspace');
+  if (reset) reset.addEventListener('click', () => {
+    // Drop the beforeunload saver so removing the key is not immediately
+    // repopulated by the page unload, then reload into a clean workspace.
+    try { window.removeEventListener('beforeunload', saveWorkspace); } catch (e) { /* ignore */ }
+    try { localStorage.removeItem(WORKSPACE_KEY); } catch (e) { /* ignore */ }
+    location.reload();
+  });
+  const clear = $('#shellClearNotify');
+  if (clear) clear.addEventListener('click', clearNotifications);
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (panel.hidden) openShellPanel('search');
+      else closeShellPanel();
+      return;
+    }
+    if (mod && e.shiftKey && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      openShellPanel('notifications');
+    }
+    if (e.key === 'Escape' && !panel.hidden) {
+      e.preventDefault();
+      closeShellPanel();
+    }
+  });
+  loadNotifications();
+  renderNotifyBadge();
+  renderSettingsControls();
+}
+
 /* ================================================================ boot */
 async function boot() {
   const t0 = performance.now();
@@ -6947,6 +7617,12 @@ async function boot() {
     bootEl.removeAttribute('aria-hidden');
   }
   setBoot(0.04, 'reading qminsky control plane…', 'qminsky_qsim_batch.wasm · qminsky_grover256.wasm');
+  // Warm the SVL/WASM browser engine and DOM parser with a local page.
+  // The fetch is async and does not block boot; the first Browser window
+  // reuses the loaded module instead of paying WASM startup.
+  if (window.SvlBrowser) {
+    SvlBrowser.runFetch(location.origin + '/tinybrowser/ui_test.html').catch(() => {});
+  }
   await sleep(140);
   setBoot(0.18, 'loading qsim batch kernel…', 'qminsky_qsim_batch.wasm');
   try {
@@ -6982,6 +7658,9 @@ async function boot() {
   buildDesktopIcons();
   buildStartMenu();
   wireChrome();
+  wireShellPanel();
+  applyTheme(currentTheme);
+  applyLanguage(currentLang, { notify: false });
   startClock();
 
   const desktop = $('#desktop');
@@ -7004,11 +7683,6 @@ async function boot() {
   restoreWorkspace();
   saveWorkspace();
 
-  // Warm the browser engine in the background. The first Browser window
-  // reuses the cached session instead of paying WASM/session startup again.
-  if (window.TinyBrowserApp) {
-    window.TinyBrowserApp.open().catch(() => {});
-  }
   OS.ready = true;
   OS.running = true;
   OS.startedAt = Date.now();
@@ -7022,6 +7696,7 @@ async function boot() {
   setStatus('running', 'ok');
   shell.printLine('');
   shell.printLine(`QMinSky OS booted in ${(performance.now() - t0).toFixed(0)} ms. Type help, qgrep quantum, qsim, or open an app from the Start menu.`, 'ok');
+  notify(t('notify.boot'), t('notify.bootBody'), 'ok');
   console.log('QMinSky OS booted', { ms: performance.now() - t0, processes: OS.processes.length, wasm: { qsim: !!OS.qsimEx, grover: !!OS.groverEx } });
 }
 

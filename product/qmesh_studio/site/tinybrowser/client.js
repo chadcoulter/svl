@@ -102,7 +102,16 @@
   }
 
   async function gotoPage(p, url) {
-    await p.goto(url, { waitUntil: 'load', timeout: 20000 });
+    // The first navigation after creating the Playwright page can hang on a
+    // cold WASM browser/transport and time out; an immediate retry succeeds
+    // (the second attempt reuses the warmed connection). Retry only timeouts
+    // so real navigation errors still fail fast.
+    try {
+      await p.goto(url, { waitUntil: 'load', timeout: 3000 });
+    } catch (e) {
+      if (!e || !/timeout/i.test(String(e && e.message || e))) throw e;
+      await p.goto(url, { waitUntil: 'load', timeout: 20000 });
+    }
     await settle(p);
     return stateOf(p);
   }
