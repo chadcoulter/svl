@@ -6829,6 +6829,36 @@ function buildStartMenu() {
   });
 }
 
+function wirePwaInstall() {
+  const btn = $('#pwaInstallBtn');
+  if (!btn) return;
+  let deferredPrompt = null;
+  const hide = () => { btn.hidden = true; deferredPrompt = null; };
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    deferredPrompt = e;
+    btn.hidden = false;
+  });
+  window.addEventListener('appinstalled', () => {
+    toast('QMinSky OS installed.', 'ok');
+    hide();
+  });
+  btn.addEventListener('click', async () => {
+    if (!deferredPrompt) {
+      toast('Install QMinSky OS from your browser’s Install app menu.', 'dim');
+      return;
+    }
+    hide();
+    try {
+      deferredPrompt.prompt();
+      await deferredPrompt.userChoice;
+    } catch (e) {
+      /* The user may dismiss the prompt; the button stays available. */
+    }
+    deferredPrompt = null;
+  });
+}
+
 function wireChrome() {
   const startBtn = $('#startBtn');
   const startMenu = $('#startMenu');
@@ -6881,6 +6911,7 @@ function wireChrome() {
       }
     });
   }
+  wirePwaInstall();
 }
 
 /* ================================================================ boot */
