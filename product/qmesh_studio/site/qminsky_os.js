@@ -1490,15 +1490,25 @@ function layoutWindows() {
 window.addEventListener('resize', layoutWindows);
 // The browser viewport can change without a window resize event (emulation,
 // mobile URL-bar collapse, split-screen).  Re-clamp windows when the desktop
-// layer resizes so no window is left wider or taller than its screen.
+// layer resizes so no window is left wider or taller than its screen.  The
+// interval is a cheap backstop for environments that throttle observers.
+let lastLayoutW = 0, lastLayoutH = 0;
+function layoutViewport() {
+  const w = windowsLayer.clientWidth, h = windowsLayer.clientHeight;
+  if (w === lastLayoutW && h === lastLayoutH) return;
+  lastLayoutW = w; lastLayoutH = h;
+  layoutWindows();
+}
+window.addEventListener('resize', layoutViewport);
 if ('ResizeObserver' in window) {
   let layoutTimer = 0;
   const layerRO = new ResizeObserver(() => {
     if (layoutTimer) clearTimeout(layoutTimer);
-    layoutTimer = setTimeout(() => { layoutTimer = 0; layoutWindows(); }, 80);
+    layoutTimer = setTimeout(() => { layoutTimer = 0; layoutViewport(); }, 80);
   });
   layerRO.observe(windowsLayer);
 }
+setInterval(layoutViewport, 500);
 
 function launch(name, opts = {}) {
   const def = appRegistry.get(name);
