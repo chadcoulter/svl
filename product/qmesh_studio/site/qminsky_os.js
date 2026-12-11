@@ -1488,6 +1488,17 @@ function layoutWindows() {
   });
 }
 window.addEventListener('resize', layoutWindows);
+// The browser viewport can change without a window resize event (emulation,
+// mobile URL-bar collapse, split-screen).  Re-clamp windows when the desktop
+// layer resizes so no window is left wider or taller than its screen.
+if ('ResizeObserver' in window) {
+  let layoutTimer = 0;
+  const layerRO = new ResizeObserver(() => {
+    if (layoutTimer) clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(() => { layoutTimer = 0; layoutWindows(); }, 80);
+  });
+  layerRO.observe(windowsLayer);
+}
 
 function launch(name, opts = {}) {
   const def = appRegistry.get(name);
