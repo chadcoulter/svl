@@ -1270,7 +1270,7 @@ const HELP = {
   browser: 'fetch a page and print its title/text/links: browser <url>',
   gui: 'open the graphical browser: gui [url]',
    ssh: 'open an SSH terminal: ssh [user@]host[:port] [keyfile] (key in ~/.ssh)',
-   nmap: 'scan a network: nmap <targets> [-p ports] — opens the Nmap GUI',
+   nmap: 'scan a network: nmap <targets> [-p ports] [flags] — opens the Nmap GUI (dropdowns/checkboxes for flags)',
   vnc: 'open a VNC viewer: vnc [host] [port] (default 127.0.0.1:5900)',
   qnn: 'train a QNN from the shell: qnn train [dataset] [layers] [samples] [lr] [restarts] or qnn text [file] [ctx] [qubits] [layers] [steps] [restarts] (qnn open | qnn help)',
   vault: 'open the Vault storage app: vault [demo] (QKD + h86v2 repair + node-loss reconstruction)',
@@ -3238,6 +3238,552 @@ function makeBrowserApp(opts = {}) {
   return app;
 }
 
+function makeRealBrowserApp(opts = {}) {
+  // A browser-shaped shell over the same tinybrowser engine: the viewport is a
+  // real rendered page screenshot, and clicks/typing/scroll/history are sent
+  // into the engine's Playwright page.  The SVL transcript stays available in
+  // a drawer (SVL button), never as the main view.
+  let initial = opts.url || '';
+  let session = null;
+  let history = [];
+  let hindex = -1;
+  let token = 0;
+  let current = '';
+  let pageW = 0;
+  let pageH = 0;
+  let lastSt = null;
+  let lastMedia = null;
+  let svlOpen = false;
+  let urlEl = null, statusEl = null, viewportEl = null, imgEl = null, loadingEl = null;
+  let svlPanelEl = null, svlBtn = null, backEl = null, forwardEl = null, reloadEl = null, goEl = null, startEl = null;
+  let resizeObserver = null;
+  const debugLog = [];
+  const dbg = (m) => {
+    debugLog.push(m + ' @' + Math.round(performance.now()));
+    if (debugLog.length > 80) debugLog.shift();
+  };
+
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  })[c]);
+
+  const resolve = (u, base) => {
+    try { return new URL(u, base).href; } catch (e) { return null; }
+  };
+
+  const parseTranscript = (out) => {
+    const st = { status: '', title: '', text: '', links: [] };
+    const anchors = new Map();
+    for (const ln of String(out || '').split('\n')) {
+      if (ln.startsWith('STATUS ')) st.status = ln.slice(7);
+      else if (ln.startsWith('TITLE ')) st.title = ln.slice(6);
+      else if (ln.startsWith('TEXT ')) st.text = ln.slice(5);
+      else if (ln.startsWith('LINKEXT ')) {
+        const p = ln.split(' ');
+        anchors.set(Number(p[1]), p.slice(2).join(' '));
+      } else if (ln.startsWith('LINK ')) {
+        const p = ln.split(' ');
+        st.links.push({ idx: Number(p[1]), url: p.slice(2).join(' ') });
+      }
+    }
+    for (const l of st.links) l.anchor = anchors.get(l.idx) || l.url;
+    return st;
+  };
+
+  // Flat NODE/ATTR/TEXT preorder stream from the wasm DOM transcript.
+  const parseDom = (dom) => {
+    const images = [];
+    const forms = [];
+    let currentForm = null;
+    let currentSelect = null;
+    const stack = [];
+    const nodes = [];
+    for (const line of String(dom || '').split('\n')) {
+      if (line.startsWith('NODE ')) {
+        const p = line.split(' ');
+        const depth = Number(p[1]);
+        const tag = String(p[2] || '').toLowerCase();
+        const parentDepth = Math.max(0, depth - 1);
+        while (stack.length > parentDepth) stack.pop();
+        const node = { id: nodes.length, tag, attrs: {}, text: '', options: [], children: [] };
+        nodes.push(node);
+        if (depth > 0 && stack[depth - 1]) stack[depth - 1].children.push(node);
+        stack[depth] = node;
+        if (tag === 'form') {
+          currentForm = { attrs: node.attrs, controls: [], labels: [] };
+          forms.push(currentForm);
+        } else if (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button') {
+          if (currentForm) currentForm.controls.push(node);
+          currentSelect = tag === 'select' ? node : null;
+        } else if (tag === 'option') {
+          if (currentSelect) currentSelect.options.push(node);
+        } else {
+          currentSelect = null;
+        }
+        if (tag === 'label' && currentForm) currentForm.labels.push(node);
+        if (tag === 'img') images.push({ attrs: node.attrs, alt: node.attrs.alt || '', src: node.attrs.src || '' });
+      } else if (line.startsWith('ATTR ')) {
+        const p = line.split(' ');
+        const node = stack[Number(p[1])];
+        if (node) node.attrs[p[2]] = p.slice(3).join(' ');
+      } else if (line.startsWith('TEXT ')) {
+        const p = line.split(' ');
+        const node = stack[Number(p[1]) - 1];
+        if (node) node.text += (node.text ? ' ' : '') + p.slice(2).join(' ');
+      }
+    }
+    for (const im of images) {
+      im.alt = im.attrs.alt || '';
+      im.src = im.attrs.src || '';
+    }
+    for (const f of forms) {
+      for (const c of f.controls) {
+        c.labelText = '';
+        const id = c.attrs.id;
+        if (id) {
+          const lab = f.labels.find((l) => l.attrs.for === id);
+          if (lab) c.labelText = (lab.text || '').trim();
+        }
+        if (!c.labelText) c.labelText = c.attrs['aria-label'] || c.attrs.name || String(c.attrs.type || c.tag);
+      }
+    }
+    return { images, forms };
+  };
+
+  const runSVL = async (html, url) => {
+    if (typeof SvlBrowser === 'undefined') return null;
+    try {
+      const htmlBytes = new TextEncoder().encode(html);
+      const head = new TextEncoder().encode(
+        'HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\n' +
+        `Content-Length: ${htmlBytes.length}\r\n\r\n`
+      );
+      const raw = new Uint8Array(head.length + htmlBytes.length);
+      raw.set(head, 0);
+      raw.set(htmlBytes, head.length);
+      const res = await SvlBrowser.runResponse(raw);
+      if (res.rc !== 0) return null;
+      return { st: parseTranscript(res.output), media: parseDom(res.dom || '') };
+    } catch (e) {
+      return null;
+    }
+  };
+
+  const ensure = async () => {
+    if (!window.TinyBrowserApp) throw new Error('tinybrowser client not loaded');
+    if (!session) session = await window.TinyBrowserApp.open();
+    if (!session) throw new Error('tinybrowser unavailable');
+    window.__tinyBrowserSession = session;
+    return session;
+  };
+
+  const syncViewport = async (s) => {
+    if (!viewportEl) return s;
+    let w = Math.max(1, Math.floor(viewportEl.clientWidth));
+    let h = Math.max(1, Math.floor(viewportEl.clientHeight));
+    dbg('sync start ' + w + 'x' + h);
+    // The OS can hand us a not-yet-laid-out window; wait for a real size.
+    for (let i = 0; i < 60 && (w < 2 || h < 2); i++) {
+      await new Promise((r) => setTimeout(r, 50));
+      w = Math.max(1, Math.floor(viewportEl.clientWidth));
+      h = Math.max(1, Math.floor(viewportEl.clientHeight));
+    }
+    dbg('sync loop ' + w + 'x' + h);
+    if (w < 2 || h < 2) return s;
+    if (pageW === w && pageH === h) return s;
+    pageW = w;
+    pageH = h;
+    dbg('sync set ' + w + 'x' + h);
+    await s.setViewport(w, h);
+    dbg('sync done');
+    return s;
+  };
+
+  const updateStatus = () => {
+    if (!statusEl) return;
+    const bits = [];
+    if (lastSt && lastSt.status) bits.push('HTTP ' + lastSt.status);
+    if (lastSt && lastSt.title) bits.push(lastSt.title);
+    if (lastMedia) {
+      bits.push(`${lastMedia.images.length} image(s) · ${lastMedia.forms.length} form(s) · ${lastSt ? lastSt.links.length : 0} link(s)`);
+    }
+    bits.push(current || 'about:blank');
+    statusEl.textContent = bits.join(' · ');
+  };
+
+  const update = (s, banner) => {
+    if (!s) return;
+    current = s.url || current;
+    if (urlEl) urlEl.value = current;
+    if (imgEl && s.screenshot) imgEl.src = s.screenshot;
+    if (startEl) startEl.style.display = 'none';
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (banner) statusEl.textContent = banner;
+    else updateStatus();
+    if (s.html) {
+      runSVL(s.html, s.url).then((r) => {
+        if (!s || current !== s.url) return;
+        lastSt = r ? r.st : null;
+        lastMedia = r ? r.media : null;
+        if (svlOpen) renderSVL();
+        updateStatus();
+      }).catch(() => {});
+    }
+  };
+
+  const renderSVL = () => {
+    if (!svlPanelEl) return;
+    if (!svlOpen) { svlPanelEl.style.display = 'none'; return; }
+    svlPanelEl.style.display = 'block';
+    if (!lastSt) {
+      svlPanelEl.innerHTML = '<div class="dim">No SVL transcript yet.</div>';
+      return;
+    }
+    const st = lastSt;
+    const media = lastMedia || { images: [], forms: [] };
+    let html = '<div style="font:600 14px/1.3 inherit;margin:0 0 6px">SVL transcript</div>';
+    if (st.title) html += `<div class="dim" style="font-size:12px;margin-bottom:8px">${esc(st.title)}</div>`;
+    if (st.text) html += `<pre style="white-space:pre-wrap;word-break:break-word;font-size:12px;max-height:38vh;overflow:auto;margin:0 0 10px">${esc(st.text)}</pre>`;
+    html += `<div class="dim" style="font-size:11.5px;margin-bottom:8px">${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link(s)</div>`;
+    if (st.links.length) {
+      html += '<div style="font-size:12px;font-weight:600;margin:8px 0 4px">Links</div>';
+      for (const l of st.links.slice(0, 200)) {
+        const abs = resolve(l.url, current) || l.url;
+        html += `<div style="margin:3px 0;word-break:break-all"><a href="${esc(abs)}" target="_blank" rel="noreferrer">${esc(l.anchor || l.url)}</a> <span class="dim" style="font-size:10px">${esc(abs)}</span></div>`;
+      }
+    }
+    if (media.forms.length) {
+      html += '<div style="font-size:12px;font-weight:600;margin:10px 0 4px">Forms</div>';
+      for (const f of media.forms.slice(0, 50)) {
+        html += `<div style="margin:4px 0;font-size:12px">&lt;form${f.attrs.action ? ' action=' + esc(f.attrs.action) : ''}&gt; · ${f.controls.length} control(s)</div>`;
+      }
+    }
+    svlPanelEl.innerHTML = html;
+  };
+
+  const toggleSVL = () => {
+    svlOpen = !svlOpen;
+    if (svlBtn) svlBtn.textContent = svlOpen ? 'Page' : 'SVL';
+    renderSVL();
+  };
+
+  const go = async (raw, add = true) => {
+    let url = String(raw || '').trim();
+    dbg('go start ' + url);
+    if (!url) { if (statusEl) statusEl.textContent = 'type a URL first'; return; }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//i.test(url)) {
+      if (!/^https?:\/\//i.test(url)) { if (statusEl) statusEl.textContent = `unsupported scheme (http/https only): ${url}`; return; }
+    } else {
+      url = 'http://' + url;
+    }
+    if (urlEl) urlEl.value = url;
+    // Make sure the browser gets the full workspace before taking the shot.
+    if (viewportEl) {
+      const w = viewportEl.closest('.window');
+      if (w && !w.classList.contains('maximized')) {
+        const m = w.querySelector('.win-dot.max');
+        if (m) m.click();
+      }
+    }
+    const mine = ++token;
+    if (goEl) goEl.disabled = true;
+    if (backEl) backEl.disabled = true;
+    if (forwardEl) forwardEl.disabled = true;
+    if (reloadEl) reloadEl.disabled = true;
+    if (loadingEl) loadingEl.style.display = 'flex';
+    if (statusEl) statusEl.textContent = `loading ${url} …`;
+    try {
+      dbg('ensure');
+      let s = await ensure();
+      dbg('ensure done');
+      s = await syncViewport(s);
+      dbg('sync call done');
+      const st = await s.navigate(url);
+      dbg('nav done ' + (st && st.url));
+      if (mine !== token) return;
+      if (add) {
+        if (hindex >= 0 && history[hindex] === url) history[hindex] = url;
+        else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
+      }
+      update(st, '');
+      if (backEl) backEl.disabled = hindex <= 0;
+      if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
+    } catch (err) {
+      if (mine !== token) return;
+      dbg('catch ' + (err && err.message));
+      if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
+      if (loadingEl) loadingEl.style.display = 'none';
+    } finally {
+      if (mine === token) {
+        if (goEl) goEl.disabled = false;
+        if (reloadEl) reloadEl.disabled = false;
+        if (loadingEl) loadingEl.style.display = 'none';
+      }
+    }
+  };
+
+  const back = async () => {
+    if (hindex <= 0) { if (statusEl) statusEl.textContent = 'no earlier page'; return; }
+    hindex -= 1;
+    try {
+      const s = await ensure();
+      const st = await s.back();
+      if (st) {
+        current = st.url || current;
+        if (urlEl) urlEl.value = current;
+        if (imgEl && st.screenshot) imgEl.src = st.screenshot;
+        updateStatus();
+      }
+    } catch (err) {
+      hindex += 1;
+      if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
+    } finally {
+      if (backEl) backEl.disabled = hindex <= 0;
+      if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
+    }
+  };
+
+  const forward = async () => {
+    if (hindex < 0 || hindex >= history.length - 1) { if (statusEl) statusEl.textContent = 'no later page'; return; }
+    hindex += 1;
+    try {
+      const s = await ensure();
+      const st = await s.forward();
+      if (st) {
+        current = st.url || current;
+        if (urlEl) urlEl.value = current;
+        if (imgEl && st.screenshot) imgEl.src = st.screenshot;
+        updateStatus();
+      }
+    } catch (err) {
+      hindex -= 1;
+      if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
+    } finally {
+      if (backEl) backEl.disabled = hindex <= 0;
+      if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
+    }
+  };
+
+  const reload = async () => {
+    const s = await ensure();
+    try {
+      const st = await s.reload();
+      if (st) {
+        current = st.url || current;
+        if (urlEl) urlEl.value = current;
+        if (imgEl && st.screenshot) imgEl.src = st.screenshot;
+        updateStatus();
+      }
+    } catch (err) {
+      if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
+    }
+  };
+
+  const showStart = () => {
+    if (startEl) startEl.style.display = 'flex';
+    if (imgEl) imgEl.removeAttribute('src');
+    if (loadingEl) loadingEl.style.display = 'none';
+    if (statusEl) statusEl.textContent = 'New Tab — enter a URL above and press Go';
+  };
+
+  const clickAt = async (x, y) => {
+    const s = await ensure();
+    const st = await s.click(x, y);
+    update(st, '');
+  };
+
+  const typeAt = async (text) => {
+    const s = await ensure();
+    const st = await s.type(text);
+    update(st, '');
+  };
+
+  const pressAt = async (key) => {
+    const s = await ensure();
+    const st = await s.press(key);
+    update(st, '');
+  };
+
+  const scrollAt = async (dx, dy) => {
+    const s = await ensure();
+    const st = await s.scroll(dx, dy);
+    update(st, '');
+  };
+
+  function mount(body, win) {
+    // Browsers need the full workspace; the OS default window is small.
+    const winEl = body.closest('.window');
+    if (winEl) {
+      const max = winEl.querySelector('.win-dot.max');
+      if (max) max.click();
+    }
+    // The OS may append the window after mount(); keep nudging for a moment.
+    let maxTries = 0;
+    const tryMax = () => {
+      const w = body.closest('.window');
+      if (w && !w.classList.contains('maximized')) {
+        const m = w.querySelector('.win-dot.max');
+        if (m) { m.click(); return; }
+      }
+      if (++maxTries < 40) setTimeout(tryMax, 50);
+    };
+    setTimeout(tryMax, 0);
+    body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+      <div style="display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--bg-2)">
+        <button class="btn ghost" data-back title="Back">←</button>
+        <button class="btn ghost" data-forward title="Forward">→</button>
+        <input class="input grow" data-url placeholder="https://example.com" spellcheck="false" aria-label="URL" />
+        <button class="btn primary" data-go>Go</button>
+        <button class="btn ghost" data-reload title="Reload">⟳</button>
+        <button class="btn ghost" data-svl title="SVL text/links/forms">SVL</button>
+      </div>
+      <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
+      <div data-viewport style="flex:1;min-height:0;position:relative;overflow:hidden;background:#000;outline:none" tabindex="0" aria-label="Browser viewport">
+        <img data-img style="width:100%;height:100%;display:block;background:#fff" alt="Rendered page">
+        <div data-loading style="position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.45);color:#fff;font:600 14px system-ui;pointer-events:none">Loading…</div>
+        <div data-svl-panel style="position:absolute;top:0;right:0;bottom:0;width:min(440px,92%);background:var(--bg);border-left:1px solid var(--line);overflow:auto;padding:12px;display:none;font-size:12px;z-index:4"></div>
+        <div data-start style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg);z-index:3">
+          <div style="max-width:520px;padding:24px;text-align:center">
+            <div style="font-size:24px;font-weight:700;margin:0 0 6px">◧ New Tab</div>
+            <div class="dim" style="font-size:13px;margin:0 0 14px">A real rendered page: links, forms and scrolling run in the tinybrowser engine. Type a URL above and press Go.</div>
+            <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
+              <button class="btn primary" data-go-url="https://example.com/">example.com</button>
+              <button class="btn ghost" data-go-url="https://example.org/">example.org</button>
+            </div>
+            <div class="dim" style="font-size:11px;margin-top:14px">SVL drawer: the text/link/control transcript from browser.wasm.</div>
+          </div>
+        </div>
+      </div>
+    </div>`;
+    urlEl = body.querySelector('[data-url]');
+    statusEl = body.querySelector('[data-status]');
+    viewportEl = body.querySelector('[data-viewport]');
+    imgEl = body.querySelector('[data-img]');
+    loadingEl = body.querySelector('[data-loading]');
+    svlPanelEl = body.querySelector('[data-svl-panel]');
+    svlBtn = body.querySelector('[data-svl]');
+    backEl = body.querySelector('[data-back]');
+    forwardEl = body.querySelector('[data-forward]');
+    reloadEl = body.querySelector('[data-reload]');
+    goEl = body.querySelector('[data-go]');
+    startEl = body.querySelector('[data-start]');
+
+    goEl.addEventListener('click', () => go(urlEl.value, true));
+    reloadEl.addEventListener('click', () => reload());
+    backEl.addEventListener('click', () => back());
+    forwardEl.addEventListener('click', () => forward());
+    svlBtn.addEventListener('click', toggleSVL);
+    urlEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); go(urlEl.value, true); }
+      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') { e.preventDefault(); urlEl.select(); }
+    });
+
+    viewportEl.addEventListener('click', (e) => {
+      if (e.target.closest('[data-svl-panel]') || e.target.closest('[data-start]')) return;
+      viewportEl.focus();
+      if (svlOpen) toggleSVL();
+      const r = viewportEl.getBoundingClientRect();
+      const x = Math.max(0, Math.min(pageW - 1, e.clientX - r.left));
+      const y = Math.max(0, Math.min(pageH - 1, e.clientY - r.top));
+      clickAt(x, y).catch(() => {});
+    });
+
+    viewportEl.addEventListener('wheel', (e) => {
+      if (e.target.closest('[data-svl-panel]')) return;
+      e.preventDefault();
+      scrollAt(0, e.deltaY).catch(() => {});
+    }, { passive: false });
+
+    viewportEl.addEventListener('keydown', (e) => {
+      if (e.target.closest('[data-svl-panel]') || e.target.closest('[data-start]')) return;
+      const s = session;
+      if (!s) return;
+      e.preventDefault();
+      const key = e.key;
+      if (e.ctrlKey || e.metaKey) {
+        const k = key.toLowerCase();
+        if (k === 'l') { urlEl.focus(); urlEl.select(); return; }
+        if (k === 'r') { reload(); return; }
+        s.press('Control+' + key).catch(() => {});
+        return;
+      }
+      if (key === 'Enter' || key === 'Backspace' || key === 'Tab' ||
+          key === 'ArrowLeft' || key === 'ArrowRight' || key === 'ArrowUp' || key === 'ArrowDown' ||
+          key === 'Home' || key === 'End' || key === 'PageUp' || key === 'PageDown' ||
+          key === 'Delete' || key === 'Escape') {
+        pressAt(key).catch(() => {});
+      } else if (key.length === 1) {
+        typeAt(key).catch(() => {});
+      } else {
+        pressAt(key).catch(() => {});
+      }
+    });
+
+    const onViewportResize = () => {
+      if (!session) return;
+      const w = Math.max(1, Math.floor(viewportEl.clientWidth));
+      const h = Math.max(1, Math.floor(viewportEl.clientHeight));
+      if (w < 2 || h < 2) return;
+      if (pageW === w && pageH === h) return;
+      pageW = w;
+      pageH = h;
+      session.setViewport(w, h).then((st) => {
+        if (st && current === st.url) {
+          if (imgEl && st.screenshot) imgEl.src = st.screenshot;
+          updateStatus();
+        }
+      }).catch(() => {});
+    };
+    if (window.ResizeObserver) {
+      resizeObserver = new ResizeObserver(onViewportResize);
+      resizeObserver.observe(viewportEl);
+    } else {
+      window.addEventListener('resize', onViewportResize);
+    }
+
+    body.querySelectorAll('[data-go-url]').forEach((b) => {
+      b.addEventListener('click', () => go(b.dataset.goUrl, true));
+    });
+
+    if (initial) go(initial, false);
+    else showStart();
+
+    // Keep the engine viewport matched to the visible page area (the screenshot
+    // is drawn 1:1, so click coordinates map exactly).
+    if (session) {
+      syncViewport(session).then(() => {
+        if (initial) go(initial, false);
+      }).catch(() => {});
+    }
+  }
+
+  return {
+    label: 'Browser',
+    icon: '◧',
+    defaultWidth: 1200,
+    defaultHeight: 900,
+    baseMem: 4096,
+    mount,
+    load(url) { if (urlEl) go(url, true); },
+    debug() {
+      const w = viewportEl && viewportEl.closest('.window');
+      return {
+        pageW, pageH, current,
+        viewport: viewportEl ? [viewportEl.clientWidth, viewportEl.clientHeight] : null,
+        maximized: w ? w.classList.contains('maximized') : null,
+        log: debugLog.slice(-30),
+      };
+    },
+    destroy() {
+      token += 1;
+      urlEl = null; statusEl = null; viewportEl = null; imgEl = null; loadingEl = null;
+      svlPanelEl = null; svlBtn = null; backEl = null; forwardEl = null; reloadEl = null; goEl = null; startEl = null;
+      if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+      session = null;
+    },
+  };
+}
+
 function makeSSHApp(opts = {}) {
   let target = opts.target || '';
   let key = opts.key || '';
@@ -3374,7 +3920,10 @@ function makeSSHApp(opts = {}) {
 function makeNmapApp(opts = {}) {
   let targets = opts.targets || '';
   let ports = opts.ports || '22,80,443';
-  let targetsEl = null, portsEl = null, pasteEl = null;
+  let advFlags = opts.flags || '';
+  let targetsEl = null, portsEl = null, pasteEl = null, advFlagsEl = null;
+  let modeEl = null, timingEl = null, portsPresetEl = null;
+  let flagEls = {};
   let statusEl = null, resultsEl = null;
   let abort = null;
 
@@ -3426,21 +3975,38 @@ function makeNmapApp(opts = {}) {
     }).join('');
   };
 
+  const collectFlags = () => {
+    const mode = (modeEl && modeEl.value) || '-sT';
+    const timing = (timingEl && timingEl.value) || '-T4';
+    const parts = [mode, timing];
+    if (flagEls.Pn && flagEls.Pn.checked) parts.push('-Pn');
+    if (flagEls.sV && flagEls.sV.checked) parts.push('-sV');
+    if (flagEls.O && flagEls.O.checked) parts.push('-O');
+    if (flagEls.A && flagEls.A.checked) parts.push('-A');
+    if (flagEls.F && flagEls.F.checked) parts.push('-F');
+    else if (mode !== '-sn' && ports) parts.push('-p', ports);
+    if (flagEls.open && flagEls.open.checked) parts.push('--open');
+    const adv = ((advFlagsEl && advFlagsEl.value) || advFlags || '').trim();
+    if (adv) parts.push(...adv.split(/\s+/));
+    return parts.join(' ');
+  };
+
   const scan = async () => {
     targets = ((targetsEl && targetsEl.value) || targets).trim();
     ports = ((portsEl && portsEl.value) || ports).trim();
     if (!targets) { setStatus('enter at least one target (IP or host)'); return; }
+    const flags = collectFlags();
     if (abort) abort.abort();
     abort = new AbortController();
     setStatus('scanning…');
     try {
-      const url = '/scan?targets=' + encodeURIComponent(targets) + '&ports=' + encodeURIComponent(ports);
+      const url = '/scan?targets=' + encodeURIComponent(targets) + '&ports=' + encodeURIComponent(ports) + '&flags=' + encodeURIComponent(flags);
       const r = await fetch(url, { signal: abort.signal });
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const devices = await r.json();
       render(devices);
       const nports = devices.reduce((n, d) => n + ((d.portlist || []).length), 0);
-      setStatus(`${devices.length} device(s) · ${nports} open port(s)`);
+      setStatus(`${devices.length} device(s) · ${nports} open port(s) · ${flags}`);
     } catch (e) {
       if (e && e.name === 'AbortError') return;
       setStatus('scan failed: ' + (e && e.message ? e.message : e));
@@ -3468,12 +4034,52 @@ function makeNmapApp(opts = {}) {
   const app = {
     label: 'Nmap', icon: '📡', defaultWidth: 1000, defaultHeight: 660, baseMem: 2048,
     mount(body, win) {
+      // Dynamic values interpolated below (targets/ports/advFlags) are esc()-escaped;
+      // the rest of this markup is static. Safe to use innerHTML here.
       body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
         <div style="display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex:0 0 auto;flex-wrap:wrap">
           <span style="font-weight:600">📡 Nmap</span>
           <input class="input" data-targets value="${esc(targets)}" placeholder="targets (e.g. 192.168.1.1,192.168.1.50)" aria-label="Targets" style="flex:1 1 320px" />
           <input class="input" data-ports value="${esc(ports)}" placeholder="ports (22,80,443)" aria-label="Ports" style="flex:0 1 200px" />
           <button class="btn primary" data-scan>Scan</button>
+        </div>
+        <div style="display:flex;gap:10px;align-items:center;padding:6px 10px;border-bottom:1px solid var(--line);flex:0 0 auto;flex-wrap:wrap;font-size:12px">
+          <label class="app-hint" style="margin:0">Scan
+            <select class="input" data-mode style="width:auto">
+              <option value="-sT" selected>TCP connect (-sT)</option>
+              <option value="-sS">SYN scan (-sS)</option>
+              <option value="-sU">UDP scan (-sU)</option>
+              <option value="-sn">Ping sweep (-sn)</option>
+              <option value="-O">OS detection (-O)</option>
+              <option value="-sV">Version detect (-sV)</option>
+              <option value="-A">Aggressive (-A)</option>
+            </select>
+          </label>
+          <label class="app-hint" style="margin:0">Timing
+            <select class="input" data-timing style="width:auto">
+              <option value="-T0">-T0 paranoid</option>
+              <option value="-T1">-T1 sneaky</option>
+              <option value="-T2">-T2 polite</option>
+              <option value="-T3">-T3 normal</option>
+              <option value="-T4" selected>-T4 aggressive</option>
+              <option value="-T5">-T5 insane</option>
+            </select>
+          </label>
+          <label class="app-hint" style="margin:0">Ports preset
+            <select class="input" data-portspreset style="width:auto">
+              <option value="">Custom (use field)</option>
+              <option value="22,80,443">Common 22,80,443</option>
+              <option value="1-1024">1-1024</option>
+              <option value="1-65535">All 1-65535</option>
+            </select>
+          </label>
+          <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" data-flag="Pn" /> -Pn</label>
+          <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" data-flag="sV" /> -sV</label>
+          <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" data-flag="O" /> -O</label>
+          <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" data-flag="F" /> -F</label>
+          <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" data-flag="open" /> --open</label>
+          <label style="display:inline-flex;gap:4px;align-items:center"><input type="checkbox" data-flag="A" /> -A</label>
+          <input class="input" data-advflags value="${esc(advFlags)}" placeholder="extra flags (e.g. --script http-title)" aria-label="Extra flags" style="flex:1 1 240px" />
         </div>
         <div class="dim" data-status style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;flex:0 0 auto">idle</div>
         <div style="display:flex;gap:6px;padding:6px 10px;border-bottom:1px solid var(--line);flex:0 0 auto;align-items:center">
@@ -3486,17 +4092,33 @@ function makeNmapApp(opts = {}) {
       targetsEl = body.querySelector('[data-targets]');
       portsEl = body.querySelector('[data-ports]');
       pasteEl = body.querySelector('[data-paste]');
+      advFlagsEl = body.querySelector('[data-advflags]');
+      modeEl = body.querySelector('[data-mode]');
+      timingEl = body.querySelector('[data-timing]');
+      portsPresetEl = body.querySelector('[data-portspreset]');
+      flagEls.Pn = body.querySelector('[data-flag="Pn"]');
+      flagEls.sV = body.querySelector('[data-flag="sV"]');
+      flagEls.O = body.querySelector('[data-flag="O"]');
+      flagEls.F = body.querySelector('[data-flag="F"]');
+      flagEls.open = body.querySelector('[data-flag="open"]');
+      flagEls.A = body.querySelector('[data-flag="A"]');
       statusEl = body.querySelector('[data-status]');
       resultsEl = body.querySelector('[data-results]');
       body.querySelector('[data-scan]').addEventListener('click', scan);
       body.querySelector('[data-parse]').addEventListener('click', parsePasted);
+      if (portsPresetEl) portsPresetEl.addEventListener('change', () => {
+        const v = portsPresetEl.value;
+        if (v && portsEl) portsEl.value = v;
+      });
       targetsEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') scan(); });
       portsEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') scan(); });
       if (targets && targets.trim()) scan();
     },
     destroy() {
       if (abort) { try { abort.abort(); } catch (e) {} abort = null; }
-      targetsEl = portsEl = pasteEl = statusEl = resultsEl = null;
+      targetsEl = portsEl = pasteEl = advFlagsEl = modeEl = timingEl = portsPresetEl = null;
+      flagEls = {};
+      statusEl = resultsEl = null;
     },
   };
   return app;
@@ -4904,7 +5526,7 @@ appRegistry.set('calculator', {
 appRegistry.set('browser', {
     name: 'browser', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
     desc: 'fetch · parse · render pages',
-    create: (opts) => makeBrowserApp(opts),
+    create: (opts) => makeRealBrowserApp(opts),
   });
   appRegistry.set('ssh', {
     name: 'ssh', label: 'SSH', icon: '⏣', kind: 'app', priority: 1, baseMem: 1024,
@@ -4913,7 +5535,7 @@ appRegistry.set('browser', {
   });
   appRegistry.set('nmap', {
     name: 'nmap', label: 'Nmap', icon: '📡', kind: 'app', priority: 1, baseMem: 2048,
-    desc: 'network scan via stub nmap + SVL core (wasm)',
+    desc: 'network scan via real nmap (host) + SVL core (wasm)',
     create: (opts) => makeNmapApp(opts),
   });
 appRegistry.set('vnc', {

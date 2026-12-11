@@ -353,14 +353,13 @@ def _start_ssh_bridge() -> None:
 class ProxyHandler(SimpleHTTPRequestHandler):
     """Static files for the site, plus /proxy?url=<absolute http(s) url>."""
 
-    def _scan_text(self, targets, ports):
+    def _scan_text(self, targets, ports, flag_args):
         """Run real nmap (dynamic results); fall back to the stub only if nmap is absent."""
         nmap = shutil.which("nmap")
         if nmap:
             try:
-                r = subprocess.run(
-                    [nmap, "-Pn", "-sT", "-p", ports, "--host-timeout", "20s", "-T4", targets],
-                    capture_output=True, timeout=40)
+                r = subprocess.run([nmap] + list(flag_args) + [targets],
+                                   capture_output=True, timeout=180)
                 if r.returncode == 0 and r.stdout.strip():
                     return r.stdout.decode("utf-8", "replace")
                 self.send_error(500, "nmap scan produced no output")
@@ -375,7 +374,7 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         try:
             stub = subprocess.run(
                 [sys.executable, str(STUB_NMAP), targets, "--ports", ports],
-                capture_output=True, timeout=30, check=True)
+                capture_output=True, timeout=60, check=True)
             return stub.stdout.decode("utf-8", "replace")
         except Exception as e:  # noqa: BLE001
             self.send_error(500, f"stub nmap failed: {e}")
@@ -390,7 +389,62 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             return
         if not ports.strip():
             ports = "22,80,443"
-        nmap_text = self._scan_text(targets, ports)
+        flags = (qs.get("flags") or [""])[0].strip()
+        if flags:
+            flag_args = flags.split()  # caller supplied the full flag string
+        else:
+            flag_args = ["-Pn", "-sT"]
+            if ports.strip():
+                flag_args += ["-p", ports]
+        # Non-root hosts cannot do OS/SYN detection: nmap QUITs with no output for
+        # -O/-A/-sS without privileges (the proxy would 500). Degrade those flags so
+        # the scan still returns ports. Root hosts get the full, unmodified flags.
+        import os as _os
+        if _os.geteuid() != 0:
+            _san = []
+            for _a in flag_args:
+                if _a in ("-O", "--osscan", "--osscan-guess", "--osscan-limit", "--osscan-feedback"):
+                    continue
+                if _a == "-A":
+                    _san += ["-sV", "-sC"]
+                elif _a == "-sS":
+                    _san.append("-sT")
+                else:
+                    _san.append(_a)
+            flag_args = _san
+        # Sensible speed/robustness defaults; never override what the caller asked for.
+        # A 5s per-host cap is great for fast port scans but truncates version/OS
+        # detection (-sV/-O/-A), which legitimately takes longer per host — skip it then.
+        slow_detect = any(a in ("-sV", "-O", "-A", "--version-all") or a.startswith("--osscan") for a in flag_args)
+        # Size the per-host cap to the work: version/OS detection (-sV/-O/-A) and
+        # large port lists (e.g. 1-1024) need more than 5s, or the host gets
+        # skipped/truncated early and shows no open ports.
+        _p = None
+        for _i, _a in enumerate(flag_args):
+            if _a == "-p" and _i + 1 < len(flag_args):
+                _p = flag_args[_i + 1]; break
+        _n = 0
+        for _tok in (_p or "").split(","):
+            _tok = _tok.strip()
+            if not _tok:
+                continue
+            if "-" in _tok:
+                try:
+                    _a2, _b2 = _tok.split("-", 1); _n += max(0, int(_b2) - int(_a2) + 1)
+                except Exception:
+                    _n += 1
+            else:
+                _n += 1
+        _ht = "30s" if (slow_detect or _n > 256) else "5s"
+        if not any(a == "--host-timeout" or a.startswith("--host-timeout=") for a in flag_args):
+            flag_args += ["--host-timeout", _ht]
+        if not any(a == "--max-retries" or a.startswith("--max-retries=") for a in flag_args):
+            flag_args += ["--max-retries", "1"]
+        if not any(a == "--min-rate" or a.startswith("--min-rate=") for a in flag_args):
+            flag_args += ["--min-rate", "1000"]
+        if not any(re.fullmatch(r"-T[0-5]", a) for a in flag_args):
+            flag_args += ["-T4"]
+        nmap_text = self._scan_text(targets, ports, flag_args)
         if nmap_text is None:
             return
         try:
