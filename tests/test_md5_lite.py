@@ -15,7 +15,6 @@ Run from the repo root:
 
 import hashlib
 import os
-import resource
 import shutil
 import subprocess
 import sys
@@ -26,7 +25,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 EXAMPLES = os.path.join(REPO, "examples")
 sys.path.insert(0, EXAMPLES)
+sys.path.insert(0, HERE)
 
+from _attack_memory import run_attack_isolated  # noqa: E402
 from md5_lite_harness import MD5Lite, SOURCE as MD5_SOURCE  # noqa: E402
 
 
@@ -176,10 +177,17 @@ def test_memory_does_not_grow_over_1m_candidates():
     # The bump allocator reuses freed blocks.  The MD5 port allocates the
     # 64-word schedule and 64-byte block per candidate; the 1M run must stay
     # flat (~85MB) because the blocks are reused.
-    rc, out = run_attack(3, md5(b"nope"), mask=b"?d?d?d?d?d?d")
+    rc, out, maxrss = run_attack_isolated(
+        os.path.abspath(__file__),
+        3,
+        md5(b"nope"),
+        mask=b"?d?d?d?d?d?d",
+        source=MD5_SOURCE,
+        base_dir=EXAMPLES,
+    )
     assert rc == 1
     assert b"NOT FOUND" in out
-    assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss < 300 * 1024
+    assert maxrss < 300 * 1024
 
 
 def test_negative_control_md5_k0(tmp_path):

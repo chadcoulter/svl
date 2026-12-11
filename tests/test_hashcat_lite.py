@@ -15,7 +15,6 @@ Run from the repo root:
 
 import hashlib
 import os
-import resource
 import subprocess
 import sys
 
@@ -25,18 +24,20 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 EXAMPLES = os.path.join(REPO, "examples")
 sys.path.insert(0, EXAMPLES)
+sys.path.insert(0, HERE)
 
+from _attack_memory import run_attack_isolated  # noqa: E402
 from hashcat_lite_harness import HashcatLite, SOURCE  # noqa: E402
 
 
-def run_attack(mode, target_hex, wordlist=b"", mask=b"", source=SOURCE):
+def run_attack(mode, target_hex, wordlist=b"", mask=b"", source=SOURCE, base_dir=EXAMPLES):
     hc = HashcatLite(
         mode,
         target_hex,
         wordlist=wordlist,
         mask=mask,
         source=source,
-        base_dir=EXAMPLES,
+        base_dir=base_dir,
     )
     return hc.run()
 
@@ -188,10 +189,17 @@ def test_memory_does_not_grow_over_1m_candidates():
     # The bump allocator reuses freed blocks.  The pre-fix port allocated a
     # fresh SHA-256 w/block/k and digest per candidate and peaked ~1GB at 1M;
     # the fix keeps the 1M run flat (~85MB).  This is the regression guard.
-    rc, out = run_attack(3, "33" * 32, mask=b"?d?d?d?d?d?d")
+    rc, out, maxrss = run_attack_isolated(
+        os.path.abspath(__file__),
+        3,
+        "33" * 32,
+        mask=b"?d?d?d?d?d?d",
+        source=SOURCE,
+        base_dir=EXAMPLES,
+    )
     assert rc == 1
     assert b"NOT FOUND" in out
-    assert resource.getrusage(resource.RUSAGE_SELF).ru_maxrss < 300 * 1024
+    assert maxrss < 300 * 1024
 
 
 def mutated_source(tmp_path, old, new):
