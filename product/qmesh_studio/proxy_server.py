@@ -396,9 +396,10 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             flag_args = ["-Pn", "-sT"]
             if ports.strip():
                 flag_args += ["-p", ports]
-        # Non-root hosts cannot do OS/SYN detection: nmap QUITs with no output for
-        # -O/-A/-sS without privileges (the proxy would 500). Degrade those flags so
-        # the scan still returns ports. Root hosts get the full, unmodified flags.
+        # Non-root hosts cannot do OS/SYN/UDP/ACK/FIN/XMAS detection: nmap QUITs
+        # with no output for -O/-A/-sS/-sU/-sA/-sN/-sF/-sX without privileges
+        # (the proxy would 500). Degrade those flags so the scan still returns
+        # ports. Root hosts get the full, unmodified flags.
         import os as _os
         if _os.geteuid() != 0:
             _san = []
@@ -407,7 +408,7 @@ class ProxyHandler(SimpleHTTPRequestHandler):
                     continue
                 if _a == "-A":
                     _san += ["-sV", "-sC"]
-                elif _a == "-sS":
+                elif _a in ("-sS", "-sU", "-sA", "-sN", "-sF", "-sX"):
                     _san.append("-sT")
                 else:
                     _san.append(_a)
