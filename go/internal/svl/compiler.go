@@ -894,6 +894,26 @@ func (c *Compiler) callKind(call *CallExpr) (Kind, error) {
 		return KindArr, nil
 	case "free":
 		return KindVoid, nil
+	case "str_at":
+		if len(call.Args) != 2 {
+			return 0, fmt.Errorf("str_at takes 2 arguments")
+		}
+		return KindI32, nil
+	case "str_len":
+		if len(call.Args) != 1 {
+			return 0, fmt.Errorf("str_len takes 1 argument")
+		}
+		return KindI32, nil
+	case "str_concat":
+		if len(call.Args) != 2 {
+			return 0, fmt.Errorf("str_concat takes 2 arguments")
+		}
+		return KindStr, nil
+	case "str_int":
+		if len(call.Args) != 1 {
+			return 0, fmt.Errorf("str_int takes 1 argument")
+		}
+		return KindStr, nil
 	case "print", "print_int", "putc", "read_key", "clear", "malloc", "iterator_next", "await":
 		return KindVoid, nil
 	}
@@ -979,8 +999,10 @@ func (c *Compiler) generateWAT() string {
 		"malloc":        {"i32", "i32"},
 		"iterator_next": {"i32", "i32"},
 		"await":         {"i32", "i32"},
+		"str_at":        {"i32 i32", "i32"},
+		"str_len":       {"i32", "i32"},
 	}
-	for _, h := range []string{"print", "print_int", "putc", "read_key", "clear", "malloc", "iterator_next", "await"} {
+	for _, h := range []string{"print", "print_int", "putc", "read_key", "clear", "malloc", "iterator_next", "await", "str_at", "str_len"} {
 		if !usedHosts[h] {
 			continue
 		}
@@ -1773,6 +1795,53 @@ func (c *Compiler) genCall(x *CallExpr) {
 			c.genExpr(a)
 		}
 		fmt.Fprintf(c.lines, "call $%s\n", x.Callee)
+	case "str_at", "str_len":
+		for _, a := range x.Args {
+			c.genExpr(a)
+		}
+		fmt.Fprintf(c.lines, "call $%s\n", x.Callee)
+	case "str_concat":
+		// a = sc0, b = sc1, r = sc2, tot = sc3
+		c.genExpr(x.Args[0])
+		c.genExpr(x.Args[1])
+		c.lines.WriteString("local.set $svl-sc1\nlocal.set $svl-sc0\n")
+		c.lines.WriteString("local.get $svl-sc0\ni32.load\nlocal.get $svl-sc1\ni32.load\ni32.add\nlocal.set $svl-sc3\n")
+		c.lines.WriteString("local.get $svl-sc3\ni32.const 4\ni32.add\ncall $alloc\nlocal.set $svl-sc2\n")
+		c.lines.WriteString("local.get $svl-sc2\nlocal.get $svl-sc3\ni32.store\n")
+		c.lines.WriteString("local.get $svl-sc2\ni32.const 4\ni32.add\nlocal.get $svl-sc0\ni32.const 4\ni32.add\nlocal.get $svl-sc0\ni32.load\nmemory.copy\n")
+		c.lines.WriteString("local.get $svl-sc2\ni32.const 4\ni32.add\nlocal.get $svl-sc0\ni32.load\ni32.add\nlocal.get $svl-sc1\ni32.const 4\ni32.add\nlocal.get $svl-sc1\ni32.load\nmemory.copy\n")
+		c.lines.WriteString("local.get $svl-sc2\n")
+	case "str_int":
+		// sc0=n, sc1=sign, sc2=abs, sc3=count, sc4=ptr, sc5=writeptr/working
+		c.genExpr(x.Args[0])
+		c.lines.WriteString("local.set $svl-sc0\n")
+		c.lines.WriteString("local.get $svl-sc0\ni32.const 0\ni32.lt_s\nif\n")
+		c.lines.WriteString("i32.const 1\nlocal.set $svl-sc1\nlocal.get $svl-sc0\ni32.const 0\ni32.sub\nlocal.set $svl-sc2\n")
+		c.lines.WriteString("else\n")
+		c.lines.WriteString("i32.const 0\nlocal.set $svl-sc1\nlocal.get $svl-sc0\nlocal.set $svl-sc2\n")
+		c.lines.WriteString("end\n")
+		c.lines.WriteString("i32.const 0\nlocal.set $svl-sc3\nlocal.get $svl-sc2\nlocal.set $svl-sc5\n")
+		c.lines.WriteString("block $sdone\nloop $sloop\n")
+		c.lines.WriteString("local.get $svl-sc5\ni32.const 0\ni32.le_s\nbr_if $sdone\n")
+		c.lines.WriteString("local.get $svl-sc5\ni32.const 10\ni32.div_u\nlocal.set $svl-sc5\n")
+		c.lines.WriteString("local.get $svl-sc3\ni32.const 1\ni32.add\nlocal.set $svl-sc3\n")
+		c.lines.WriteString("br $sloop\nend\nend\n")
+		c.lines.WriteString("local.get $svl-sc3\ni32.const 0\ni32.eq\nif\ni32.const 1\nlocal.set $svl-sc3\nend\n")
+		c.lines.WriteString("local.get $svl-sc3\nlocal.get $svl-sc1\ni32.add\ni32.const 4\ni32.add\ncall $alloc\nlocal.set $svl-sc4\n")
+		c.lines.WriteString("local.get $svl-sc4\nlocal.get $svl-sc3\nlocal.get $svl-sc1\ni32.add\ni32.store\n")
+		c.lines.WriteString("local.get $svl-sc4\ni32.const 4\ni32.add\nlocal.get $svl-sc1\ni32.add\nlocal.get $svl-sc3\ni32.const 1\ni32.sub\ni32.add\nlocal.set $svl-sc5\n")
+		c.lines.WriteString("local.get $svl-sc2\ni32.const 0\ni32.eq\nif\n")
+		c.lines.WriteString("local.get $svl-sc5\ni32.const 48\ni32.store8\n")
+		c.lines.WriteString("else\nblock $wdone\nloop $wloop\n")
+		c.lines.WriteString("local.get $svl-sc2\ni32.const 0\ni32.le_s\nbr_if $wdone\n")
+		c.lines.WriteString("local.get $svl-sc5\nlocal.get $svl-sc2\ni32.const 10\ni32.rem_u\ni32.const 48\ni32.add\ni32.store8\n")
+		c.lines.WriteString("local.get $svl-sc5\ni32.const 1\ni32.sub\nlocal.set $svl-sc5\n")
+		c.lines.WriteString("local.get $svl-sc2\ni32.const 10\ni32.div_u\nlocal.set $svl-sc2\n")
+		c.lines.WriteString("br $wloop\nend\nend\nend\n")
+		c.lines.WriteString("local.get $svl-sc1\nif\n")
+		c.lines.WriteString("local.get $svl-sc4\ni32.const 4\ni32.add\ni32.const 45\ni32.store8\n")
+		c.lines.WriteString("end\n")
+		c.lines.WriteString("local.get $svl-sc4\n")
 	default:
 		for _, a := range x.Args {
 			c.genExpr(a)
@@ -1934,7 +2003,7 @@ func collectExprHosts(e Expr, into map[string]bool) {
 
 func isHost(name string) bool {
 	switch name {
-	case "print", "print_int", "putc", "read_key", "clear", "malloc", "iterator_next", "await":
+	case "print", "print_int", "putc", "read_key", "clear", "malloc", "iterator_next", "await", "str_at", "str_len":
 		return true
 	}
 	return false
@@ -1952,7 +2021,7 @@ func bodyUsesHeap(b *Block) bool {
 		}
 		switch x := e.(type) {
 		case *CallExpr:
-			if x.Callee == "zeros" || x.Callee == "free" {
+			if x.Callee == "zeros" || x.Callee == "free" || x.Callee == "str_concat" || x.Callee == "str_int" {
 				found = true
 			}
 			for _, a := range x.Args {

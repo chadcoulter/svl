@@ -72,6 +72,14 @@ def main(argv):
     linker.define_func("env", "iterator_next", wasmtime.FuncType([i32], [i32]), lambda h: 0)
     linker.define_func("env", "await", wasmtime.FuncType([i32], [i32]), lambda x: x)
 
+    # String builtins: a string is an i32 pointer to [byte_len, utf8 bytes...].
+    # The host reads it from linear memory and decodes UTF-8 (codepoints).
+    def _str(p):
+        n = int.from_bytes(read_mem(p, 4), 'little')
+        return read_mem(p + 4, n).decode('utf-8')
+    linker.define_func("env", "str_len", wasmtime.FuncType([i32], [i32]), lambda p: len(_str(p)))
+    linker.define_func("env", "str_at", wasmtime.FuncType([i32, i32], [i32]), lambda p, i: ord(_str(p)[i]))
+
     instance = linker.instantiate(store, module)
     exports = instance.exports(store)
     names = [e.name for e in module.exports]

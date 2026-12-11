@@ -1,0 +1,85 @@
+// Gematria engine (SVL) — step 2: string input + profile -> STRING result.
+//
+// Same profiler core as gematria_profiler.svl, but the result is BUILDERED as a
+// string and RETURNED (capturable / library-style) instead of printed as an int.
+//   gematria_word(word, profile) -> string   e.g. "hello = 52"
+//
+// Uses str_concat / str_int (in-wasm, $alloc) and string params/returns.
+
+module gematria_engine {
+func profile_sum(word: string, profile: int) type int {
+  let total: int = 0
+  let i: int = 0
+  let n: int = str_len(word)
+  while i < n {
+    let c: int = str_at(word, i)
+    total += profile[c]
+    i += 1
+  }
+  return total
+}
+
+func english_profile() type int {
+  let p: int = zeros(128)
+  let i: int = 0
+  while i < 26 {
+    p[65 + i] = i + 1
+    p[97 + i] = i + 1
+    i += 1
+  }
+  return p
+}
+
+func greek_profile() type int {
+  let p: int = zeros(1000)
+  p[945] = 1
+  p[946] = 2
+  p[947] = 3
+  p[948] = 4
+  p[949] = 5
+  p[950] = 7
+  p[951] = 8
+  p[952] = 9
+  p[953] = 10
+  p[954] = 20
+  p[955] = 30
+  p[956] = 40
+  p[957] = 50
+  p[958] = 60
+  p[959] = 70
+  p[960] = 80
+  p[961] = 100
+  p[962] = 200
+  p[963] = 200
+  p[964] = 300
+  p[965] = 400
+  p[966] = 500
+  p[967] = 600
+  p[968] = 700
+  p[969] = 800
+  return p
+}
+
+// The engine: word (string) + profile (codepoint->value array) -> "word = value" (string).
+func gematria_word(word: string, profile: int) type string {
+  let v: int = profile_sum(word, profile)
+  return str_concat(str_concat(word, " = "), str_int(v))
+}
+
+func main() type void {
+  let ep: int = english_profile()
+  let gp: int = greek_profile()
+  // results are strings — capturable, not just printed ints
+  let a: string = gematria_word("hello", ep)
+  let b: string = gematria_word("cat", ep)
+  let c: string = gematria_word("αβγ", gp)
+  let d: string = gematria_word("σις", gp)
+  print(a); print("\n")
+  print(b); print("\n")
+  print(c); print("\n")
+  print(d); print("\n")
+  // the returned string is a real string: usable with the other builtins
+  print_int(str_len(a)); print("\n")                        // length of "hello = 52"
+  print(str_concat(str_concat(a, " / "), b)); print("\n")    // concatenate two results
+}
+}

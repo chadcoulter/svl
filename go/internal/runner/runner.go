@@ -5,6 +5,7 @@ package runner
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 
 	"github.com/bytecodealliance/wasmtime-go"
@@ -69,6 +70,61 @@ func RunWat(wat, entry string, stdin []byte) (*Result, error) {
 	linker.DefineFunc(store, "env", "malloc", func(n int32) int32 { return 1 << 20 })
 	linker.DefineFunc(store, "env", "iterator_next", func(h int32) int32 { return 0 })
 	linker.DefineFunc(store, "env", "await", func(x int32) int32 { return x })
+	// str_len(ptr) -> byte length; str_at(ptr, i) -> codepoint at UTF-8 index i.
+	linker.DefineFunc(store, "env", "str_len", func(ptr int32) int32 {
+		if mem == nil { return 0 }
+		data := mem.UnsafeData(store)
+		p := int(ptr)
+		if p < 0 || p+4 > len(data) { return 0 }
+		n := int(binary.LittleEndian.Uint32(data[p : p+4]))
+		start := p + 4
+		count := 0
+		for idx := start; idx < start+n; {
+			b := data[idx]
+			sz := 1
+			switch {
+			case b&0xE0 == 0xC0: sz = 2
+			case b&0xF0 == 0xE0: sz = 3
+			case b&0xF8 == 0xF0: sz = 4
+			}
+			idx += sz
+			count++
+		}
+		return int32(count)
+	})
+	linker.DefineFunc(store, "env", "str_at", func(ptr, i int32) int32 {
+		if mem == nil { return 0 }
+		data := mem.UnsafeData(store)
+		p := int(ptr)
+		if p < 0 || p+4 > len(data) { return 0 }
+		n := int(binary.LittleEndian.Uint32(data[p : p+4]))
+		start := p + 4
+		idx := start
+		for c := 0; c < int(i); c++ {
+			if idx >= start+n { return 0 }
+			b := data[idx]
+			sz := 1
+			switch {
+			case b&0xE0 == 0xC0: sz = 2
+			case b&0xF0 == 0xE0: sz = 3
+			case b&0xF8 == 0xF0: sz = 4
+			}
+			idx += sz
+		}
+		if idx >= start+n { return 0 }
+		b := data[idx]
+		switch {
+		case b < 0x80:
+			return int32(b)
+		case b&0xE0 == 0xC0 && idx+1 < start+n:
+			return int32(b&0x1F)<<6 | int32(data[idx+1]&0x3F)
+		case b&0xF0 == 0xE0 && idx+2 < start+n:
+			return int32(b&0x0F)<<12 | int32(data[idx+1]&0x3F)<<6 | int32(data[idx+2]&0x3F)
+		case b&0xF8 == 0xF0 && idx+3 < start+n:
+			return int32(b&0x07)<<18 | int32(data[idx+1]&0x3F)<<12 | int32(data[idx+2]&0x3F)<<6 | int32(data[idx+3]&0x3F)
+		}
+		return 0
+	})
 
 	inst, err := linker.Instantiate(store, mod)
 	if err != nil {

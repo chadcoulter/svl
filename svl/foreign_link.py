@@ -23,7 +23,7 @@ import wasmtime
 # The six builtin host imports.  Everything else under `env` must come from a foreign
 # module.  Keep in sync with `svl/repl.py::run_wat`.
 HOST_IMPORTS = frozenset({
-    "print", "print_int", "putc", "clear", "malloc", "iterator_next", "await",
+    "print", "print_int", "putc", "clear", "malloc", "iterator_next", "await", "str_at", "str_len",
 })
 
 
