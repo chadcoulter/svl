@@ -4,7 +4,7 @@
  * changes. The installer purges older caches, and clients.claim() makes the
  * new worker take over without a second tab being open.
  */
-const CACHE = 'qminsky-os-v70';
+const CACHE = 'qminsky-os-v71';
 
 const CORE = [
   './qminsky_os.html',
@@ -104,22 +104,28 @@ self.addEventListener('fetch', (event) => {
   const req = event.request;
   const url = new URL(req.url);
 
+  // Internal upstream hop from the worker itself; bypass this worker to
+  // avoid re-entering the handler.
+  if (req.headers.get('x-qminsky-internal') === '1') return;
+
   // Cache the tinybrowser hop frames (POST /api/hop) so a page visited once
   // can be reopened offline, including its subresources. Cache API is
   // GET/HEAD-only, so the frames live in IndexedDB.
   if (req.method === 'POST' && url.pathname === '/api/hop') {
     event.respondWith((async () => {
-            const bodyText = await req.text();
-            const key = await hopKey(bodyText);
-            const cached = await hopGet(key);
-            const init = {
-              method: 'POST',
-              headers: req.headers,
-              body: bodyText,
-              mode: 'cors',
-              credentials: 'same-origin',
-            };
+      let cached = null;
       try {
+        const bodyText = await req.text();
+        const key = await hopKey(bodyText);
+        cached = await hopGet(key);
+        const init = {
+          method: 'POST',
+          headers: new Headers(req.headers),
+          body: bodyText,
+          mode: 'cors',
+          credentials: 'same-origin',
+        };
+        init.headers.set('x-qminsky-internal', '1');
         const res = await fetch(url.href, init);
         if (res.ok) {
           const buf = await res.arrayBuffer();
@@ -133,7 +139,10 @@ self.addEventListener('fetch', (event) => {
             headers: { 'Content-Type': 'application/octet-stream' },
           });
         }
-        return Response.error();
+        return new Response(JSON.stringify({ error: String(err && err.message || err) }), {
+          status: 500,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
     })());
     return;
