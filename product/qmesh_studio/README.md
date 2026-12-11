@@ -156,7 +156,12 @@ studio and shares no code with it.
 - `site/qminsky_os.html` / `.js` / `.css` — the OS: terminal with a virtual
   filesystem (localStorage), file manager, editor, calculator, task manager,
   snake, a live QMinSky panel (qsim branch table + register trace), a
-  2-qubit QNN lab, and a `qnn` shell command that trains it asynchronously.
+  2-qubit QNN lab, a Seed app (deterministic four-branch derivation), and a
+  `qnn` shell command that trains the QNN asynchronously.
+- `site/qminsky_seed.wasm` — SHA-256 core plus the four-branch seed arithmetic,
+  built from `qminsky_seed.svl` (with `examples/sha256.svl`) by `build_seed.py`.
+  The app feeds UTF-8 bytes in through array handles and reads back 16 ints
+  (4 branches × intensity×1000, bit, θA, θB); no host string/array ABI leaks.
 - `site/qminsky_qsim_batch.wasm` — batched single-call qsim (up to 8 qubits,
   one call for all gates and marginals), built from
   `examples/qminsky_qsim_batch.svl`.
@@ -194,6 +199,16 @@ writing both rebuilds are byte-identical:
 ```
 qminsky_qsim_batch.wasm  sha256=93af7eccd2d7c8ca  2027B
 qminsky_grover256.wasm   sha256=eb92dd1b1b8fd012  2201B
+```
+
+Build/check the Seed kernel and run its differential test:
+
+```bash
+cd product/qmesh_studio
+python3 build_seed.py             # writes site/qminsky_seed.wasm
+python3 build_seed.py --check     # rebuild to memory, compare sha256
+node test_seed_core.js            # 11 cases vs Node crypto SHA-256
+python3 -m pytest tests/test_qminsky_seed_core.py -q   # from the svl/ root
 ```
 
 Serve and open it (must be HTTP, the wasm and fonts are fetched):
@@ -238,6 +253,15 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   k=4, val 73.3%, test 80.0%; `qnn train moons 3 60 0.08` → 16 restarts
   (6→16 at val 55.6%), k=1, val 55.6%, test 77.8%; `qnn train checker 3 60
   0.08 restarts 16` → fixed 16, best restart 9, val 77.8%, test 77.8%, k=1.
+- Seed app: launched from the start menu and from a desktop icon; auto-derives
+  the empty string on open, and `Derive`/Enter re-runs the exact input. Verified
+  in a real browser (780×437 headless) with no console/page errors: empty →
+  0.227/0/275°/92°, 0.152/0/39°/28°, 0.154/1/343°/281°, 0.153/1/260°/50°;
+  `scored_0892|1,2,3|4,5,6,7` → 0.164/1/330°/288°, 0.151/0/106°/279°,
+  0.253/0/172°/87°, 0.048/0/202°/275°; UTF-8 `π|α,β|γ,δ,ε,ζ` →
+  0.141/0/140°/345°, 0.098/0/317°/306°, 0.188/1/111°/220°, 0.009/0/333°/23°.
+  Close/reopen destroys the instance and reloads the wasm; the Node core test
+  covers 11 cases (empty, ASCII, UTF-8, newline/CR/tab, 200/1000 bytes).
 - `llm` shell commands: `llm train [file] [steps] [dModel] [layers]`,
   `llm sample [prompt] [n] [temperature]`, and `> /llm_report.txt` redirect.
   Verified in a real browser: `llm train demo 250 32 2` prints
