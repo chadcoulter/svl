@@ -28,6 +28,7 @@ import base64
 import http.client
 import json
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -44,9 +45,12 @@ except ImportError:  # pragma: no cover - HTTP mode still works without the brid
 HERE = Path(__file__).resolve().parent
 SITE = HERE / "site"
 
-# ---- /scan: stub nmap -> SVL core (prebuilt wasm) -> devices JSON ----------
-# The qmesh_os page has no sockets, so the host runs the stub nmap and the
-# precompiled SVL core (tools/nmap_core.wasm) and returns the devices array.
+# ---- /scan: real nmap -> SVL core (prebuilt wasm) -> devices JSON ----------
+# The qmesh_os page has no sockets, so the host runs nmap (dynamic, real
+# results) and feeds its text to the precompiled SVL core (tools/nmap_core.wasm)
+# to return the devices array.  If nmap isn't installed it falls back to the
+# stub (demo/fixed data) so the app still works; with nmap present the results
+# are real and target-specific.
 REPO_ROOT = HERE.parent.parent            # .../svl
 SCAN_TOOLS = REPO_ROOT / "tools"
 SCAN_SVL = SCAN_TOOLS / "nmap_core.svl"
@@ -349,6 +353,34 @@ def _start_ssh_bridge() -> None:
 class ProxyHandler(SimpleHTTPRequestHandler):
     """Static files for the site, plus /proxy?url=<absolute http(s) url>."""
 
+    def _scan_text(self, targets, ports):
+        """Run real nmap (dynamic results); fall back to the stub only if nmap is absent."""
+        nmap = shutil.which("nmap")
+        if nmap:
+            try:
+                r = subprocess.run(
+                    [nmap, "-Pn", "-sT", "-p", ports, "--host-timeout", "20s", "-T4", targets],
+                    capture_output=True, timeout=40)
+                if r.returncode == 0 and r.stdout.strip():
+                    return r.stdout.decode("utf-8", "replace")
+                self.send_error(500, "nmap scan produced no output")
+                return None
+            except subprocess.TimeoutExpired:
+                self.send_error(504, "nmap scan timed out")
+                return None
+            except Exception as e:  # noqa: BLE001
+                self.send_error(500, f"nmap failed: {e}")
+                return None
+        # No nmap installed -> stub (demo/fixed data) so the app still works.
+        try:
+            stub = subprocess.run(
+                [sys.executable, str(STUB_NMAP), targets, "--ports", ports],
+                capture_output=True, timeout=30, check=True)
+            return stub.stdout.decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            self.send_error(500, f"stub nmap failed: {e}")
+            return None
+
     def _scan_get(self):
         qs = parse_qs(urlsplit(self.path).query)
         targets = (qs.get("targets") or [""])[0]
@@ -356,13 +388,10 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         if not targets:
             self.send_error(400, "missing targets parameter")
             return
-        try:
-            stub = subprocess.run(
-                [sys.executable, str(STUB_NMAP), targets, "--ports", ports],
-                capture_output=True, timeout=30, check=True)
-            nmap_text = stub.stdout.decode("utf-8", "replace")
-        except Exception as e:  # noqa: BLE001
-            self.send_error(500, f"stub nmap failed: {e}")
+        if not ports.strip():
+            ports = "22,80,443"
+        nmap_text = self._scan_text(targets, ports)
+        if nmap_text is None:
             return
         try:
             body = _scan_json(nmap_text)
