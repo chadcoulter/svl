@@ -367,6 +367,28 @@ a { color: var(--cyan); }
   background: var(--panel);
   overflow: hidden;
 }
+.resize-handle {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  z-index: 4;
+  cursor: nwse-resize;
+  touch-action: none;
+}
+.resize-handle::before {
+  content: "";
+  position: absolute;
+  right: 3px;
+  bottom: 3px;
+  width: 6px;
+  height: 6px;
+  border-right: 2px solid var(--dim);
+  border-bottom: 2px solid var(--dim);
+  opacity: 0.55;
+}
+.window.focused .resize-handle::before { border-color: var(--cyan); opacity: 0.9; }
 .window-body::-webkit-scrollbar, .scroll-area::-webkit-scrollbar { width: 8px; height: 8px; }
 .window-body::-webkit-scrollbar-thumb, .scroll-area::-webkit-scrollbar-thumb { background: #1b3340; border-radius: 999px; border: 2px solid var(--panel); }
 .window-body::-webkit-scrollbar-track, .scroll-area::-webkit-scrollbar-track { background: transparent; }

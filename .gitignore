@@ -8,5 +8,4 @@ __pycache__/
 test_pgo/
 test_pgo_spike/
 test_rl_model.json
-*.wasm
 *.wat

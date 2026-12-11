@@ -4,15 +4,19 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0f14" />
   <title>QMinSky OS — browser OS powered by the qsim and qminsky</title>
   <meta
     name="description"
     content="A browser operating system whose scheduler is evaluated by a batched SVL qsim and whose control plane is the qminsky register machine. Includes a terminal, filesystem, apps, a Grover qgrep, and a 2-qubit quantum neural net lab."
   />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="icon-192.png" sizes="192x192" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
   <link rel="stylesheet" href="qminsky_os.css" />
 </head>
 <body>
-  <div id="boot" class="boot">
+  <div id="boot" class="boot" role="dialog" aria-label="QMinSky boot">
     <div class="boot-card">
       <div class="boot-logo" aria-hidden="true">
         <svg viewBox="0 0 64 64">
@@ -32,8 +36,8 @@
     </div>
   </div>
 
-  <div id="desktop" class="desktop" hidden>
-    <header class="topbar">
+  <div id="desktop" class="desktop" role="main" aria-label="QMinSky desktop" hidden>
+    <div class="topbar">
       <div class="tb-left">
         <button id="startBtn" class="startbtn" type="button" aria-expanded="false" aria-controls="startMenu">
           <span class="start-dot"></span>
@@ -47,13 +51,13 @@
         <button id="qsimBtn" class="tb-btn" type="button">QMinSky</button>
         <button id="taskBtn" class="tb-btn" type="button">Tasks</button>
       </div>
-    </header>
+    </div>
 
-    <div id="desktopIcons" class="desktop-icons" aria-label="Desktop applications"></div>
+    <div id="desktopIcons" class="desktop-icons" role="group" tabindex="0" aria-label="Desktop applications"></div>
 
-    <div id="windowsLayer" class="windows-layer"></div>
+    <div id="windowsLayer" class="windows-layer" aria-label="Windows"></div>
 
-    <div id="startMenu" class="start-menu" hidden>
+    <div id="startMenu" class="start-menu" role="dialog" aria-label="Start menu" hidden>
       <div class="start-head">
         <div class="start-title">QMinSky OS</div>
         <div class="start-sub">processes · qsim · qminsky</div>
@@ -65,13 +69,13 @@
       </div>
     </div>
 
-    <footer class="taskbar">
+    <div class="taskbar">
       <div id="taskbarApps" class="taskbar-apps"></div>
       <div class="taskbar-right">
         <span class="taskbar-qsim">qsim <b id="taskQsim">—</b></span>
         <span id="taskClock" class="task-clock">--:--</span>
       </div>
-    </footer>
+    </div>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -81,8 +85,8 @@
   <script src="llm_core.js?v=7" defer></script>
   <script src="svl_fetch.js?v=2" defer></script>
   <script src="svl_browser.js?v=1" defer></script>
-  <script src="qminsky_os.js?v=25" defer></script>
-  <script src="tinybrowser/client.js?v=1" defer></script>
+  <script src="qminsky_os.js?v=68" defer></script>
+  <script src="tinybrowser/client.js?v=7" defer></script>
   <!-- agent_brain.js disabled per request (re-enable by restoring the script tag) -->
   <script src="vault_app.js?v=18" defer></script>
 </body>

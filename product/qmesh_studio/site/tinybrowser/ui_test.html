@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>UI Test</title>
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; margin: 24px; color: #111; background: #fff; }
+  a { display: inline-block; margin: 12px 0; padding: 8px 14px; background: #e8f0fe;
+      border: 1px solid #8ab4f8; border-radius: 6px; color: #0b57d0;
+      text-decoration: none; font-weight: 600; }
+  input, button { font: inherit; padding: 8px 10px; margin: 6px 6px 0 0;
+      border: 1px solid #ccc; border-radius: 6px; }
+  button { cursor: pointer; }
+  #spacer { height: 1800px; margin-top: 24px;
+      background: linear-gradient(#fff, #e8f0fe); }
+</style>
+</head>
+<body>
+  <h1>UI Test</h1>
+  <p>This paragraph proves the engine rendered CSS and text.</p>
+  <a id="go" href="/tinybrowser/ui_page2.html">Go to page 2</a>
+  <form>
+    <label for="name">Name</label>
+    <input id="name" name="name" placeholder="Type here">
+    <button id="submit" type="button">Submit</button>
+  </form>
+  <p id="out"></p>
+  <div id="spacer">Long content for scrolling.</div>
+  <script>
+    document.getElementById('submit').addEventListener('click', () => {
+      document.getElementById('out').textContent =
+        'Hello ' + (document.getElementById('name').value || 'world');
+    });
+  </script>
+</body>
+</html>

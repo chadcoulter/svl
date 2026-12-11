@@ -575,8 +575,91 @@ calc / editor <path> / snake / files / tasks / qminsky / terminal
 
 function fsClone(x) { return JSON.parse(JSON.stringify(x)); }
 
+function backupPayload() {
+  return { format: 'qminsky-backup-v1', savedAt: new Date().toISOString(), fs: fsClone(OS.fs) };
+}
+
+function exportFS(filename = 'qminsky_backup.json') {
+  try {
+    const blob = new Blob([JSON.stringify(backupPayload(), null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    return true;
+  } catch (e) {
+    console.warn('qminsky: backup export failed', e);
+    return false;
+  }
+}
+
+function validateFSObject(obj) {
+  if (!obj || typeof obj !== 'object') throw new Error('backup is not an object');
+  if (!obj.files || typeof obj.files !== 'object' || Array.isArray(obj.files)) throw new Error('backup missing files map');
+  if (!obj.dirs || !Array.isArray(obj.dirs)) throw new Error('backup missing dirs array');
+  for (const [p, meta] of Object.entries(obj.files)) {
+    if (typeof p !== 'string' || !p.startsWith('/')) throw new Error('backup has invalid path: ' + p);
+    if (!meta || typeof meta.content !== 'string') throw new Error('backup has invalid file content: ' + p);
+  }
+  for (const d of obj.dirs) {
+    if (typeof d !== 'string' || !d.startsWith('/')) throw new Error('backup has invalid directory: ' + d);
+  }
+  return true;
+}
+
+function importFSObject(obj) {
+  const fsObj = obj && obj.fs && obj.fs.files ? obj.fs : obj;
+  validateFSObject(fsObj);
+  const old = OS.fs;
+  OS.fs = sanitizeFS(fsObj);
+  if (!saveFS()) {
+    OS.fs = old;
+    throw new Error('filesystem save failed: quota exceeded or storage unavailable');
+  }
+  notifyFSListeners();
+  return true;
+}
+
+function pickBackupFile() {
+  return new Promise((resolve) => {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'application/json,.json';
+    input.onchange = () => resolve(input.files && input.files[0] ? input.files[0] : null);
+    input.oncancel = () => resolve(null);
+    document.body.appendChild(input);
+    input.click();
+    input.remove();
+  });
+}
+
+function sanitizeFS(fs) {
+  const src = fs && typeof fs === 'object' ? fs : {};
+  const out = { files: {}, dirs: ['/'], nextId: Number(src.nextId) || 1, rev: Number(src.rev) || 0 };
+  const addDir = (d) => {
+    const p = normalizePath(d, '/');
+    const parts = p.split('/').filter(Boolean);
+    let cur = '';
+    for (const part of parts) {
+      cur = cur ? cur + '/' + part : '/' + part;
+      if (!out.dirs.includes(cur)) out.dirs.push(cur);
+    }
+  };
+  for (const d of Array.isArray(src.dirs) ? src.dirs : []) addDir(d);
+  for (const raw of Object.keys(src.files || {})) {
+    const p = normalizePath(raw, '/');
+    out.files[p] = src.files[raw];
+    addDir(p.slice(0, p.lastIndexOf('/')) || '/');
+  }
+  return out;
+}
+
 function defaultFS() {
-  return { files: fsClone(DEMO_FILES), dirs: ['/', '/notes', '/projects', '/projects/qos', '/docs'], nextId: 1 };
+  return sanitizeFS({ files: DEMO_FILES, dirs: ['/notes', '/projects', '/projects/qos', '/docs'], nextId: 1, rev: 0 });
 }
 
 function loadFS() {
@@ -584,7 +667,10 @@ function loadFS() {
     const raw = localStorage.getItem(FS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw);
-      if (parsed && parsed.files && parsed.dirs) return parsed;
+      if (parsed && parsed.files && parsed.dirs) {
+        parsed.rev = Number(parsed.rev) || 0;
+        return sanitizeFS(parsed);
+      }
     }
   } catch (e) {
     console.warn('qminsky: could not load filesystem', e);
@@ -592,11 +678,61 @@ function loadFS() {
   return defaultFS();
 }
 
+let fsLastError = null;
+let fsChannel = null;
+
+function initFSSync() {
+  if ('BroadcastChannel' in window) {
+    try {
+      fsChannel = new BroadcastChannel('qminsky_fs_v1');
+      fsChannel.onmessage = (event) => {
+        const data = event.data;
+        if (!data || data.type !== 'fs-sync') return;
+        const rev = Number(data.rev || 0);
+        if (rev <= (OS.fs.rev || 0)) return;
+        try {
+          OS.fs = sanitizeFS(data.fs);
+          notifyFSListeners();
+        } catch (e) {
+          console.warn('qminsky: cross-tab filesystem message invalid', e);
+        }
+      };
+    } catch (e) {
+      console.warn('qminsky: broadcast channel unavailable', e);
+      fsChannel = null;
+    }
+  }
+  window.addEventListener('storage', (event) => {
+    if (event.key !== FS_KEY || !event.newValue) return;
+    try {
+      const parsed = JSON.parse(event.newValue);
+      if (parsed && parsed.files && parsed.dirs && (Number(parsed.rev) || 0) > (OS.fs.rev || 0)) {
+        OS.fs = sanitizeFS(parsed);
+        notifyFSListeners();
+      }
+    } catch (e) {
+      console.warn('qminsky: cross-tab filesystem payload invalid', e);
+    }
+  });
+}
+
 function saveFS() {
+  const prevRev = OS.fs.rev || 0;
   try {
+    OS.fs.rev = prevRev + 1;
     localStorage.setItem(FS_KEY, JSON.stringify(OS.fs));
+    if (fsChannel) {
+      try {
+        fsChannel.postMessage({ type: 'fs-sync', rev: OS.fs.rev, fs: fsClone(OS.fs) });
+      } catch (e) {
+        console.warn('qminsky: cross-tab filesystem broadcast failed', e);
+      }
+    }
+    fsLastError = null;
     return true;
   } catch (e) {
+    OS.fs.rev = prevRev;
+    fsLastError = e;
     console.warn('qminsky: could not save filesystem', e);
     return false;
   }
@@ -662,26 +798,51 @@ function readFile(path) {
   return meta ? String(meta.content || '') : null;
 }
 
+function ensureDirNoSave(p) {
+  p = normalizePath(p, '/');
+  const parts = p.split('/').filter(Boolean);
+  let cur = '';
+  for (const part of parts) {
+    cur = cur ? cur + '/' + part : '/' + part;
+    if (!OS.fs.dirs.includes(cur)) OS.fs.dirs.push(cur);
+  }
+}
+
+function writeFileRaw(path, content, append = false) {
+  const p = normalizePath(path, '/');
+  const old = OS.fs.files[p];
+  const oldDirs = OS.fs.dirs.slice();
+  const oldRev = OS.fs.rev || 0;
+  const text = append ? String(old ? old.content : '') + String(content) : String(content);
+  OS.fs.files[p] = { content: text, updated: Date.now() };
+  ensureDirNoSave(p.slice(0, p.lastIndexOf('/')) || '/');
+  if (!saveFS()) {
+    if (old) OS.fs.files[p] = old; else delete OS.fs.files[p];
+    OS.fs.dirs = oldDirs;
+    OS.fs.rev = oldRev;
+    const e = new Error('filesystem save failed: quota exceeded or storage unavailable');
+    e.code = 'ENOSPC';
+    throw e;
+  }
+  notifyFSListeners();
+  return text;
+}
+
+function recordVersion(p, content) {
+  try {
+    ensureDirNoSave('/.versions');
+    const name = Date.now() + '__' + p.replace(/^\/+/, '').replace(/\//g, '__');
+    writeFileRaw('/.versions/' + name, content);
+  } catch (e) {
+    console.warn('qminsky: version snapshot failed', e);
+  }
+}
+
 function writeFile(path, content, append = false) {
   const p = normalizePath(path, '/');
   const old = OS.fs.files[p];
-  const text = append ? String(old ? old.content : '') + String(content) : String(content);
-  OS.fs.files[p] = { content: text, updated: Date.now() };
-  if (p !== '/' && !OS.fs.dirs.includes('/')) OS.fs.dirs.push('/');
-  if (!isParentDir(p)) {
-    const parent = p.slice(0, p.lastIndexOf('/')) || '/';
-    if (!OS.fs.dirs.includes(parent)) {
-      let cur = parent;
-      while (cur && cur !== '/') {
-        if (!OS.fs.dirs.includes(cur)) OS.fs.dirs.push(cur);
-        cur = cur.slice(0, cur.lastIndexOf('/')) || '/';
-      }
-      if (!OS.fs.dirs.includes('/')) OS.fs.dirs.push('/');
-    }
-  }
-  saveFS();
-  notifyFSListeners();
-  return text;
+  if (old && !append) recordVersion(p, old.content);
+  return writeFileRaw(p, content, append);
 }
 
 function isParentDir(p) {
@@ -697,8 +858,14 @@ function mkdir(path) {
   const parent = p.slice(0, p.lastIndexOf('/')) || '/';
   if (!OS.fs.dirs.includes(parent)) return false;
   if (OS.fs.dirs.includes(p) || OS.fs.files[p]) return false;
+  const oldDirs = OS.fs.dirs.slice();
+  const oldRev = OS.fs.rev || 0;
   OS.fs.dirs.push(p);
-  saveFS();
+  if (!saveFS()) {
+    OS.fs.dirs = oldDirs;
+    OS.fs.rev = oldRev;
+    return false;
+  }
   notifyFSListeners();
   return true;
 }
@@ -706,13 +873,61 @@ function mkdir(path) {
 function removePath(path) {
   const p = normalizePath(path, '/');
   if (p === '/') return false;
-  const prefix = p + '/';
   const hadFile = Object.prototype.hasOwnProperty.call(OS.fs.files, p);
   const hadDir = OS.fs.dirs.includes(p);
   if (!hadFile && !hadDir) return false;
+  const oldFiles = fsClone(OS.fs.files);
+  const oldDirs = OS.fs.dirs.slice();
+  const oldRev = OS.fs.rev || 0;
+  const ts = Date.now();
+  const prefix = '/.trash/' + ts + '__';
+  ensureDirNoSave('/.trash');
+  const files = Object.keys(OS.fs.files).filter((f) => f === p || f.startsWith(p + '/'));
+  const dirs = OS.fs.dirs.filter((d) => d === p || d.startsWith(p + '/'));
+  for (const d of dirs) {
+    const rel = d === p ? '' : d.slice(p.length + 1);
+    const td = prefix + (rel ? rel.replace(/\//g, '__') : 'root');
+    if (!OS.fs.dirs.includes(td)) OS.fs.dirs.push(td);
+  }
+  for (const f of files) {
+    const rel = f === p ? '' : f.slice(p.length + 1);
+    const tf = prefix + (rel ? rel.replace(/\//g, '__') : 'root');
+    OS.fs.files[tf] = {
+      content: OS.fs.files[f].content,
+      updated: OS.fs.files[f].updated || Date.now(),
+      orig: f,
+    };
+  }
+  for (const f of files) delete OS.fs.files[f];
+  OS.fs.dirs = OS.fs.dirs.filter((d) => d !== p && !d.startsWith(p + '/'));
+  if (!saveFS()) {
+    OS.fs.files = oldFiles;
+    OS.fs.dirs = oldDirs;
+    OS.fs.rev = oldRev;
+    return false;
+  }
+  notifyFSListeners();
+  return true;
+}
+
+function purgePath(path) {
+  const p = normalizePath(path, '/');
+  if (p === '/') return false;
+  const hadFile = Object.prototype.hasOwnProperty.call(OS.fs.files, p);
+  const hadDir = OS.fs.dirs.includes(p);
+  if (!hadFile && !hadDir) return false;
+  const oldFiles = fsClone(OS.fs.files);
+  const oldDirs = OS.fs.dirs.slice();
+  const oldRev = OS.fs.rev || 0;
+  const prefix = p + '/';
   for (const f of Object.keys(OS.fs.files)) if (f === p || f.startsWith(prefix)) delete OS.fs.files[f];
   OS.fs.dirs = OS.fs.dirs.filter((d) => d !== p && !d.startsWith(prefix));
-  saveFS();
+  if (!saveFS()) {
+    OS.fs.files = oldFiles;
+    OS.fs.dirs = oldDirs;
+    OS.fs.rev = oldRev;
+    return false;
+  }
   notifyFSListeners();
   return true;
 }
@@ -720,11 +935,51 @@ function removePath(path) {
 function copyPath(src, dst) {
   const s = normalizePath(src, '/');
   const d = normalizePath(dst, '/');
+  if (OS.fs.files[d] || OS.fs.dirs.includes(d)) return false;
+  const oldFiles = fsClone(OS.fs.files);
+  const oldDirs = OS.fs.dirs.slice();
+  const oldRev = OS.fs.rev || 0;
+
+  if (OS.fs.dirs.includes(s)) {
+    const prefix = s + '/';
+    const fileCopies = Object.keys(OS.fs.files)
+      .filter((f) => f.startsWith(prefix))
+      .map((f) => [f, d.replace(/\/+$/, '') + f.slice(s.length)]);
+    const dirCopies = OS.fs.dirs
+      .filter((d0) => d0 !== s && d0.startsWith(prefix))
+      .map((d0) => [d0, d.replace(/\/+$/, '') + d0.slice(s.length)]);
+    for (const [, nd] of [...fileCopies, ...dirCopies]) {
+      if (OS.fs.files[nd] || OS.fs.dirs.includes(nd)) return false;
+    }
+    if (OS.fs.files[d] || OS.fs.dirs.includes(d)) return false;
+    if (!OS.fs.dirs.includes(d)) OS.fs.dirs.push(d);
+    for (const [d0, nd] of dirCopies) {
+      if (!OS.fs.dirs.includes(nd)) OS.fs.dirs.push(nd);
+    }
+    for (const [f, nd] of fileCopies) {
+      OS.fs.files[nd] = { content: OS.fs.files[f].content, updated: OS.fs.files[f].updated || Date.now() };
+    }
+    ensureDirNoSave(d.slice(0, d.lastIndexOf('/')) || '/');
+    if (!saveFS()) {
+      OS.fs.files = oldFiles;
+      OS.fs.dirs = oldDirs;
+      OS.fs.rev = oldRev;
+      return false;
+    }
+    notifyFSListeners();
+    return true;
+  }
+
   const meta = OS.fs.files[s];
   if (!meta) return false;
-  if (OS.fs.files[d] || OS.fs.dirs.includes(d)) return false;
   OS.fs.files[d] = { content: meta.content, updated: meta.updated || Date.now() };
-  saveFS();
+  ensureDirNoSave(d.slice(0, d.lastIndexOf('/')) || '/');
+  if (!saveFS()) {
+    OS.fs.files = oldFiles;
+    OS.fs.dirs = oldDirs;
+    OS.fs.rev = oldRev;
+    return false;
+  }
   notifyFSListeners();
   return true;
 }
@@ -733,27 +988,53 @@ function movePath(src, dst) {
   const s = normalizePath(src, '/');
   const d = normalizePath(dst, '/');
   if (s === d) return true;
+  const oldFiles = fsClone(OS.fs.files);
+  const oldDirs = OS.fs.dirs.slice();
+  const oldRev = OS.fs.rev || 0;
   const meta = OS.fs.files[s];
   if (meta) {
     if (OS.fs.files[d] || OS.fs.dirs.includes(d)) return false;
     OS.fs.files[d] = meta;
     delete OS.fs.files[s];
-    saveFS();
+    ensureDirNoSave(d.slice(0, d.lastIndexOf('/')) || '/');
+    if (!saveFS()) {
+      OS.fs.files = oldFiles;
+      OS.fs.dirs = oldDirs;
+      OS.fs.rev = oldRev;
+      return false;
+    }
     notifyFSListeners();
     return true;
   }
   if (OS.fs.dirs.includes(s)) {
     const prefix = s + '/';
-    for (const d0 of OS.fs.dirs) {
-      if (d0 === s) continue;
-      if (d0.startsWith(prefix)) {
-        const rel = d0.slice(s.length);
-        const nd = d.replace(/\/+$/, '') + rel;
-        if (!OS.fs.dirs.includes(nd)) OS.fs.dirs.push(nd);
-      }
+    const fileMoves = Object.keys(OS.fs.files)
+      .filter((f) => f.startsWith(prefix))
+      .map((f) => [f, d.replace(/\/+$/, '') + f.slice(s.length)]);
+    const dirMoves = OS.fs.dirs
+      .filter((d0) => d0 !== s && d0.startsWith(prefix))
+      .map((d0) => [d0, d.replace(/\/+$/, '') + d0.slice(s.length)]);
+    for (const [, nd] of [...fileMoves, ...dirMoves]) {
+      if (OS.fs.files[nd] || OS.fs.dirs.includes(nd)) return false;
+    }
+    if (OS.fs.files[d] || OS.fs.dirs.includes(d)) return false;
+    if (d.startsWith(s + '/')) return false;
+    if (d !== '/' && !OS.fs.dirs.includes(d)) OS.fs.dirs.push(d);
+    for (const [f, nd] of fileMoves) {
+      OS.fs.files[nd] = OS.fs.files[f];
+      delete OS.fs.files[f];
+    }
+    for (const [d0, nd] of dirMoves) {
+      if (!OS.fs.dirs.includes(nd)) OS.fs.dirs.push(nd);
     }
     OS.fs.dirs = OS.fs.dirs.filter((d0) => d0 !== s && !d0.startsWith(prefix));
-    saveFS();
+    ensureDirNoSave(d.slice(0, d.lastIndexOf('/')) || '/');
+    if (!saveFS()) {
+      OS.fs.files = oldFiles;
+      OS.fs.dirs = oldDirs;
+      OS.fs.rev = oldRev;
+      return false;
+    }
     notifyFSListeners();
     return true;
   }
@@ -849,7 +1130,7 @@ function renderTaskbar() {
     .map((w) => {
       const active = focusedWin === w && !w.minimized;
       const mini = w.minimized ? ' minimized' : '';
-      return `<button class="task-app${active ? ' active' : ''}${w.app.kind === 'shell' ? '' : ' other'}${mini}" data-win="${w.id}" title="${esc(w.app.label || w.app.name)}">
+      return `<button class="task-app${active ? ' active' : ''}${w.app.kind === 'shell' ? '' : ' other'}${mini}" data-win="${w.id}" title="${esc(w.app.label || w.app.name)}" aria-label="${esc(w.app.label || w.app.name)}">
         <span class="ta-dot"></span><span>${esc(w.app.label || w.app.name)}</span>
       </button>`;
     })
@@ -890,6 +1171,112 @@ function removeWindow(win) {
   if (OS.qminskyApp === win.app) OS.qminskyApp = null;
   if (OS.sysinfoApp === win.app) OS.sysinfoApp = null;
   renderTaskbar();
+  saveWorkspace();
+}
+
+const WORKSPACE_KEY = 'qminsky_workspace_v1';
+
+function snapshotWorkspace() {
+  return OS.windows.map((w) => {
+    const r = w.el.getBoundingClientRect();
+    return {
+      name: w.app.name,
+      left: Math.round(r.left),
+      top: Math.round(r.top),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      maximized: !!w.maximized,
+      minimized: !!w.minimized,
+    };
+  });
+}
+
+function saveWorkspace() {
+  try {
+    localStorage.setItem(WORKSPACE_KEY, JSON.stringify({ savedAt: Date.now(), windows: snapshotWorkspace() }));
+  } catch (e) {
+    console.warn('qminsky: workspace save failed', e);
+  }
+}
+
+function restoreWorkspace() {
+  let data = null;
+  try {
+    data = JSON.parse(localStorage.getItem(WORKSPACE_KEY) || 'null');
+  } catch (e) {
+    return;
+  }
+  if (!data || !Array.isArray(data.windows) || !data.windows.length) return;
+  const shellWs = data.windows.find((w) => w.name === 'shell');
+  if (shellWs && OS.shells[0] && OS.shells[0].win) {
+    const w = OS.shells[0].win;
+    if (shellWs.maximized) w.toggleMaximize();
+    else w.place({ left: shellWs.left, top: shellWs.top, width: shellWs.width, height: shellWs.height });
+  }
+  for (const ws of data.windows) {
+    if (ws.name === 'shell') continue;
+    if (OS.windows.some((w) => w.app && w.app.name === ws.name && !w.minimized)) continue;
+    try {
+      launch(ws.name, { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true });
+    } catch (e) {
+      console.warn('qminsky: workspace restore failed for', ws.name, e);
+    }
+  }
+}
+
+function tileWindow(dir) {
+  const w = focusedWin;
+  if (!w || w.minimized) return false;
+  if (w.maximized) w.toggleMaximize();
+  const layerW = windowsLayer.clientWidth;
+  const layerH = Math.max(200, windowsLayer.clientHeight - 96);
+  const maxW = Math.max(280, layerW - 24);
+  const narrow = maxW < 720;
+  if (dir === 'left' || dir === 'right') {
+    if (narrow) {
+      const halfH = Math.max(200, Math.floor((layerH - 8) / 2));
+      w.el.style.width = `${maxW}px`;
+      w.el.style.height = `${halfH}px`;
+      w.el.style.left = '12px';
+      w.el.style.top = dir === 'left' ? '12px' : `${12 + halfH + 8}px`;
+    } else {
+      const halfW = Math.floor((maxW - 8) / 2);
+      w.el.style.width = `${halfW}px`;
+      w.el.style.height = `${layerH}px`;
+      w.el.style.left = dir === 'left' ? '12px' : `${12 + halfW + 8}px`;
+      w.el.style.top = '12px';
+    }
+  } else {
+    const halfH = Math.max(200, Math.floor((layerH - 8) / 2));
+    w.el.style.width = `${maxW}px`;
+    w.el.style.height = `${halfH}px`;
+    w.el.style.left = '12px';
+    w.el.style.top = dir === 'top' ? '12px' : `${12 + halfH + 8}px`;
+  }
+  w.maximized = false;
+  w.prevRect = null;
+  focusWindow(w);
+  saveWorkspace();
+  return true;
+}
+
+function installGlobalShortcuts() {
+  window.addEventListener('keydown', (e) => {
+    const t = e.target;
+    const typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+    const mod = e.ctrlKey || e.metaKey;
+    if (!mod) return;
+    const key = e.key.toLowerCase();
+    if (typing) return;
+    if (key === 'arrowleft') { e.preventDefault(); tileWindow('left'); }
+    else if (key === 'arrowright') { e.preventDefault(); tileWindow('right'); }
+    else if (key === 'arrowup') { e.preventDefault(); tileWindow('top'); }
+    else if (key === 'arrowdown') { e.preventDefault(); tileWindow('bottom'); }
+    else if (key === 'w') { e.preventDefault(); if (focusedWin) closeWindow(focusedWin); }
+    else if (key === 'm') { e.preventDefault(); if (focusedWin) minimizeWindow(focusedWin); }
+    else if (key === 'n' || key === '`') { e.preventDefault(); launch('terminal'); }
+    else if (key === 'q') { e.preventDefault(); launch('qminsky'); }
+  });
 }
 
 function terminateProcess(pid, opts = {}) {
@@ -934,12 +1321,13 @@ class Window {
     this.el = document.createElement('div');
     this.el.className = 'window';
     this.el.dataset.win = String(this.id);
+    this.el.setAttribute('aria-label', `${app.label || app.name} window`);
     this.el.innerHTML = `
       <div class="titlebar">
         <div class="win-dots">
-          <button class="win-dot min" type="button" title="Minimize">_</button>
-          <button class="win-dot max" type="button" title="Maximize">▢</button>
-          <button class="win-dot close" type="button" title="Close">×</button>
+          <button class="win-dot min" type="button" title="Minimize" aria-label="Minimize window">_</button>
+          <button class="win-dot max" type="button" title="Maximize" aria-label="Maximize or restore window">▢</button>
+          <button class="win-dot close" type="button" title="Close" aria-label="Close window">×</button>
         </div>
         <div class="win-title"><span style="color:var(--cyan);margin-right:6px">${esc(app.icon || '▪')}</span>${esc(app.label || app.name)}</div>
       </div>
@@ -947,8 +1335,17 @@ class Window {
     `;
     this.body = this.el.querySelector('.window-body');
     this.titlebar = this.el.querySelector('.titlebar');
+    const handle = document.createElement('div');
+    handle.className = 'resize-handle';
+    handle.title = 'Resize window';
+    handle.setAttribute('aria-label', 'Resize window');
+    handle.setAttribute('role', 'separator');
+    handle.setAttribute('aria-orientation', 'vertical');
+    this.el.appendChild(handle);
+    this.resizeHandle = handle;
     this.makeControls();
     this.makeDraggable();
+    this.makeResizable();
     this.el.addEventListener('pointerdown', () => focusWindow(this), true);
   }
   makeControls() {
@@ -984,6 +1381,7 @@ class Window {
       this.maximized = true;
     }
     focusWindow(this);
+    saveWorkspace();
   }
   makeDraggable() {
     let drag = null;
@@ -994,6 +1392,9 @@ class Window {
       drag = { x: e.clientX, y: e.clientY, left: r.left, top: r.top };
       this.titlebar.setPointerCapture(e.pointerId);
       focusWindow(this);
+    });
+    this.titlebar.addEventListener('dblclick', (e) => {
+      if (!e.target.closest('button')) this.toggleMaximize();
     });
     this.titlebar.addEventListener('pointermove', (e) => {
       if (!drag) return;
@@ -1010,9 +1411,43 @@ class Window {
       if (!drag) return;
       drag = null;
       try { this.titlebar.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      saveWorkspace();
     };
     this.titlebar.addEventListener('pointerup', end);
     this.titlebar.addEventListener('pointercancel', end);
+  }
+  makeResizable() {
+    const handle = this.resizeHandle;
+    let drag = null;
+    const start = (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
+      const r = this.el.getBoundingClientRect();
+      drag = { x: e.clientX, y: e.clientY, w: r.width, h: r.height, left: r.left, top: r.top };
+      try { handle.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      e.preventDefault();
+      focusWindow(this);
+    };
+    const move = (e) => {
+      if (!drag) return;
+      const w = clamp(drag.w + e.clientX - drag.x, 260, windowsLayer.clientWidth - 8);
+      const h = clamp(drag.h + e.clientY - drag.y, 180, windowsLayer.clientHeight - 96);
+      const left = clamp(drag.left, 8, windowsLayer.clientWidth - w - 8);
+      const top = clamp(drag.top, 48, windowsLayer.clientHeight - h - 48);
+      this.el.style.width = `${w}px`;
+      this.el.style.height = `${h}px`;
+      this.el.style.left = `${left}px`;
+      this.el.style.top = `${top}px`;
+    };
+    const end = (e) => {
+      if (!drag) return;
+      drag = null;
+      try { handle.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      saveWorkspace();
+    };
+    handle.addEventListener('pointerdown', start);
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', end);
+    handle.addEventListener('pointercancel', end);
   }
   place(opts = {}) {
     const w = clamp(opts.width || this.app.defaultWidth || 720, 320, windowsLayer.clientWidth - 24);
@@ -1034,6 +1469,25 @@ class Window {
     return this;
   }
 }
+
+function layoutWindows() {
+  if (typeof OS === 'undefined' || !OS.windows || !windowsLayer) return;
+  const w = windowsLayer.clientWidth;
+  const h = windowsLayer.clientHeight;
+  if (w <= 0 || h <= 0) return;
+  OS.windows.forEach((win) => {
+    if (!win.el || win.el.classList.contains('minimized')) return;
+    const curW = parseFloat(win.el.style.width) || win.app.defaultWidth || 720;
+    const curH = parseFloat(win.el.style.height) || win.app.defaultHeight || 480;
+    const nw = clamp(curW, 260, w - 24);
+    const nh = clamp(curH, 190, h - 110);
+    win.el.style.width = `${nw}px`;
+    win.el.style.height = `${nh}px`;
+    win.el.style.left = `${clamp(parseFloat(win.el.style.left) || (w - nw) / 2, 8, Math.max(8, w - nw - 8))}px`;
+    win.el.style.top = `${clamp(parseFloat(win.el.style.top) || 72, 52, Math.max(52, h - nh - 12))}px`;
+  });
+}
+window.addEventListener('resize', layoutWindows);
 
 function launch(name, opts = {}) {
   const def = appRegistry.get(name);
@@ -1060,6 +1514,7 @@ function launch(name, opts = {}) {
   if (name === 'qminsky') OS.qminskyApp = app;
   if (name === 'sysinfo') OS.sysinfoApp = app;
   renderTaskbar();
+  saveWorkspace();
   return win;
 }
 
@@ -1125,6 +1580,25 @@ function tokenize(s) {
   return out;
 }
 
+// Split a command at the first unquoted > or >>, respecting quotes.
+function splitRedirect(s) {
+  let quote = null, esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (esc) { esc = false; continue; }
+    if (c === '\\' && quote !== "'") { esc = true; continue; }
+    if (quote) { if (c === quote) quote = null; continue; }
+    if (c === '\'' || c === '"') { quote = c; continue; }
+    if (c === '>') {
+      const append = s[i + 1] === '>';
+      let j = i + (append ? 2 : 1);
+      while (j < s.length && /\s/.test(s[j])) j++;
+      return { before: s.slice(0, i), append, path: s.slice(j).trim() };
+    }
+  }
+  return null;
+}
+
 class Shell {
   constructor({ cwd = '/', history = [] } = {}) {
     this.cwd = normalizePath(cwd, '/');
@@ -1164,7 +1638,7 @@ class Shell {
   printWelcome() {
     this.printLine('QMinSky OS 1.0 — browser VM · qsim scheduler · qminsky control plane', 'ok');
     this.printLine('Type help for commands. The qsim is a classical SVL/WASM statevector simulator, not hardware.', 'dim');
-    this.printLine('Files persist in localStorage. Try: qgrep quantum · qsim · qnn train · qnn text · help', 'dim');
+    this.printLine('Files persist in localStorage. Try: qgrep quantum · qsim · qnn train · qnn text · python · pip · help', 'dim');
     this.printLine('');
   }
   printLine(text, cls = 'out') {
@@ -1215,11 +1689,11 @@ class Shell {
     let cmdPart = raw;
     let redirectPath = null;
     let append = false;
-    const m = raw.match(/^([\s\S]*?)(>>|>)([\s\S]*)$/);
-    if (m) {
-      cmdPart = m[1].trim();
-      redirectPath = m[3].trim();
-      append = m[2] === '>>';
+    const redir = splitRedirect(raw);
+    if (redir) {
+      cmdPart = redir.before.trim();
+      redirectPath = redir.path;
+      append = redir.append;
       if (!redirectPath) return [{ text: 'qminsky: redirection target missing', cls: 'err' }];
     }
     const tokens = tokenize(cmdPart);
@@ -1232,7 +1706,7 @@ class Shell {
     } catch (err) {
       return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
     }
-    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync)) return [];
+    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync || out.__pyAsync)) return [];
     if (redirectPath) {
       const text = out.map((l) => l.text).join('\n') + (out.length ? '\n' : '');
       writeFile(redirectPath, text, append);
@@ -1275,6 +1749,8 @@ const HELP = {
   qnn: 'train a QNN from the shell: qnn train [dataset] [layers] [samples] [lr] [restarts] or qnn text [file] [ctx] [qubits] [layers] [steps] [restarts] (qnn open | qnn help)',
   vault: 'open the Vault storage app: vault [demo] (QKD + h86v2 repair + node-loss reconstruction)',
   llm: 'train/sample a tiny GPT from the shell: llm train [file] [steps] [dModel] [layers] | llm sample [prompt] [n] | llm help',
+  python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
+  pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|classical] | hybrid sample [prompt] [n] | hybrid help',
   qsim: 'run one scheduler tick and show the qsim branch table (qsim multi on|off|toggle uses 2-bank multi-pass; qsim dual is an alias)',
   top: 'process table and the last scheduler decisions',
@@ -1284,6 +1760,12 @@ const HELP = {
   free: 'alias for mem',
   df: 'filesystem usage',
   sync: 'persist the filesystem to localStorage',
+  backup: 'download a JSON backup of the filesystem',
+  restore: 'restore from a qminsky_backup.json file',
+  trash: 'list items in the trash',
+  restoretrash: 'restore a trashed path: restoretrash <trash-path>',
+  versions: 'list filesystem versions',
+  restoreversion: 'restore a version: restoreversion <version> <target>',
   reboot: 'reboot the VM (reload)',
   shutdown: 'power off the VM',
   resetfs: 'clear the filesystem and reboot',
@@ -1848,6 +2330,67 @@ Object.assign(OS.commands, {
     const ok = saveFS();
     return [L(ok ? 'filesystem synced to localStorage' : 'sync failed: localStorage quota', ok ? 'ok' : 'err')];
   },
+  backup: (tokens, sh) => {
+    const ok = exportFS('qminsky_backup.json');
+    return [L(ok ? 'backup downloaded: qminsky_backup.json' : 'backup export failed', ok ? 'ok' : 'err')];
+  },
+  restore: (tokens, sh) => {
+    pickBackupFile().then((file) => {
+      if (!file) {
+        sh.printLine('restore cancelled', 'warn');
+        return;
+      }
+      file.text().then((text) => {
+        try {
+          importFSObject(JSON.parse(text));
+          sh.printLine('restore complete', 'ok');
+        } catch (err) {
+          sh.printLine('restore failed: ' + (err && err.message ? err.message : err), 'err');
+        }
+      }).catch((err) => sh.printLine('restore failed: ' + (err && err.message ? err.message : err), 'err'));
+    });
+    return [L('choose a qminsky_backup.json file…', 'dim')];
+  },
+  trash: (tokens, sh) => {
+    const entries = Object.keys(OS.fs.files).filter((p) => p.startsWith('/.trash/')).sort();
+    if (!entries.length) return [L('trash is empty', 'dim')];
+    return [
+      L(`trash (${entries.length} items)`, 'cyan'),
+      ...entries.map((p) => {
+        const meta = OS.fs.files[p];
+        return L(`  ${p}  ${fmtBytes(new TextEncoder().encode(meta.content || '').length)}  ->  ${meta.orig || '(directory)'}`, 'out');
+      }),
+    ];
+  },
+  restoretrash: (tokens, sh) => {
+    const key = normalizePath(tokens[1] || '', '/');
+    const entry = OS.fs.files[key];
+    if (!entry || !entry.orig) return [L('restoretrash: not a trashed file (try trash)', 'err')];
+    if (OS.fs.files[entry.orig]) return [L(`restoretrash: target already exists: ${entry.orig}`, 'err')];
+    writeFile(entry.orig, entry.content);
+    purgePath(key);
+    return [L(`restored ${entry.orig}`, 'ok')];
+  },
+  versions: (tokens, sh) => {
+    const entries = Object.keys(OS.fs.files).filter((p) => p.startsWith('/.versions/')).sort();
+    if (!entries.length) return [L('no filesystem versions yet', 'dim')];
+    return [
+      L(`versions (${entries.length})`, 'cyan'),
+      ...entries.map((p) => {
+        const meta = OS.fs.files[p];
+        return L(`  ${p}  ${fmtBytes(new TextEncoder().encode(meta.content || '').length)} bytes`, 'out');
+      }),
+    ];
+  },
+  restoreversion: (tokens, sh) => {
+    const src = normalizePath(tokens[1] || '', '/');
+    const dst = normalizePath(tokens[2] || '', '/');
+    const meta = OS.fs.files[src];
+    if (!meta || !src.startsWith('/.versions/')) return [L('restoreversion: unknown version', 'err')];
+    if (!dst) return [L('restoreversion: missing target path', 'err')];
+    writeFile(dst, meta.content);
+    return [L(`restored ${dst} from ${src}`, 'ok')];
+  },
   reboot: (tokens, sh) => {
     saveFS();
     setTimeout(() => location.reload(), 500);
@@ -1857,7 +2400,11 @@ Object.assign(OS.commands, {
     OS.running = false;
     if (schedulerTimer) clearInterval(schedulerTimer);
     setBoot(1, 'QMinSky OS powered off', 'the qsim and qminsky control plane are idle');
-    if (bootEl) bootEl.classList.remove('gone');
+    if (bootEl) {
+      bootEl.classList.remove('gone');
+      bootEl.inert = false;
+      bootEl.removeAttribute('aria-hidden');
+    }
     return [L('shutdown complete', 'ok')];
   },
   resetfs: (tokens, sh) => {
@@ -2488,9 +3035,456 @@ function llmCommand(tokens, sh, redirectPath, append) {
   return [L(`llm: unknown '${args[0]}' (try llm help)`, 'err')];
 }
 
+/* ------------------------------------------------------------- python / pip (Pyodide) */
+const PYODIDE_CDN = 'https://cdn.jsdelivr.net/pyodide/v0.28.1/full/';
+const PY_STATE = { py: null, ready: null, script: null };
+
+const PY_STORAGE_KEY = 'qminsky_py_site_packages_v1';
+
+const PY_SNAPSHOT = `
+import os, json, base64, sysconfig
+sp = sysconfig.get_paths()['purelib']
+files = []
+for dirpath, dirnames, filenames in os.walk(sp):
+    dirnames.sort()
+    filenames.sort()
+    for d in dirnames:
+        files.append({'path': os.path.relpath(os.path.join(dirpath, d), sp), 'dir': True})
+    for f in filenames:
+        p = os.path.join(dirpath, f)
+        with open(p, 'rb') as fh:
+            files.append({'path': os.path.relpath(p, sp), 'data': base64.b64encode(fh.read()).decode('ascii')})
+json.dumps(files)
+`;
+
+const PY_RESTORE_FROM_STORAGE = `
+import os, json, base64, shutil, sysconfig
+sp = sysconfig.get_paths()['purelib']
+files = json.load(open('/qms_backup.json'))
+if os.path.isdir(sp):
+    shutil.rmtree(sp)
+os.makedirs(sp, exist_ok=True)
+for f in files:
+    p = os.path.join(sp, f['path'])
+    if f.get('dir'):
+        os.makedirs(p, exist_ok=True)
+    else:
+        os.makedirs(os.path.dirname(p) or sp, exist_ok=True)
+        with open(p, 'wb') as fh:
+            fh.write(base64.b64decode(f['data']))
+'ok'
+`;
+
+function loadPyodideScript() {
+  if (window.loadPyodide) return Promise.resolve();
+  if (PY_STATE.script) return PY_STATE.script;
+  PY_STATE.script = new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = PYODIDE_CDN + 'pyodide.js';
+    s.async = true;
+    s.onload = () => resolve();
+    s.onerror = () => reject(new Error('could not load Pyodide from jsdelivr (network/CDN blocked?)'));
+    document.head.appendChild(s);
+  });
+  return PY_STATE.script;
+}
+
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open('qminsky_py', 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbGet(key) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('kv', 'readonly');
+    const req = tx.objectStore('kv').get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+    tx.oncomplete = () => db.close();
+  });
+}
+
+async function idbSet(key, value) {
+  const db = await idbOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction('kv', 'readwrite');
+    tx.objectStore('kv').put(value, key);
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function ensurePython() {
+  if (PY_STATE.py) return PY_STATE.py;
+  if (PY_STATE.ready) return PY_STATE.ready;
+  PY_STATE.ready = (async () => {
+    await loadPyodideScript();
+    const py = await window.loadPyodide();
+    await py.loadPackage('micropip');
+    // Persist the installed package tree in IndexedDB across page reloads.
+    // Best-effort: a blocked/quota-ed origin store must not break Python.
+    try {
+      const saved = await idbGet(PY_STORAGE_KEY);
+      if (saved) {
+        py.FS.writeFile('/qms_backup.json', saved);
+        await py.runPythonAsync(PY_RESTORE_FROM_STORAGE);
+      }
+    } catch (err) {
+      console.warn('QMinSky Python restore unavailable:', err);
+    }
+    PY_STATE.py = py;
+    return py;
+  })();
+  PY_STATE.ready.catch(() => { PY_STATE.ready = null; });
+  return PY_STATE.ready;
+}
+
+async function persistPython(py) {
+  try {
+    const manifest = await py.runPythonAsync(PY_SNAPSHOT);
+    await idbSet(PY_STORAGE_KEY, manifest);
+  } catch (err) {
+    console.warn('QMinSky Python persistence save failed:', err);
+  }
+}
+
+async function pyRun(py, code) {
+  // Capture at the Python level: Pyodide's batched stdout callback can drop
+  // newlines, while a sys.stdout buffer preserves them exactly.
+  const setup = `
+import sys
+class _QMinSkyBuffer:
+    def __init__(self):
+        self.chunks = []
+    def write(self, s):
+        self.chunks.append(s)
+        return len(s)
+    def flush(self):
+        pass
+    def isatty(self):
+        return False
+    def writable(self):
+        return True
+_qms_out = _QMinSkyBuffer()
+_qms_err = _QMinSkyBuffer()
+_qms_old_out = sys.stdout
+_qms_old_err = sys.stderr
+sys.stdout = _qms_out
+sys.stderr = _qms_err
+'ok'
+`;
+  await py.runPythonAsync(setup);
+  let error = null;
+  try {
+    await py.runPythonAsync(code);
+  } catch (e) {
+    error = e && e.message ? e.message : String(e);
+  }
+  const result = await py.runPythonAsync(`
+import sys
+sys.stdout = _qms_old_out
+sys.stderr = _qms_old_err
+{'out': ''.join(_qms_out.chunks), 'err': ''.join(_qms_err.chunks)}
+`);
+  return { out: result.out || '', err: result.err || '', result, error };
+}
+
+/* ------------------------------------------------------------- Python <-> OS FS bridge */
+// Pyodide's FS is an in-memory MEMFS. The bridge mirrors the QMinSky OS
+// filesystem at /mnt/qminsky so scripts can read and write real OS files.
+// The OS remains authoritative for files that Python did not touch; changes
+// made under /mnt/qminsky are written back after the run, and files deleted
+// in Python are removed from the OS.
+const PY_BRIDGE_ROOT = '/mnt/qminsky';
+
+function pyWalkFiles(py, dir, out = []) {
+  let entries;
+  try { entries = py.FS.readdir(dir); } catch (e) { return out; }
+  for (const name of entries) {
+    if (name === '.' || name === '..') continue;
+    const p = dir + '/' + name;
+    let st;
+    try { st = py.FS.stat(p); } catch (e) { continue; }
+    if (py.FS.isDir(st.mode)) pyWalkFiles(py, p, out);
+    else out.push(p);
+  }
+  return out;
+}
+
+function osPathToPy(p) {
+  return PY_BRIDGE_ROOT + (p === '/' ? '' : p);
+}
+
+function pyPathToOS(p) {
+  return '/' + p.slice(PY_BRIDGE_ROOT.length).replace(/^\/+/, '');
+}
+
+async function syncOSToPython(py) {
+  try { py.FS.mkdirTree(PY_BRIDGE_ROOT); } catch (e) { /* exists */ }
+  for (const d of OS.fs.dirs) {
+    if (d === '/') continue;
+    try { py.FS.mkdirTree(osPathToPy(d)); } catch (e) { /* exists */ }
+  }
+  for (const [p, meta] of Object.entries(OS.fs.files)) {
+    try {
+      py.FS.writeFile(osPathToPy(p), meta.content || '');
+    } catch (e) {
+      throw new Error(`bridge: cannot mirror ${p} to Python: ${e.message || e}`);
+    }
+  }
+}
+
+function pythonBaseline(py) {
+  const baseline = {};
+  for (const p of pyWalkFiles(py, PY_BRIDGE_ROOT)) {
+    try { baseline[p] = py.FS.readFile(p, { encoding: 'utf8' }); } catch (e) { /* skip unreadable */ }
+  }
+  return baseline;
+}
+
+async function syncPythonToOS(py, baseline) {
+  const seen = new Set();
+  for (const p of pyWalkFiles(py, PY_BRIDGE_ROOT)) {
+    seen.add(p);
+    let content;
+    try { content = py.FS.readFile(p, { encoding: 'utf8' }); }
+    catch (e) { throw new Error(`bridge: cannot read ${p}: ${e.message || e}`); }
+    const osPath = pyPathToOS(p);
+    if (baseline[p] !== content) {
+      try { writeFile(osPath, content); }
+      catch (e) { throw new Error(`bridge: cannot write ${osPath} back to the OS: ${e.message || e}`); }
+    }
+  }
+  for (const p of Object.keys(baseline)) {
+    if (seen.has(p)) continue;
+    const osPath = pyPathToOS(p);
+    if (OS.fs.files[osPath] || OS.fs.dirs.includes(osPath)) {
+      try { purgePath(osPath); }
+      catch (e) { throw new Error(`bridge: cannot remove ${osPath}: ${e.message || e}`); }
+    }
+  }
+}
+
+async function pyRunBridged(py, code) {
+  await syncOSToPython(py);
+  const baseline = pythonBaseline(py);
+  const result = await pyRun(py, code);
+  await syncPythonToOS(py, baseline);
+  return result;
+}
+
+function emitLines(emit, text, cls) {
+  const clean = String(text).replace(/\r\n?/g, '\n').replace(/\n+$/, '');
+  if (!clean) return;
+  clean.split('\n').forEach((line) => emit(line, cls));
+}
+
+function emitPythonResult(emit, r) {
+  if (r.out) emitLines(emit, r.out, 'out');
+  if (r.err) emitLines(emit, r.err, 'err');
+  if (r.error) emitLines(emit, r.error, 'err');
+  if ((!r.out || !r.out.trim()) && (!r.err || !r.err.trim()) && !r.error) emit('[no output]', 'dim');
+}
+
+function pyAsync(sh, work, redirectPath, append) {
+  const lines = [];
+  const emit = (text, cls = 'out') => {
+    const line = { text: String(text), cls: cls || 'out' };
+    lines.push(line);
+    sh.printLine(line.text, line.cls);
+  };
+  Promise.resolve()
+    .then(() => work(emit))
+    .catch((err) => emit(`python/pip: ${err && err.message ? err.message : err}`, 'err'))
+    .then(() => {
+      if (redirectPath) {
+        writeFile(redirectPath, lines.map((l) => l.text).join('\n') + (lines.length ? '\n' : ''), append);
+        sh.printLine(`[wrote ${redirectPath}]`, 'ok');
+      }
+    });
+  return { __pyAsync: true };
+}
+
+function pythonCommand(tokens, sh, redirectPath, append) {
+  const args = tokens.slice(1);
+  if (!args.length || args[0] === 'help' || args[0] === '--help') {
+    return [
+      L('python — run Python 3.13 in the browser (Pyodide)', 'ok'),
+      L('  python -c "<code>"        run a Python expression/statement', 'dim'),
+      L('  python <file.py>          run a script from the QMinSky filesystem', 'dim'),
+      L('  /mnt/qminsky             the OS filesystem, visible to Python (read/write)', 'dim'),
+      L('  pip install <pkg> ...     install packages with pip/micropip', 'dim'),
+      L('  first use downloads Pyodide (~10 MB) from jsdelivr; needs network', 'dim'),
+    ];
+  }
+  if (args[0] === '-c') {
+    const code = args.slice(1).join(' ');
+    if (!code.trim()) return [L('python -c: missing code', 'err')];
+    return pyAsync(sh, async (emit) => {
+      if (!PY_STATE.py) emit('loading Pyodide (first run downloads ~10 MB)…', 'dim');
+      const py = await ensurePython();
+      emit('Python 3.13 ready.', 'ok');
+      emitPythonResult(emit, await pyRunBridged(py, code));
+    }, redirectPath, append);
+  }
+  if (args[0] === '-') return [L('python: stdin scripts are not supported; use a file or -c', 'err')];
+  const path = args[0];
+  if (args.length > 1) return [L(`python: unexpected argument '${args[1]}' (try python help)`, 'err')];
+  let src;
+  try { src = readFile(path); }
+  catch (err) { return [L(`python: cannot read ${path}`, 'err')]; }
+  if (src === null || src === undefined) return [L(`python: no such file: ${path}`, 'err')];
+  return pyAsync(sh, async (emit) => {
+    if (!PY_STATE.py) emit('loading Pyodide (first run downloads ~10 MB)…', 'dim');
+    const py = await ensurePython();
+    emit(`running ${path}…`, 'dim');
+    emitPythonResult(emit, await pyRunBridged(py, src));
+  }, redirectPath, append);
+}
+
+function pipCommand(tokens, sh, redirectPath, append) {
+  const sub = tokens[1] || 'help';
+  if (sub === 'help' || sub === '--help') {
+    return [
+      L('pip — package installer for the in-browser Python (Pyodide/micropip)', 'ok'),
+      L('  pip install <package> [...]        install from PyPI', 'dim'),
+      L('  pip install -r <requirements.txt>  install from a requirements file', 'dim'),
+      L('  pip list                           installed distributions', 'dim'),
+      L('  pip show <package>                 metadata', 'dim'),
+      L('  pip uninstall <package> [...]      remove installed packages', 'dim'),
+      L('  pip freeze                         name==version lines', 'dim'),
+      L('  pip --version                      interpreter/package-manager versions', 'dim'),
+      L('  Note: pip is backed by micropip; pure-Python/Pyodide wheels only.', 'dim'),
+    ];
+  }
+  if (sub === '--version' || sub === '-V') {
+    return [L('pip (micropip 0.10.1) / Python 3.13.2 / Pyodide 0.28.1', 'ok')];
+  }
+  if (sub === 'install') {
+    const specs = [];
+    const reqs = [];
+    const collect = (list) => {
+      for (let i = 0; i < list.length; i++) {
+        const t = list[i];
+        if (t === '-r' || t === '--requirement') {
+          const p = list[++i];
+          if (!p) return [...reqs, L('pip install: -r requires a file', 'err')];
+          let text;
+          try { text = readFile(p); }
+          catch (err) { return [...reqs, L(`pip install: cannot read ${p}`, 'err')]; }
+          if (text === null || text === undefined) return [...reqs, L(`pip install: no such file: ${p}`, 'err')];
+          text.split(/\r?\n/).forEach((line) => {
+            const s = line.trim();
+            if (!s || s.startsWith('#')) return;
+            reqs.push(s);
+          });
+        } else if (!t.startsWith('-')) {
+          specs.push(t);
+        }
+      }
+      return null;
+    };
+    const bad = collect(tokens.slice(2));
+    if (bad) return bad;
+    const all = [...reqs, ...specs];
+    if (!all.length) return [L('pip install: missing package name (try pip help)', 'err')];
+    return pyAsync(sh, async (emit) => {
+      if (!PY_STATE.py) emit('loading Pyodide (first run downloads ~10 MB)…', 'dim');
+      const py = await ensurePython();
+      emit(`Installing ${all.length} package(s)…`, 'dim');
+      const pySpecs = JSON.stringify(all);
+      const code = `import micropip, json, re
+specs = json.loads(${JSON.stringify(pySpecs)})
+def spec_name(s):
+    return re.split(r'[<>=!~;\[]', s, maxsplit=1)[0].strip()
+async def main():
+    failed = False
+    for spec in specs:
+        print(f"Collecting {spec} ...", flush=True)
+        try:
+            await micropip.install(spec)
+            print(f"Successfully installed {spec_name(spec)}")
+        except Exception as e:
+            print(f"ERROR: {spec}: {e}")
+            failed = True
+    return 1 if failed else 0
+await main()`;
+      emitPythonResult(emit, await pyRun(py, code));
+      await persistPython(py);
+    }, redirectPath, append);
+  }
+  if (sub === 'list' || sub === 'ls') {
+    return pyAsync(sh, async (emit) => {
+      const py = await ensurePython();
+      emitPythonResult(emit, await pyRun(py, 'import micropip; print(micropip.list())'));
+    }, redirectPath, append);
+  }
+  if (sub === 'show') {
+    const pkg = tokens[2];
+    if (!pkg) return [L('pip show: missing package name (try pip help)', 'err')];
+    return pyAsync(sh, async (emit) => {
+      const py = await ensurePython();
+      const code = `import importlib.metadata as md
+try:
+    d = md.distribution(${JSON.stringify(pkg)})
+    print(f"Name: {d.metadata['Name']}")
+    print(f"Version: {d.version}")
+    print(f"Summary: {d.metadata.get('Summary', '')}")
+    print(f"Home-page: {d.metadata.get('Home-page', '')}")
+except Exception:
+    print(f"WARNING: Package '${pkg}' not found!")
+`;
+      emitPythonResult(emit, await pyRun(py, code));
+    }, redirectPath, append);
+  }
+  if (sub === 'uninstall') {
+    const pkgs = tokens.slice(2);
+    if (!pkgs.length) return [L('pip uninstall: missing package name (try pip help)', 'err')];
+    return pyAsync(sh, async (emit) => {
+      if (!PY_STATE.py) emit('loading Pyodide…', 'dim');
+      const py = await ensurePython();
+      const pyPkgs = JSON.stringify(pkgs);
+      const code = `import micropip, inspect
+pkgs = ${pyPkgs}
+for p in pkgs:
+    try:
+        res = micropip.uninstall(p)
+        if inspect.isawaitable(res):
+            await res
+        print(f"Successfully uninstalled {p}")
+    except Exception as e:
+        print(f"ERROR: {p}: {e}")
+`;
+      emitPythonResult(emit, await pyRun(py, code));
+      await persistPython(py);
+    }, redirectPath, append);
+  }
+  if (sub === 'freeze') {
+    return pyAsync(sh, async (emit) => {
+      const py = await ensurePython();
+      const code = `import importlib.metadata as md
+for d in sorted(md.distributions(), key=lambda d: (d.metadata['Name'] or '').lower()):
+    print(f"{d.metadata['Name']}=={d.version}")
+`;
+      emitPythonResult(emit, await pyRun(py, code));
+    }, redirectPath, append);
+  }
+  return [L(`pip: unknown '${sub}' (try pip help)`, 'err')];
+}
+
 Object.assign(OS.commands, {
   qnn: (tokens, sh, redirectPath, append) => qnnCommand(tokens, sh, redirectPath, append),
   llm: (tokens, sh, redirectPath, append) => llmCommand(tokens, sh, redirectPath, append),
+  python: (tokens, sh, redirectPath, append) => pythonCommand(tokens, sh, redirectPath, append),
+  pip: (tokens, sh, redirectPath, append) => pipCommand(tokens, sh, redirectPath, append),
   hybrid: (tokens, sh, redirectPath, append) => hybridCommand(tokens, sh, redirectPath, append),
   vnc: (tokens, sh, redirectPath, append) => {
     const host = tokens[1] || '127.0.0.1';
@@ -3253,10 +4247,14 @@ function makeRealBrowserApp(opts = {}) {
   let pageH = 0;
   let lastSt = null;
   let lastMedia = null;
+  let lastHtml = '';
+  let lastUrl = '';
+  let lastTitle = '';
   let svlOpen = false;
   let urlEl = null, statusEl = null, viewportEl = null, imgEl = null, loadingEl = null;
   let svlPanelEl = null, svlBtn = null, backEl = null, forwardEl = null, reloadEl = null, goEl = null, startEl = null;
   let resizeObserver = null;
+  let resizeTimer = null;
   const debugLog = [];
   const dbg = (m) => {
     debugLog.push(m + ' @' + Math.round(performance.now()));
@@ -3404,6 +4402,7 @@ function makeRealBrowserApp(opts = {}) {
     const bits = [];
     if (lastSt && lastSt.status) bits.push('HTTP ' + lastSt.status);
     if (lastSt && lastSt.title) bits.push(lastSt.title);
+    else if (lastTitle) bits.push(lastTitle);
     if (lastMedia) {
       bits.push(`${lastMedia.images.length} image(s) · ${lastMedia.forms.length} form(s) · ${lastSt ? lastSt.links.length : 0} link(s)`);
     }
@@ -3414,21 +4413,31 @@ function makeRealBrowserApp(opts = {}) {
   const update = (s, banner) => {
     if (!s) return;
     current = s.url || current;
+    lastTitle = s.title || '';
+    lastHtml = s.html || '';
+    lastUrl = s.url || current;
     if (urlEl) urlEl.value = current;
     if (imgEl && s.screenshot) imgEl.src = s.screenshot;
     if (startEl) startEl.style.display = 'none';
     if (loadingEl) loadingEl.style.display = 'none';
     if (banner) statusEl.textContent = banner;
     else updateStatus();
-    if (s.html) {
-      runSVL(s.html, s.url).then((r) => {
-        if (!s || current !== s.url) return;
-        lastSt = r ? r.st : null;
-        lastMedia = r ? r.media : null;
-        if (svlOpen) renderSVL();
-        updateStatus();
-      }).catch(() => {});
-    }
+    // SVL extraction runs on the UI thread. Don't do it on every navigation
+    // when the drawer is closed; that work delayed the next page load. Do it
+    // when the panel is open, or lazily the first time the user asks for it.
+    if (svlOpen) refreshSVL();
+  };
+
+  const refreshSVL = async () => {
+    if (!svlOpen) return;
+    if (lastSt) { renderSVL(); return; }
+    if (!lastHtml) { renderSVL(); return; }
+    const r = await runSVL(lastHtml, lastUrl);
+    if (current !== lastUrl) return;
+    lastSt = r ? r.st : null;
+    lastMedia = r ? r.media : null;
+    renderSVL();
+    updateStatus();
   };
 
   const renderSVL = () => {
@@ -3464,7 +4473,8 @@ function makeRealBrowserApp(opts = {}) {
   const toggleSVL = () => {
     svlOpen = !svlOpen;
     if (svlBtn) svlBtn.textContent = svlOpen ? 'Page' : 'SVL';
-    renderSVL();
+    if (svlOpen) refreshSVL();
+    else renderSVL();
   };
 
   const go = async (raw, add = true) => {
@@ -3586,21 +4596,39 @@ function makeRealBrowserApp(opts = {}) {
     if (statusEl) statusEl.textContent = 'New Tab — enter a URL above and press Go';
   };
 
+  const pushHistory = (url) => {
+    if (!url) return;
+    if (hindex >= 0 && history[hindex] === url) { history[hindex] = url; return; }
+    history = history.slice(0, hindex + 1);
+    history.push(url);
+    hindex = history.length - 1;
+    if (backEl) backEl.disabled = hindex <= 0;
+    if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
+  };
+
   const clickAt = async (x, y) => {
     const s = await ensure();
+    const before = current;
     const st = await s.click(x, y);
+    // In-page clicks (links, form submits) change the URL without going
+    // through the URL bar; record them so Back/Forward work.
+    if (st && st.url && st.url !== before) pushHistory(st.url);
     update(st, '');
   };
 
   const typeAt = async (text) => {
     const s = await ensure();
+    const before = current;
     const st = await s.type(text);
+    if (st && st.url && st.url !== before) pushHistory(st.url);
     update(st, '');
   };
 
   const pressAt = async (key) => {
     const s = await ensure();
+    const before = current;
     const st = await s.press(key);
+    if (st && st.url && st.url !== before) pushHistory(st.url);
     update(st, '');
   };
 
@@ -3727,9 +4755,13 @@ function makeRealBrowserApp(opts = {}) {
       if (pageW === w && pageH === h) return;
       pageW = w;
       pageH = h;
-      session.setViewport(w, h).then((st) => {
+      session.setViewport(w, h).then(async (st) => {
         if (st && current === st.url) {
-          if (imgEl && st.screenshot) imgEl.src = st.screenshot;
+          // Resizing is a viewport change, not a navigation: re-capture the
+          // new viewport so the visible image matches the window instead of
+          // being the old frame scaled up.
+          const shot = await session.screenshot();
+          if (shot) imgEl.src = shot;
           updateStatus();
         }
       }).catch(() => {});
@@ -3740,21 +4772,27 @@ function makeRealBrowserApp(opts = {}) {
     } else {
       window.addEventListener('resize', onViewportResize);
     }
+    // ResizeObserver is not delivered in every embedded/background context.
+    // A cheap 2 Hz poll guarantees the viewport and image stay in sync.
+    resizeTimer = setInterval(() => {
+      if (!session) return;
+      const w = Math.max(1, Math.floor(viewportEl.clientWidth));
+      const h = Math.max(1, Math.floor(viewportEl.clientHeight));
+      if (w < 2 || h < 2) return;
+      if (pageW === w && pageH === h) return;
+      onViewportResize();
+    }, 500);
 
     body.querySelectorAll('[data-go-url]').forEach((b) => {
       b.addEventListener('click', () => go(b.dataset.goUrl, true));
     });
 
-    if (initial) go(initial, false);
-    else showStart();
-
-    // Keep the engine viewport matched to the visible page area (the screenshot
-    // is drawn 1:1, so click coordinates map exactly).
-    if (session) {
-      syncViewport(session).then(() => {
-        if (initial) go(initial, false);
-      }).catch(() => {});
-    }
+    // Open a real page by default instead of leaving the viewport blank.
+    const DEFAULT_URL = 'http://localhost:8000/tinybrowser/ui_test.html';
+    // Add the starting page to history. If it is not recorded, Back has nowhere
+    // to go after the first navigation.
+    if (initial) go(initial, true);
+    else go(DEFAULT_URL, true);
   }
 
   return {
@@ -3779,6 +4817,7 @@ function makeRealBrowserApp(opts = {}) {
       urlEl = null; statusEl = null; viewportEl = null; imgEl = null; loadingEl = null;
       svlPanelEl = null; svlBtn = null; backEl = null; forwardEl = null; reloadEl = null; goEl = null; startEl = null;
       if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
+      if (resizeTimer) { clearInterval(resizeTimer); resizeTimer = null; }
       session = null;
     },
   };
@@ -5501,6 +6540,106 @@ function makeQNN(opts = {}) {
   };
   return app;
 }
+/* ============================================================ seed core */
+function makeSeedApp(opts = {}) {
+  let initial = opts.text || '';
+  let core = null;
+  let corePromise = null;
+  let dead = false;
+  let inputEl = null;
+  let statusEl = null;
+  let resultsEl = null;
+
+  const ensureCore = () => {
+    if (core) return Promise.resolve(core);
+    if (corePromise) return corePromise;
+    corePromise = (async () => {
+      const bytes = await (await fetch('qminsky_seed.wasm', { cache: 'no-store' })).arrayBuffer();
+      const res = await WebAssembly.instantiate(bytes, {});
+      const ex = (res && res.instance ? res.instance.exports : res.exports);
+      if (!ex || typeof ex.qminsky_seed_seed !== 'function') throw new Error('seed export missing (stale wasm?)');
+      core = ex;
+      return ex;
+    })();
+    corePromise.catch(() => { corePromise = null; });
+    return corePromise;
+  };
+
+  const render = (rows) => {
+    if (!resultsEl || dead) return;
+    resultsEl.innerHTML = rows.map((r) => `
+      <div style="display:flex;align-items:center;gap:10px;padding:7px 0;border-bottom:1px solid rgba(127,153,168,.16);font-size:13px">
+        <span style="flex:0 0 64px;color:var(--dim)">branch ${r.b + 1}</span>
+        <span style="flex:1 1 120px">intensity <b>${(r.ix / 1000).toFixed(3)}</b></span>
+        <span style="flex:0 0 64px">bit <b>${r.bit}</b></span>
+        <span style="flex:1 1 160px">θA <b>${r.ta}°</b> · θB <b>${r.tb}°</b></span>
+      </div>`).join('') +
+      `<div class="app-hint" style="padding-top:8px">intensity = (b0 % 1000) / 1000 · bit = b1 &amp; 1 · θ = (b * 360) // 256, from SHA-256 of the input in 4-byte blocks.</div>`;
+  };
+
+  const derive = async () => {
+    if (dead || !inputEl || !statusEl || !resultsEl) return;
+    const text = inputEl.value;
+    statusEl.textContent = 'loading SVL core…';
+    try {
+      const ex = await ensureCore();
+      statusEl.textContent = 'deriving…';
+      const bytes = new TextEncoder().encode(text);
+      const inH = ex.qminsky_seed_alloc(bytes.length + 16);
+      for (let i = 0; i < bytes.length; i++) ex.qminsky_seed_set(inH, i, bytes[i]);
+      const outH = ex.qminsky_seed_alloc(16);
+      ex.qminsky_seed_seed(inH, bytes.length, outH);
+      const rows = [];
+      for (let b = 0; b < 4; b++) {
+        rows.push({
+          b,
+          ix: ex.qminsky_seed_get(outH, b * 4 + 0),
+          bit: ex.qminsky_seed_get(outH, b * 4 + 1),
+          ta: ex.qminsky_seed_get(outH, b * 4 + 2),
+          tb: ex.qminsky_seed_get(outH, b * 4 + 3),
+        });
+      }
+      render(rows);
+      statusEl.textContent = `4 branches · ${bytes.length} input byte(s) · SVL wasm`;
+    } catch (e) {
+      statusEl.textContent = 'failed: ' + (e && e.message ? e.message : e);
+    }
+  };
+
+  const app = {
+    label: 'Seed', icon: '✦', defaultWidth: 720, defaultHeight: 460, baseMem: 1024,
+    mount(body) {
+      body.innerHTML = `
+        <div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+          <div style="padding:10px 12px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <span style="font-weight:600">✦ Seed</span>
+            <span class="app-hint" style="flex:1 1 260px">deterministic four-branch seed derivation in SVL (SHA-256 core).</span>
+          </div>
+          <div style="padding:10px 12px;display:flex;gap:6px;align-items:center;flex:0 0 auto;flex-wrap:wrap">
+            <input class="input" data-seed-input style="flex:1 1 340px;font-family:ui-monospace,monospace" placeholder="pid|starting_values|targets[:4]" aria-label="seed input" />
+            <button class="btn primary" data-seed-run type="button">Derive</button>
+          </div>
+          <div style="padding:2px 12px 6px;flex:0 0 auto"><span data-seed-status class="app-hint">loading SVL core…</span></div>
+          <div data-seed-results style="flex:1 1 auto;min-height:0;overflow:auto;padding:0 12px 12px"></div>
+        </div>`;
+      inputEl = body.querySelector('[data-seed-input]');
+      inputEl.value = initial;
+      statusEl = body.querySelector('[data-seed-status]');
+      resultsEl = body.querySelector('[data-seed-results]');
+      const run = body.querySelector('[data-seed-run]');
+      run.addEventListener('click', derive);
+      inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') derive(); });
+      derive();
+    },
+    destroy() {
+      dead = true;
+      core = null;
+      corePromise = null;
+    },
+  };
+  return app;
+}
+
 const DESKTOP_APPS = [
   { name: 'terminal', label: 'Terminal', icon: '»' },
   { name: 'browser', label: 'Browser', icon: '◧' },
@@ -5508,6 +6647,7 @@ const DESKTOP_APPS = [
   { name: 'sysinfo', label: 'Tasks', icon: '▦' },
   { name: 'qminsky', label: 'QMinSky', icon: '◆' },
   { name: 'qnn', label: 'QNN Lab', icon: '◈' },
+  { name: 'seed', label: 'Seed', icon: '✦' },
   { name: 'vault', label: 'Vault', icon: '▣' },
   { name: 'vnc', label: 'VNC', icon: '🖥' },
   { name: 'nmap', label: 'Nmap', icon: '📡' },
@@ -5573,6 +6713,11 @@ appRegistry.set('qnn', {
   desc: '2-qubit variational classifier · parameter-shift gradients',
   create: makeQNN,
 });
+appRegistry.set('seed', {
+  name: 'seed', label: 'Seed', icon: '✦', kind: 'app', priority: 1, baseMem: 1024,
+  desc: 'deterministic four-branch seed derivation (SVL wasm)',
+  create: (opts) => makeSeedApp(opts),
+});
 appRegistry.set('vault', {
   name: 'vault', label: 'Vault', icon: '▣', kind: 'app', priority: 1, baseMem: 4096,
   desc: 'self-healing erasure-coded storage · h86v2 certificates · BB84/QKD keys',
@@ -5617,6 +6762,13 @@ function wireChrome() {
       startMenu.hidden = !startMenu.hidden;
       startBtn.setAttribute('aria-expanded', String(!startMenu.hidden));
     });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && startMenu && !startMenu.hidden) {
+        startMenu.hidden = true;
+        startBtn.setAttribute('aria-expanded', 'false');
+        startBtn.focus();
+      }
+    });
     document.addEventListener('pointerdown', (e) => {
       if (startMenu.hidden) return;
       if (startMenu.contains(e.target) || e.target === startBtn) return;
@@ -5658,6 +6810,10 @@ function wireChrome() {
 /* ================================================================ boot */
 async function boot() {
   const t0 = performance.now();
+  if (bootEl) {
+    bootEl.inert = false;
+    bootEl.removeAttribute('aria-hidden');
+  }
   setBoot(0.04, 'reading qminsky control plane…', 'qminsky_qsim_batch.wasm · qminsky_grover256.wasm');
   await sleep(140);
   setBoot(0.18, 'loading qsim batch kernel…', 'qminsky_qsim_batch.wasm');
@@ -5688,6 +6844,7 @@ async function boot() {
     .catch((e) => { console.warn('tanakh preload failed', e); OS.llmTanakh = null; });
   setBoot(0.76, 'mounting virtual filesystem…', 'qminsky_os_fs_v1 · localStorage');
   OS.fs = loadFS();
+  initFSSync();
   await sleep(140);
   setBoot(0.86, 'starting scheduler and control plane…', '4 registers · 6 steps · 8-way batched');
   buildDesktopIcons();
@@ -5710,6 +6867,16 @@ async function boot() {
   proc.windowId = win.id;
   shell.win = win;
 
+  installGlobalShortcuts();
+  window.addEventListener('beforeunload', saveWorkspace);
+  restoreWorkspace();
+  saveWorkspace();
+
+  // Warm the browser engine in the background. The first Browser window
+  // reuses the cached session instead of paying WASM/session startup again.
+  if (window.TinyBrowserApp) {
+    window.TinyBrowserApp.open().catch(() => {});
+  }
   OS.ready = true;
   OS.running = true;
   OS.startedAt = Date.now();
@@ -5718,10 +6885,33 @@ async function boot() {
   updateTaskMetrics();
 
   bootEl.classList.add('gone');
+  bootEl.inert = true;
+  bootEl.setAttribute('aria-hidden', 'true');
   setStatus('running', 'ok');
   shell.printLine('');
   shell.printLine(`QMinSky OS booted in ${(performance.now() - t0).toFixed(0)} ms. Type help, qgrep quantum, qsim, or open an app from the Start menu.`, 'ok');
   console.log('QMinSky OS booted', { ms: performance.now() - t0, processes: OS.processes.length, wasm: { qsim: !!OS.qsimEx, grover: !!OS.groverEx } });
+}
+
+// Register the offline app shell. The worker precaches the boot, editor and
+// browser assets so a cold boot and cached browsing work with the network down.
+if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+      .then((reg) => {
+        reg.addEventListener('updatefound', () => {
+          const worker = reg.installing;
+          if (!worker) return;
+          worker.addEventListener('statechange', () => {
+            if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+              // A new worker is ready; let the next navigation/claim take over.
+              console.info('QMinSky: new service worker ready');
+            }
+          });
+        });
+      })
+      .catch((err) => console.warn('QMinSky: service worker registration failed', err));
+  });
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

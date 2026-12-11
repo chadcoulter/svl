@@ -1,0 +1,80 @@
+/* QMinSky OS service worker: offline app shell for the browser OS.
+ *
+ * Bump CACHE whenever qminsky_os.html/.js/.css or a precached wasm/JS asset
+ * changes. The installer purges older caches, and clients.claim() makes the
+ * new worker take over without a second tab being open.
+ */
+const CACHE = 'qminsky-os-v68';
+
+const CORE = [
+  './qminsky_os.html',
+  './qminsky_os.css',
+  './qminsky_os.js?v=68',
+  './qnn_core.js?v=5',
+  './qnn_text.js?v=5',
+  './llm_core.js?v=7',
+  './svl_fetch.js?v=2',
+  './svl_browser.js?v=1',
+  './tinybrowser/client.js?v=7',
+  './vault_app.js?v=18',
+  './browser.wasm',
+  './qminsky_qsim_batch.wasm',
+  './qminsky_grover256.wasm',
+  './qminsky_seed.wasm',
+  './svl_fetch.wasm',
+  './manifest.json',
+  './icon-192.png',
+  './icon-512.png',
+  './icon-maskable-512.png'
+];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE)
+      .then((cache) => cache.addAll(CORE))
+      .then(() => self.skipWaiting())
+  );
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+  );
+});
+
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'SKIP_WAITING') self.skipWaiting();
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+
+  event.respondWith((async () => {
+    const cache = await caches.open(CACHE);
+    const cached = await cache.match(req, { ignoreSearch: false });
+
+    // App shell and navigation requests are cache-first: the OS boot, editor
+    // and cached browsing must work with the network down.
+    if (cached) return cached;
+
+    try {
+      const res = await fetch(req);
+      if (res && res.ok && res.type === 'basic') {
+        cache.put(req, res.clone());
+      }
+      return res;
+    } catch (err) {
+      if (req.mode === 'navigate') {
+        const shell = await cache.match('./qminsky_os.html');
+        if (shell) return shell;
+      }
+      return Response.error();
+    }
+  })());
+});
