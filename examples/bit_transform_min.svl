@@ -27,7 +27,7 @@ module m {
   }
   func main() type void {
     let i: int = 0
-    while i < 20 { t(i) let i: int = i + 1 }
+    while i < 20 { t(i) i = i + 1 }
     print("Done\n")
   }
 }
