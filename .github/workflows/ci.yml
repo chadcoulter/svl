@@ -40,6 +40,47 @@ jobs:
       - name: Corpus check
         run: python svl/corpus_check.py
 
+  product-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+
+      - name: Build and verify QMinSky kernels
+        run: |
+          make -C product/qmesh_studio verify-kernels
+          make -C product/qmesh_studio build
+          python3 product/qmesh_studio/verify.py
+
+      - name: Build is reproducible
+        run: |
+          before="$(sha256sum product/qmesh_studio/site/qmesh_studio.wasm | cut -d' ' -f1)"
+          python3 product/qmesh_studio/build.py >/dev/null
+          after="$(sha256sum product/qmesh_studio/site/qmesh_studio.wasm | cut -d' ' -f1)"
+          test "$before" = "$after"
+
+      - name: Clean archive contains runtime assets
+        run: |
+          tmp="$(mktemp -d)"
+          git archive HEAD | tar -x -C "$tmp"
+          test -f "$tmp/product/qmesh_studio/site/qmesh_studio.wasm"
+          test -f "$tmp/product/qmesh_studio/site/qminsky_qsim_batch.wasm"
+          test -f "$tmp/product/qmesh_studio/site/qminsky_grover256.wasm"
+          test -f "$tmp/product/qmesh_studio/site/browser.wasm"
+          test -f "$tmp/product/qmesh_studio/site/tinybrowser/dist/browser.js"
+          test -f "$tmp/product/qmesh_studio/site/vault_app.js"
+          test -f "$tmp/product/qmesh_studio/site/sw.js"
+          test -f "$tmp/product/qmesh_studio/site/manifest.json"
+
       - name: Golden references
         run: python -c "from svl.golden_refs import verify_all_golden_refs; r = verify_all_golden_refs(); print(r); assert all(r.values())"
 
