@@ -4142,7 +4142,12 @@ function makeBrowserApp(opts = {}) {
       let done = false;
       if (window.TinyBrowserApp && opts.tinybrowser !== false) {
         try {
-          const tiny = await window.TinyBrowserApp.navigate(url);
+          const tiny = window.TinyBrowserApp.session
+            ? await window.TinyBrowserApp.session.navigate(url)
+            : await (async () => {
+                await window.TinyBrowserApp.open();
+                return window.TinyBrowserApp.session.navigate(url);
+              })();
           if (tiny && tiny.html) {
             const htmlBytes = new TextEncoder().encode(tiny.html);
             const head = new TextEncoder().encode(
