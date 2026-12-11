@@ -4237,6 +4237,46 @@ function makeBrowserApp(opts = {}) {
   return app;
 }
 
+const BC_DB = 'qminsky_browser_cache_v1';
+const BC_STORE = 'pages';
+
+function bcOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(BC_DB, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(BC_STORE)) db.createObjectStore(BC_STORE);
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function bcGet(url) {
+  const db = await bcOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(BC_STORE, 'readonly');
+    const rq = tx.objectStore(BC_STORE).get(url);
+    rq.onsuccess = () => resolve(rq.result || null);
+    rq.onerror = () => reject(rq.error);
+    tx.oncomplete = () => db.close();
+  });
+}
+
+async function bcPut(url, rec) {
+  const db = await bcOpen();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(BC_STORE, 'readwrite');
+    tx.objectStore(BC_STORE).put(rec, url);
+    tx.oncomplete = () => { db.close(); resolve(); };
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+function cacheLabel(rec) {
+  return `${navigator.onLine ? 'Recovered from' : 'Offline ·'} cached copy from ${new Date(rec.ts || Date.now()).toLocaleString()}`;
+}
+
 function makeRealBrowserApp(opts = {}) {
   // A browser-shaped shell over the same tinybrowser engine: the viewport is a
   // real rendered page screenshot, and clicks/typing/scroll/history are sent
@@ -4492,6 +4532,20 @@ function makeRealBrowserApp(opts = {}) {
       url = 'http://' + url;
     }
     if (urlEl) urlEl.value = url;
+    if (!navigator.onLine) {
+      const cached = await bcGet(url).catch(() => null);
+      if (cached) {
+        if (loadingEl) loadingEl.style.display = 'none';
+        update(
+          {url: cached.url || url, title: cached.title || '', html: cached.html || '', screenshot: cached.screenshot || ''},
+          cacheLabel(cached)
+        );
+        return;
+      }
+      if (statusEl) statusEl.textContent = `offline · no cached copy for ${url}`;
+      if (loadingEl) loadingEl.style.display = 'none';
+      return;
+    }
     // Make sure the browser gets the full workspace before taking the shot.
     if (viewportEl) {
       const w = viewportEl.closest('.window');
@@ -4521,11 +4575,28 @@ function makeRealBrowserApp(opts = {}) {
         else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
       }
       update(st, '');
+      if (st && st.html) {
+        bcPut(url, {
+          url: st.url || url,
+          title: st.title || '',
+          html: st.html,
+          screenshot: st.screenshot || '',
+          ts: Date.now(),
+        }).catch(() => {});
+      }
       if (backEl) backEl.disabled = hindex <= 0;
       if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
     } catch (err) {
       if (mine !== token) return;
       dbg('catch ' + (err && err.message));
+      const cached = await bcGet(url).catch(() => null);
+      if (cached) {
+        update(
+          {url: cached.url || url, title: cached.title || '', html: cached.html || '', screenshot: cached.screenshot || ''},
+          cacheLabel(cached)
+        );
+        return;
+      }
       if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
       if (loadingEl) loadingEl.style.display = 'none';
     } finally {
