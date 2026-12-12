@@ -5511,7 +5511,7 @@ function makeRealBrowserApp(opts = {}) {
     findGoEl = body.querySelector('[data-findgo]');
 
     const newWindow = () => {
-      try { launch('browser-real', { force: true }); }
+      try { launch('browser-svl', { force: true }); }
       catch (err) { statusEl.textContent = 'new window: ' + (err && err.message ? err.message : err); }
     };
     const focusFind = () => { if (findEl) { findEl.focus(); findEl.select(); } };
@@ -7547,7 +7547,9 @@ function makeSeedApp(opts = {}) {
 }
 
 function makeDefaultBrowserApp(opts = {}) {
-  if (currentDefaultBrowser === 'real' && window.TinyBrowserApp) return makeRealBrowserApp(opts);
+  // The SVL browser is the interactive TinyBrowser shell with an SVL
+  // transcript drawer.  The WASM-only transcript mode is browser-svl-static.
+  if (window.TinyBrowserApp) return makeRealBrowserApp(opts);
   return makeBrowserApp(opts);
 }
 
@@ -7576,17 +7578,17 @@ appRegistry.set('calculator', {
 });
 appRegistry.set('browser', {
     name: 'browser', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
-    desc: 'default browser · links, forms, CSS/JS · SVL transcript',
+    desc: 'default browser · TinyBrowser engine · real clicks/typing/forms · SVL drawer',
     create: (opts) => makeDefaultBrowserApp(opts),
-  });
-  appRegistry.set('browser-real', {
-    name: 'browser-real', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
-    desc: 'real engine browser · new window',
-    create: (opts) => makeRealBrowserApp(opts),
   });
   appRegistry.set('browser-svl', {
     name: 'browser-svl', label: 'Browser (SVL)', icon: '◧', kind: 'app', priority: 2, baseMem: 4096,
-    desc: 'SVL/WASM browser · text/links/forms · JS via TinyBrowser when available',
+    desc: 'SVL transcript drawer · TinyBrowser engine · real clicks/typing/forms · new window',
+    create: (opts) => makeRealBrowserApp(opts),
+  });
+  appRegistry.set('browser-svl-static', {
+    name: 'browser-svl-static', label: 'Browser (SVL static)', icon: '◧', kind: 'app', priority: 3, baseMem: 4096,
+    desc: 'SVL/WASM transcript only · no TinyBrowser engine',
     create: (opts) => makeBrowserApp(opts),
   });
   appRegistry.set('ssh', {
