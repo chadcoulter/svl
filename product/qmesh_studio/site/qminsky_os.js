@@ -3701,6 +3701,33 @@ function makeCalculator() {
   return app;
 }
 
+// Normalize what the user typed in either browser app. A bare token is a
+// host (example.com); anything path-like or ambiguous is resolved against the
+// OS document base, so "/testpage.html" and "sub/page.html" work instead of
+// becoming "http:///testpage.html". The old "prefix http://" logic mangled
+// every relative path and produced a silent navigation failure.
+function normalizeBrowserUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return {error: 'empty URL'};
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    if (!/^https?:\/\//i.test(s)) return {error: `unsupported scheme (http/https only): ${s}`};
+    return {url: s};
+  }
+  // Host, optional port and optional path. The TLD guard keeps a local
+  // file name such as "testpage.html" from being read as a host.
+  const HOST_TLD = /(?:\.(?:com|org|net|edu|gov|io|dev|app|co|ai|info|biz|xyz|me|tv|cc|us|uk|de|eu|cn|ru|br|in|jp|au|ca|nl|se|no|fi|pl|tr|sg|hk|local))$/i;
+  if (/^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/.*)?$/i.test(s) ||
+      (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(s) && HOST_TLD.test(s))) {
+    return {url: /^https?:\/\//i.test(s) ? s : 'http://' + s};
+  }
+  // Path-like: leading slash, ./, ../, or a slash after the first segment.
+  if (/^\/(?!\/)/.test(s) || /^\.{1,2}\//.test(s) || /^[^/]*\//.test(s)) {
+    try { return {url: new URL(s, location.href).href}; } catch (e) { return {error: 'bad URL'}; }
+  }
+  // Fallback: treat anything else as relative to the current document.
+  try { return {url: new URL(s, location.href).href}; } catch (e) { return {error: 'bad URL'}; }
+}
+
 function makeBrowserApp(opts = {}) {
   let initial = opts.url || '';
   let history = [];
@@ -4540,13 +4567,9 @@ function makeBrowserApp(opts = {}) {
   };
 
   const navigate = async (raw, add = true) => {
-    let url = String(raw || '').trim();
-    if (!url) { statusEl.textContent = 'type a URL first'; return; }
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//i.test(url)) {
-      if (!/^https?:\/\//i.test(url)) { statusEl.textContent = `unsupported scheme (http/https only): ${url}`; return; }
-    } else {
-      url = 'http://' + url;
-    }
+    const parsed = normalizeBrowserUrl(raw);
+    if (parsed.error) { statusEl.textContent = parsed.error; return; }
+    const url = parsed.url;
     if (typeof SvlBrowser === 'undefined') { statusEl.textContent = 'svl_browser.js not loaded'; return; }
     urlEl.value = url;
     const mine = ++token;
@@ -5099,35 +5122,8 @@ function makeRealBrowserApp(opts = {}) {
     if (statusEl) statusEl.textContent = 'zoom ' + Math.round(zoom * 100) + '%';
   };
 
-  // Normalize what the user typed. A bare token is a host (example.com);
-  // anything path-like or ambiguous is resolved against the OS document base,
-  // so "/testpage.html" and "sub/page.html" work instead of becoming
-  // "http:///testpage.html". The old "prefix http://" logic mangled every
-  // relative path and produced a silent navigation failure.
-  const normalizeUrl = (raw) => {
-    const s = String(raw || '').trim();
-    if (!s) return {error: 'empty URL'};
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
-      if (!/^https?:\/\//i.test(s)) return {error: `unsupported scheme (http/https only): ${s}`};
-      return {url: s};
-    }
-    // Host, optional port and optional path. The TLD guard keeps a local
-    // file name such as "testpage.html" from being read as a host.
-    const HOST_TLD = /(?:\.(?:com|org|net|edu|gov|io|dev|app|co|ai|info|biz|xyz|me|tv|cc|us|uk|de|eu|cn|ru|br|in|jp|au|ca|nl|se|no|fi|pl|tr|sg|hk|local))$/i;
-    if (/^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/.*)?$/i.test(s) ||
-        (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(s) && HOST_TLD.test(s))) {
-      return {url: /^https?:\/\//i.test(s) ? s : 'http://' + s};
-    }
-    // Path-like: leading slash, ./, ../, or a slash after the first segment.
-    if (/^\/(?!\/)/.test(s) || /^\.{1,2}\//.test(s) || /^[^/]*\//.test(s)) {
-      try { return {url: new URL(s, location.href).href}; } catch (e) { return {error: 'bad URL'}; }
-    }
-    // Fallback: treat anything else as relative to the current document.
-    try { return {url: new URL(s, location.href).href}; } catch (e) { return {error: 'bad URL'}; }
-  };
-
   const go = async (raw, add = true) => {
-    const parsed = normalizeUrl(raw);
+    const parsed = normalizeBrowserUrl(raw);
     if (parsed.error) { if (statusEl) statusEl.textContent = parsed.error; return; }
     let url = parsed.url;
     if (urlEl) urlEl.value = url;
