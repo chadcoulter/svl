@@ -8856,7 +8856,35 @@ const DESKTOP_APPS = [
   { name: 'collab', label: 'Collaborative Editor', icon: '🤝' },
   { name: 'vnc', label: 'VNC', icon: '🖥' },
   { name: 'nmap', label: 'Nmap', icon: '📡' },
+  { name: 'cluster', label: 'Cluster', icon: '⬡' },
+  { name: 'raft', label: 'Raft', icon: '⚖' },
 ];
+
+const DESKTOP_GROUPS = [
+  { label: 'Demos', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
+  { label: 'Quantum', appIds: ['qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { label: 'System', appIds: ['terminal', 'browser', 'filemanager', 'sysinfo', 'vnc', 'nmap'] },
+];
+
+const START_GROUPS = [
+  { id: 'demos', label: 'Demos', icon: '✹', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
+  { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { id: 'network', label: 'Network', icon: '📡', appIds: ['ssh', 'nmap', 'vnc'] },
+  { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'snake'] },
+  { id: 'all', label: 'All apps', icon: '▤', appIds: [] },
+];
+
+function desktopGroups() {
+  const seen = new Set();
+  const groups = DESKTOP_GROUPS.map((g) => {
+    const apps = g.appIds.map((n) => DESKTOP_APPS.find((a) => a.name === n)).filter(Boolean);
+    g.appIds.forEach((n) => seen.add(n));
+    return { label: g.label, apps };
+  });
+  const extra = DESKTOP_APPS.filter((a) => !seen.has(a.name));
+  if (extra.length) groups.push({ label: 'Installed', apps: extra });
+  return groups;
+}
 
 appRegistry.set('terminal', {
   name: 'terminal', label: 'Terminal', icon: '»', kind: 'shell', priority: 0, baseMem: 900,
@@ -9003,7 +9031,11 @@ appRegistry.set('collab', {
 function buildDesktopIcons() {
   const el = $('#desktopIcons');
   if (!el) return;
-  el.innerHTML = DESKTOP_APPS.map((a) => `<div class="desktop-icon" data-app="${a.name}"><div class="di-ico">${a.icon}</div><div>${a.label}</div></div>`).join('');
+  /* App labels/icon names are static registry data; esc() still sanitizes them. */
+  el.innerHTML = desktopGroups().map((g) =>
+    `<div class="desktop-group">${esc(g.label)}</div>` +
+    g.apps.map((a) => `<div class="desktop-icon" data-app="${a.name}"><div class="di-ico">${a.icon}</div><div>${a.label}</div></div>`).join('')
+  ).join('');
   el.addEventListener('click', (e) => {
     const icon = e.target.closest('.desktop-icon');
     if (icon) launch(icon.dataset.app);
@@ -9011,21 +9043,51 @@ function buildDesktopIcons() {
 }
 
 function buildStartMenu() {
-  const el = $('#startApps');
-  if (!el) return;
-  el.innerHTML = Array.from(appRegistry.values())
-    .map((d) => `<button class="start-app" data-app="${d.name}">
+  const groupsEl = $('#startGroups');
+  const appsEl = $('#startApps');
+  const crumbEl = $('#startCrumb');
+  if (!groupsEl || !appsEl) return;
+  let activeGroupId = 'demos';
+  const groupById = (id) => START_GROUPS.find((g) => g.id === id) || START_GROUPS[0];
+  const appsForGroup = (g) => g.id === 'all'
+    ? Array.from(appRegistry.values())
+    : g.appIds.map((n) => appRegistry.get(n)).filter(Boolean);
+
+  const renderGroups = () => {
+    groupsEl.innerHTML = START_GROUPS.map((g) =>
+      `<button class="start-group${g.id === activeGroupId ? ' active' : ''}" type="button" data-start-group="${g.id}" aria-pressed="${g.id === activeGroupId}">
+        <span class="sg-ico">${g.icon}</span><span>${esc(g.label)}</span>
+      </button>`
+    ).join('');
+  };
+
+  const renderApps = () => {
+    const g = groupById(activeGroupId);
+    if (crumbEl) crumbEl.textContent = g.label;
+    const apps = appsForGroup(g);
+    appsEl.innerHTML = apps.map((d) => `<button class="start-app" data-app="${d.name}" type="button">
       <span class="sa-ico">${d.icon}</span>
       <span class="sa-t"><span class="sa-n">${esc(d.label)}</span><span class="sa-d">${esc(d.desc || '')}</span></span>
-    </button>`)
-    .join('');
-  el.addEventListener('click', (e) => {
+    </button>`).join('');
+  };
+
+  groupsEl.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-start-group]');
+    if (!b) return;
+    activeGroupId = b.dataset.startGroup;
+    renderGroups();
+    renderApps();
+  });
+  appsEl.addEventListener('click', (e) => {
     const b = e.target.closest('[data-app]');
     if (!b) return;
     launch(b.dataset.app);
     const sm = $('#startMenu');
     if (sm) sm.hidden = true;
   });
+
+  renderGroups();
+  renderApps();
 }
 
 function wirePwaInstall() {

@@ -17,7 +17,7 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="icon-192.png" sizes="192x192" />
   <link rel="apple-touch-icon" href="icon-192.png" />
-  <link rel="stylesheet" href="qminsky_os.css" />
+  <link rel="stylesheet" href="qminsky_os.css?v=2" />
   <link rel="stylesheet" href="cluster_app.css" />
   <link rel="stylesheet" href="raft_app.css" />
   <link rel="stylesheet" href="mission.css" />
@@ -68,9 +68,15 @@
     <div id="startMenu" class="start-menu" role="dialog" aria-label="Start menu" hidden>
       <div class="start-head">
         <div class="start-title" id="startMenuTitle" data-i18n="start.title">QMinSky OS</div>
-        <div class="start-sub" id="startMenuSub" data-i18n="start.sub">processes · qsim · qminsky</div>
+        <div class="start-sub" id="startMenuSub" data-i18n="start.sub">demos · quantum · system</div>
       </div>
-      <div class="start-apps" id="startApps"></div>
+      <div class="start-body">
+        <nav class="start-side" id="startGroups" aria-label="App categories"></nav>
+        <div class="start-main">
+          <div class="start-crumb" id="startCrumb">Demos</div>
+          <div class="start-apps" id="startApps"></div>
+        </div>
+      </div>
       <div class="start-foot">
         <button id="shellOpenBtn" class="ghost tiny" type="button" data-i18n="start.shell">Shell</button>
         <button id="paletteBtn" class="ghost tiny" type="button" title="Command palette (Ctrl+K)">Palette</button>
@@ -185,7 +191,7 @@
   <script src="svl_browser.js?v=8" defer></script>
   <script src="tinybrowser/client.js?v=15" defer></script>
   <script src="audit_core.js?v=3" defer></script>
-  <script src="qminsky_os.js?v=167" defer></script>
+  <script src="qminsky_os.js?v=168" defer></script>
   <script src="cluster_app.js?v=4" defer></script>
   <script src="raft_app.js?v=6" defer></script>
   <!-- agent_brain.js disabled per request (re-enable by restoring the script tag) -->

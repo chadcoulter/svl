@@ -286,6 +286,12 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   k=4, val 73.3%, test 80.0%; `qnn train moons 3 60 0.08` → 16 restarts
   (6→16 at val 55.6%), k=1, val 55.6%, test 77.8%; `qnn train checker 3 60
   0.08 restarts 16` → fixed 16, best restart 9, val 77.8%, test 77.8%, k=1.
+- Desktop app icons are grouped into Demos / Quantum / System (installed sites
+  land in an Installed group); demos are listed first.
+- The Start menu uses category submenus (Demos, Quantum, Network, System, All
+  apps). The active category updates the app pane, and the pane scrolls when a
+  category has more apps than the menu height; the menu itself is capped to the
+  viewport so it cannot run off the top at the shipped 780×437 headless size.
 - Seed app: launched from the start menu and from a desktop icon; auto-derives
   the empty string on open, and `Derive`/Enter re-runs the exact input. Verified
   in a real browser (780×437 headless) with no console/page errors: empty →
