@@ -3553,7 +3553,9 @@ function pyAsync(sh, work, redirectPath, append) {
   const emit = (text, cls = 'out') => {
     const line = { text: String(text), cls: cls || 'out' };
     lines.push(line);
-    sh.printLine(line.text, line.cls);
+    // With redirection the command's stdout belongs in the file; a real
+    // shell does not echo it back. The [wrote ...] notice is printed below.
+    if (!redirectPath) sh.printLine(line.text, line.cls);
   };
   Promise.resolve()
     .then(() => work(emit))
