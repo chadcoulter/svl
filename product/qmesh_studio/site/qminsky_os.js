@@ -4916,6 +4916,7 @@ function makeRealBrowserApp(opts = {}) {
   let zoomInEl = null;
   let zoomOutEl = null;
   let urlEl = null, statusEl = null, viewportEl = null, imgEl = null, loadingEl = null;
+  let newEl = null, findEl = null, findGoEl = null;
   let svlPanelEl = null, svlBtn = null, backEl = null, forwardEl = null, reloadEl = null, goEl = null, startEl = null;
   let resizeObserver = null;
   let resizeTimer = null;
@@ -5468,6 +5469,9 @@ function makeRealBrowserApp(opts = {}) {
         <span class="dim" data-zoom-label title="Click to reset zoom">100%</span>
         <button class="btn ghost" data-zoom-in title="Zoom in">+</button>
         <button class="btn ghost" data-svl title="SVL text/links/forms">SVL</button>
+        <button class="btn ghost" data-new title="New window (Ctrl+T)">+</button>
+        <input class="input" data-find placeholder="Find" style="width:130px" aria-label="Find in page" />
+        <button class="btn ghost" data-findgo title="Find">Find</button>
       </div>
       <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
       <div data-viewport style="flex:1;min-height:0;position:relative;overflow:hidden;background:#000;outline:none" tabindex="0" aria-label="Browser viewport">
@@ -5502,6 +5506,63 @@ function makeRealBrowserApp(opts = {}) {
     zoomInEl = body.querySelector('[data-zoom-in]');
     goEl = body.querySelector('[data-go]');
     startEl = body.querySelector('[data-start]');
+    newEl = body.querySelector('[data-new]');
+    findEl = body.querySelector('[data-find]');
+    findGoEl = body.querySelector('[data-findgo]');
+
+    const newWindow = () => {
+      try { launch('browser-real', { force: true }); }
+      catch (err) { statusEl.textContent = 'new window: ' + (err && err.message ? err.message : err); }
+    };
+    const focusFind = () => { if (findEl) { findEl.focus(); findEl.select(); } };
+    const doFind = async (raw) => {
+      const q = String(raw || '').trim();
+      if (!q) { statusEl.textContent = 'Find: enter text'; return; }
+      try {
+        const s = await ensure();
+        const res = await s.page.evaluate((q) => {
+          document.querySelectorAll('mark.qms-find').forEach((m) => {
+            if (m.parentNode) m.parentNode.replaceChild(document.createTextNode(m.textContent), m);
+          });
+          document.normalize();
+          const needle = q.toLowerCase();
+          const count = (document.body ? document.body.innerText : '').toLowerCase().split(needle).length - 1;
+          const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+          let node, first = null;
+          while ((node = walker.nextNode())) {
+            const text = node.nodeValue || '';
+            const idx = text.toLowerCase().indexOf(needle);
+            if (idx === -1) continue;
+            const range = document.createRange();
+            range.setStart(node, idx);
+            range.setEnd(node, idx + needle.length);
+            const mark = document.createElement('mark');
+            mark.className = 'qms-find';
+            range.surroundContents(mark);
+            first = mark;
+            break;
+          }
+          if (first) {
+            const style = document.createElement('style');
+            style.textContent = 'mark.qms-find{background:#ffe066;color:#111!important}';
+            document.head.appendChild(style);
+            first.scrollIntoView({block: 'center'});
+          }
+          return {count: Math.max(0, count), first: !!first};
+        }, q);
+        const shot = await s.screenshot();
+        if (shot && imgEl) imgEl.src = shot;
+        statusEl.textContent = res.first ? `Find: ${res.count} match${res.count === 1 ? '' : 'es'} for "${q}"` : `No matches for "${q}"`;
+      } catch (err) {
+        statusEl.textContent = 'Find failed: ' + (err && err.message ? err.message : err);
+      }
+    };
+    if (newEl) newEl.addEventListener('click', newWindow);
+    if (findEl && findGoEl) {
+      const runFind = () => doFind(findEl.value);
+      findGoEl.addEventListener('click', runFind);
+      findEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runFind(); } });
+    }
 
     goEl.addEventListener('click', () => go(urlEl.value, true));
     reloadEl.addEventListener('click', () => reload());
@@ -5517,6 +5578,8 @@ function makeRealBrowserApp(opts = {}) {
       if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); forward(); return; }
       if (e.ctrlKey || e.metaKey) {
         const k = e.key.toLowerCase();
+        if (k === 't') { e.preventDefault(); newWindow(); return; }
+        if (k === 'f') { e.preventDefault(); focusFind(); return; }
         if (k === 'l') { e.preventDefault(); urlEl.select(); return; }
         if (k === 'r') { e.preventDefault(); reload(); return; }
         if (k === '+' || k === '=') { e.preventDefault(); setZoom(zoom * 1.1); return; }
@@ -5557,6 +5620,8 @@ function makeRealBrowserApp(opts = {}) {
       if (e.altKey && key === 'ArrowRight') { e.preventDefault(); forward(); return; }
       if (e.ctrlKey || e.metaKey) {
         const k = key.toLowerCase();
+        if (k === 't') { e.preventDefault(); newWindow(); return; }
+        if (k === 'f') { e.preventDefault(); focusFind(); return; }
         if (k === 'l') { urlEl.focus(); urlEl.select(); return; }
         if (k === 'r') { reload(); return; }
         if (k === '+' || k === '=') { setZoom(zoom * 1.1); return; }
@@ -7514,6 +7579,11 @@ appRegistry.set('browser', {
     desc: 'default browser · links, forms, CSS/JS · SVL transcript',
     create: (opts) => makeDefaultBrowserApp(opts),
   });
+  appRegistry.set('browser-real', {
+    name: 'browser-real', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
+    desc: 'real engine browser · new window',
+    create: (opts) => makeRealBrowserApp(opts),
+  });
   appRegistry.set('browser-svl', {
     name: 'browser-svl', label: 'Browser (SVL)', icon: '◧', kind: 'app', priority: 2, baseMem: 4096,
     desc: 'SVL/WASM browser · text/links/forms · JS via TinyBrowser when available',
@@ -7776,7 +7846,7 @@ const I18N = {
 };
 let currentTheme = 'dark';
 let currentLang = 'en';
-let currentDefaultBrowser = 'svl';
+let currentDefaultBrowser = 'real';
 let notifications = [];
 let shellResults = [];
 let shellResultIndex = 0;
@@ -7786,7 +7856,7 @@ try {
   const savedLang = localStorage.getItem(LANG_KEY);
   currentLang = savedLang && I18N[savedLang] ? savedLang : 'en';
   const savedBrowser = localStorage.getItem(BROWSER_KEY);
-  currentDefaultBrowser = savedBrowser === 'real' ? 'real' : 'svl';
+  currentDefaultBrowser = savedBrowser === 'svl' ? 'svl' : 'real';
 } catch (e) { /* private mode */ }
 document.documentElement.dataset.theme = currentTheme;
 document.documentElement.lang = currentLang;
