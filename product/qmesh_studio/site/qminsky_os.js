@@ -716,7 +716,38 @@ function initFSSync() {
   });
 }
 
+function mergeWithStorage() {
+  // Another tab may have saved a newer version of a file while this tab was
+  // idle. Persisting our whole tree would silently clobber it, so merge per
+  // file before writing: the newer `updated` wins and remote-only files stay.
+  let raw = null;
+  try { raw = localStorage.getItem(FS_KEY); } catch (e) { return; }
+  if (!raw) return;
+  let remote;
+  try { remote = JSON.parse(raw); } catch (e) { return; }
+  if (!remote || !remote.files || !Array.isArray(remote.dirs)) return;
+  let changed = false;
+  for (const [p, meta] of Object.entries(remote.files)) {
+    const np = normalizePath(p, '/');
+    const local = OS.fs.files[np];
+    if (!local) { OS.fs.files[np] = meta; changed = true; }
+    else if ((Number(meta.updated) || 0) > (Number(local.updated) || 0)) {
+      OS.fs.files[np] = meta;
+      changed = true;
+    }
+  }
+  for (const d of remote.dirs) {
+    const nd = normalizePath(d, '/');
+    if (!OS.fs.dirs.includes(nd)) { OS.fs.dirs.push(nd); changed = true; }
+  }
+  if (changed) {
+    OS.fs.rev = Math.max(Number(OS.fs.rev) || 0, Number(remote.rev) || 0);
+    notifyFSListeners();
+  }
+}
+
 function saveFS() {
+  mergeWithStorage();
   const prevRev = OS.fs.rev || 0;
   try {
     OS.fs.rev = prevRev + 1;
