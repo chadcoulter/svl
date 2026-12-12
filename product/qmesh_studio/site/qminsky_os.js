@@ -3294,13 +3294,28 @@ function pythonBaseline(py) {
   return baseline;
 }
 
+function isBinaryBytes(bytes) {
+  if (!bytes || bytes.length === 0) return false;
+  if (bytes.includes(0)) return true;
+  try { new TextDecoder('utf-8', { fatal: true }).decode(bytes); return false; }
+  catch (e) { return true; }
+}
+
 async function syncPythonToOS(py, baseline) {
   const seen = new Set();
   for (const p of pyWalkFiles(py, PY_BRIDGE_ROOT)) {
     seen.add(p);
-    let content;
-    try { content = py.FS.readFile(p, { encoding: 'utf8' }); }
+    let bytes;
+    try { bytes = py.FS.readFile(p); }
     catch (e) { throw new Error(`bridge: cannot read ${p}: ${e.message || e}`); }
+    if (typeof bytes === 'string') bytes = new TextEncoder().encode(bytes);
+    if (isBinaryBytes(bytes)) {
+      const osPath = pyPathToOS(p);
+      // The OS VFS is a text store. Writing a binary file through the utf8
+      // path silently truncated it to 0 bytes, so refuse before touching it.
+      throw new Error(`bridge: refusing to ${OS.fs.files[osPath] ? 'update' : 'create'} binary file ${osPath}: the OS filesystem is text-backed; no write performed`);
+    }
+    const content = new TextDecoder('utf-8').decode(bytes);
     const osPath = pyPathToOS(p);
     if (baseline[p] !== content) {
       try { writeFile(osPath, content); }
