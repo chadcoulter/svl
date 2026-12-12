@@ -4900,6 +4900,11 @@ function makeRealBrowserApp(opts = {}) {
   let pageH = 0;
   let lastSt = null;
   let lastStUrl = '';
+  let adblockOn = true;
+  let adBlocked = 0;
+  let adHidden = 0;
+  let adRouteInstalled = false;
+  let adblockBtn = null;
   let lastMedia = null;
   let lastHtml = '';
   let lastUrl = '';
@@ -5033,11 +5038,152 @@ function makeRealBrowserApp(opts = {}) {
     }
   };
 
+  const AD_HOSTS = new Set([
+    'doubleclick.net', 'googlesyndication.com', 'googleadservices.com',
+    'google-analytics.com', 'googletagmanager.com', 'scorecardresearch.com',
+    'criteo.com', 'criteo.net', 'taboola.com', 'outbrain.com', 'facebook.net',
+    'amazon-adsystem.com', 'adnxs.com', 'adsrvr.org', 'quantserve.com',
+    'moatads.com', 'adsafeprotected.com', 'neonadvertising.com', 'yieldmo.com',
+    'pubmatic.com', 'openx.net', 'adtech.com', 'adblade.com', 'adform.net',
+    'addthis.com', 'appsflyer.com', 'adjust.com', 'branch.io', 'kochava.com',
+    'ironsource.com', 'applovin.com', 'vungle.com', 'admob.com', 'tapad.com',
+    '2mdn.net', 'bat.bing.com', 'batced.com', 'adsystem.com',
+    'adservice.google.com', 'pagead2.googlesyndication.com',
+    'googleads.g.doubleclick.net', 'analytics.google.com', 'segment.com',
+    'mixpanel.com', 'hotjar.com', 'fullstory.com', 'newrelic.com',
+  ]);
+  const AD_SELECTORS = `
+    div[id^="div-gpt-ad"], div[id^="ad-"], div[id^="ad_"], div[id^="ad-container"],
+    iframe[src*="doubleclick"], iframe[src*="googlesyndication"], iframe[src*="taboola"],
+    iframe[src*="outbrain"], iframe[src*="amazon-adsystem"], iframe[src*="adnxs"],
+    iframe[src*="adsrvr"], iframe[src*="quantserve"],
+    img[src*="doubleclick"], img[src*="googleadservices"], img[src*="taboola"],
+    img[src*="outbrain"], img[src*="amazon-adsystem"], img[src*="adnxs"],
+    .advertisement, .ad-container, .ad-container-inner, .ad-slot, .ad-unit,
+    .ad-banner, .ad-leaderboard, .ad-vertical, .ad-square, .side-ad, .sponsor,
+    .sponsored-content, [data-ad-slot], [data-advertisement], [data-google-ad-slot],
+    [class*="ad-container"], [id*="ad-container"], [class*="advertisement"],
+    [id*="advertisement"]
+  `;
+  const AD_CSS = AD_SELECTORS + ' { display: none !important; }';
+  const adPage = (s) => (s && s.page ? s.page : null);
+  const isAdUrl = (raw) => {
+    try {
+      const u = new URL(raw);
+      const h = u.hostname.toLowerCase();
+      if (h === 'localhost' || h === '127.0.0.1' || h === '0.0.0.0' || h === '[::1]') return false;
+      if (AD_HOSTS.has(h)) return true;
+      for (const d of AD_HOSTS) if (h.endsWith('.' + d)) return true;
+      return false;
+    } catch (e) { return false; }
+  };
+  const updateAdblockUi = () => {
+    if (!adblockBtn) return;
+    adblockBtn.textContent = adblockOn
+      ? (adRouteInstalled && adBlocked
+        ? 'Ad block: on · ' + adBlocked + ' blocked'
+        : (adHidden ? 'Ad block: on · ' + adHidden + ' hidden' : 'Ad block: on'))
+      : 'Ad block: off';
+    adblockBtn.title = adblockOn
+      ? 'Block ad/tracker requests and hide ad containers (Ctrl+Shift+A)'
+      : 'Enable ad blocking (Ctrl+Shift+A)';
+  };
+  const onAdRoute = async (route, request) => {
+    if (!adblockOn || !isAdUrl(request.url())) {
+      try { await route.continue(); } catch (e) {}
+      return;
+    }
+    adBlocked += 1;
+    updateAdblockUi();
+    try { await route.abort(); } catch (e) {}
+  };
+  const installAdBlock = (s) => {
+    if (!s || adRouteInstalled) return;
+    const p = adPage(s);
+    const ctx = p && typeof p.context === 'function' ? p.context() : null;
+    const routeFn = (ctx && typeof ctx.route === 'function')
+      ? (pattern, handler) => ctx.route(pattern, handler)
+      : typeof s.route === 'function'
+        ? (pattern, handler) => s.route(pattern, handler)
+        : (p && typeof p.route === 'function')
+          ? (pattern, handler) => p.route(pattern, handler)
+          : null;
+    if (!routeFn) return;
+    try {
+      routeFn('**/*', onAdRoute);
+      adRouteInstalled = true;
+      updateAdblockUi();
+    } catch (e) {
+      adRouteInstalled = false;
+    }
+  };
+  const injectAdBlockCss = async (s) => {
+    const p = adPage(s);
+    if (!p || typeof p.evaluate !== 'function') return;
+    try {
+      await p.evaluate((css) => {
+        let el = document.getElementById('qms-adblock-css');
+        if (!el) {
+          el = document.createElement('style');
+          el.id = 'qms-adblock-css';
+          (document.head || document.documentElement).appendChild(el);
+        }
+        el.textContent = css;
+      }, AD_CSS);
+    } catch (e) {}
+  };
+  const applyAdBlock = async (s, st) => {
+    if (!adblockOn || !s || !st || !st.html) return;
+    const p = adPage(s);
+    await injectAdBlockCss(s);
+    if (p && typeof p.evaluate === 'function') {
+      try {
+        adHidden = await p.evaluate((sel) => document.querySelectorAll(sel).length, AD_SELECTORS);
+      } catch (e) { adHidden = 0; }
+      updateAdblockUi();
+    }
+    try {
+      const shot = await s.screenshot();
+      if (shot && imgEl) imgEl.src = shot;
+    } catch (e) {}
+  };
+  const toggleAdBlock = () => {
+    adblockOn = !adblockOn;
+    if (adblockOn) {
+      installAdBlock(session);
+      applyAdBlock(session, { html: lastHtml });
+    } else {
+      const p = adPage(session);
+      const ctx = p && typeof p.context === 'function' ? p.context() : null;
+      const unrouteFn = (ctx && typeof ctx.unroute === 'function')
+        ? (pattern, handler) => ctx.unroute(pattern, handler)
+        : typeof session.unroute === 'function'
+          ? (pattern, handler) => session.unroute(pattern, handler)
+          : (p && typeof p.unroute === 'function')
+            ? (pattern, handler) => p.unroute(pattern, handler)
+            : null;
+      if (unrouteFn) {
+        try { unrouteFn('**/*', onAdRoute); } catch (e) {}
+      }
+      adRouteInstalled = false;
+      adHidden = 0;
+      if (p && typeof p.evaluate === 'function') {
+        p.evaluate(() => {
+          const el = document.getElementById('qms-adblock-css');
+          if (el) el.remove();
+        }).catch(() => {});
+      }
+      applyAdBlock(session, { html: lastHtml });
+    }
+    updateAdblockUi();
+  };
+
   const ensure = async () => {
     if (!window.TinyBrowserApp) throw new Error('tinybrowser client not loaded');
     if (!session) session = await window.TinyBrowserApp.open();
     if (!session) throw new Error('tinybrowser unavailable');
     window.__tinyBrowserSession = session;
+    installAdBlock(session);
     return session;
   };
 
@@ -5072,6 +5218,7 @@ function makeRealBrowserApp(opts = {}) {
     if (lastMedia) {
       bits.push(`${lastMedia.images.length} image(s) · ${lastMedia.forms.length} form(s) · ${lastSt ? lastSt.links.length : 0} link(s)`);
     }
+    if (adblockOn && adBlocked) bits.push(adBlocked + ' ad(s) blocked');
     bits.push(current || 'about:blank');
     statusEl.textContent = bits.join(' · ');
   };
@@ -5318,6 +5465,7 @@ function makeRealBrowserApp(opts = {}) {
       if (mine !== token) return;
       if (add) { pushHistory(url); saveHistory(); updateNavButtons(); }
       update(st, '');
+      if (st && st.html) applyAdBlock(s, st);
       if (st && st.html) {
         bcPut(url, {
           url: st.url || url,
@@ -5391,6 +5539,7 @@ function makeRealBrowserApp(opts = {}) {
         updateNavButtons();
         if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
         updateStatus();
+        if (st && st.html) applyAdBlock(s, st);
       }
     } catch (err) {
       if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
@@ -5422,6 +5571,7 @@ function makeRealBrowserApp(opts = {}) {
     if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
     if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
+    if (st && st.url && st.url !== before) applyAdBlock(s, st);
   };
 
   const typeAt = async (text) => {
@@ -5432,6 +5582,7 @@ function makeRealBrowserApp(opts = {}) {
     if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
     if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
+    if (st && st.url && st.url !== before) applyAdBlock(s, st);
   };
 
   const pressAt = async (key) => {
@@ -5442,6 +5593,7 @@ function makeRealBrowserApp(opts = {}) {
     if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
     if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
+    if (st && st.url && st.url !== before) applyAdBlock(s, st);
   };
 
   const scrollAt = async (dx, dy) => {
@@ -5487,7 +5639,8 @@ function makeRealBrowserApp(opts = {}) {
         <button class="btn ghost" data-star title="Bookmark this page (Ctrl+D)">☆</button>
         <button class="btn ghost" data-bookmarks title="Bookmarks">★ Bookmarks</button>
         <button class="btn ghost" data-history-title title="History (Ctrl+H)">🕘 History</button>
-        <span class="dim" style="flex:1 1 180px;font-size:11px">Ctrl+D bookmark · Ctrl+H history · Ctrl+T new window · Ctrl+F find</span>
+        <button class="btn ghost" data-adblock title="Block ad/tracker requests (Ctrl+Shift+A)">Ad block: on</button>
+        <span class="dim" style="flex:1 1 180px;font-size:11px">Ctrl+D bookmark · Ctrl+H history · Ctrl+T new window · Ctrl+F find · Ctrl+Shift+A ads</span>
       </div>
       <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
       <div data-viewport style="flex:1;min-height:0;position:relative;overflow:hidden;background:#000;outline:none" tabindex="0" aria-label="Browser viewport">
@@ -5529,7 +5682,9 @@ function makeRealBrowserApp(opts = {}) {
     const starEl = body.querySelector('[data-star]');
     const bookmarksBtn = body.querySelector('[data-bookmarks]');
     const historyBtn = body.querySelector('[data-history-title]');
+    adblockBtn = body.querySelector('[data-adblock]');
     const sidePanelEl = body.querySelector('[data-side-panel]');
+    updateAdblockUi();
 
     const newWindow = () => {
       try { launch('browser-svl', { force: true }); }
@@ -5672,6 +5827,7 @@ function makeRealBrowserApp(opts = {}) {
       if (sideOpen && sideMode === 'history') closeSide();
       else openSide('history');
     });
+    if (adblockBtn) adblockBtn.addEventListener('click', toggleAdBlock);
     if (sidePanelEl) sidePanelEl.addEventListener('click', (e) => {
       if (e.target.closest('[data-side-close]')) { closeSide(); return; }
       const book = e.target.closest('[data-book-url]');
@@ -5710,6 +5866,7 @@ function makeRealBrowserApp(opts = {}) {
       if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); forward(); return; }
       if (e.ctrlKey || e.metaKey) {
         const k = e.key.toLowerCase();
+        if (e.shiftKey && k === 'a') { e.preventDefault(); toggleAdBlock(); return; }
         if (k === 't') { e.preventDefault(); newWindow(); return; }
         if (k === 'f') { e.preventDefault(); focusFind(); return; }
         if (k === 'l') { e.preventDefault(); urlEl.select(); return; }
@@ -5755,6 +5912,7 @@ function makeRealBrowserApp(opts = {}) {
       if (e.altKey && key === 'ArrowRight') { e.preventDefault(); forward(); return; }
       if (e.ctrlKey || e.metaKey) {
         const k = key.toLowerCase();
+        if (e.shiftKey && k === 'a') { e.preventDefault(); toggleAdBlock(); return; }
         if (k === 't') { e.preventDefault(); newWindow(); return; }
         if (k === 'f') { e.preventDefault(); focusFind(); return; }
         if (k === 'l') { urlEl.focus(); urlEl.select(); return; }
@@ -8295,6 +8453,259 @@ function closeShellPanel() {
   if (lastShellFocus && typeof lastShellFocus.focus === 'function') lastShellFocus.focus();
 }
 
+/* ---------- quick launch / command palette ---------- */
+function qlReadPages() {
+  const pages = new Map();
+  const add = (url, title, rank) => {
+    if (typeof url !== 'string' || !/^https?:/i.test(url)) return;
+    if (!pages.has(url) || (title && !pages.get(url).title)) {
+      const label = (title && String(title).trim()) || qlPageLabel(url);
+      pages.set(url, { url, title: label, rank: rank || 0 });
+    }
+  };
+  try {
+    const hist = JSON.parse(localStorage.getItem('qminsky_browser_history_real_v1') || localStorage.getItem('qminsky_browser_history_v1') || '[]');
+    if (Array.isArray(hist)) hist.slice(-160).forEach((u, i) => add(u, '', i));
+  } catch (e) { /* ignore */ }
+  try {
+    const bm = JSON.parse(localStorage.getItem('qminsky_browser_bookmarks_real_v1') || '[]');
+    if (Array.isArray(bm)) bm.forEach((b, i) => add(b && b.url, b && b.title, 1e6 + i));
+  } catch (e) { /* ignore */ }
+  return [...pages.values()];
+}
+function qlPageLabel(url) {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.replace(/^www\./, '');
+    const seg = u.pathname.split('/').filter(Boolean).slice(-1)[0] || '';
+    return seg && seg !== 'index.html' ? `${host} / ${seg}` : host;
+  } catch (e) { return url; }
+}
+function qlPageItems(query) {
+  const q = query.trim().toLowerCase();
+  const pages = qlReadPages();
+  const out = q
+    ? pages.filter((p) => `${p.title} ${p.url}`.toLowerCase().includes(q)).slice(0, 40)
+    : pages.slice(-10);
+  return out.map((p) => ({
+    kind: 'page', group: 'Pages', label: p.title, desc: p.url, url: p.url,
+    icon: '◎', qlRank: p.rank
+  }));
+}
+function qlActions() {
+  return [
+    { id: 'new-terminal', label: 'New terminal', desc: 'Open a fresh terminal window', icon: '⌨', keywords: 'terminal shell cmd', action: () => launch('terminal') },
+    { id: 'new-browser', label: 'New browser', desc: 'Open a new browser window', icon: '🌐', keywords: 'browser web url', action: () => launch('browser', { force: true }) },
+    { id: 'open-files', label: 'Open files', desc: 'Open the filesystem manager', icon: '📁', keywords: 'files folder fs', action: () => launch('filemanager') },
+    { id: 'open-shell', label: 'Open shell', desc: 'Open the shell panel', icon: '⌁', keywords: 'shell search panel', action: () => openShellPanel('search') },
+    { id: 'close-focused', label: 'Close focused window', desc: 'Close the current window', icon: '✕', keywords: 'close window quit', action: () => { if (focusedWin) closeWindow(focusedWin); else toast('No window to close'); } },
+    { id: 'minimize-focused', label: 'Minimize focused window', desc: 'Minimize the current window', icon: '–', keywords: 'minimize hide reduce', action: () => { if (focusedWin) minimizeWindow(focusedWin); else toast('No window to minimize'); } },
+    { id: 'maximize-focused', label: 'Maximize / restore focused window', desc: 'Toggle full screen for the current window', icon: '⛶', keywords: 'maximize fullscreen restore zoom window', action: () => { if (focusedWin && focusedWin.toggleMaximize) focusedWin.toggleMaximize(); else toast('No window to maximize'); } },
+    { id: 'tile-left', label: 'Tile focused window left', desc: 'Snap the current window to the left half', icon: '◧', keywords: 'tile snap left half', action: () => { if (focusedWin) tileWindow('left'); else toast('No window to tile'); } },
+    { id: 'tile-right', label: 'Tile focused window right', desc: 'Snap the current window to the right half', icon: '◨', keywords: 'tile snap right half', action: () => { if (focusedWin) tileWindow('right'); else toast('No window to tile'); } }
+  ];
+}
+function qlActionItems(query) {
+  const q = query.trim().toLowerCase();
+  return qlActions()
+    .filter((a) => !q || `${a.label} ${a.desc} ${a.keywords}`.toLowerCase().includes(q))
+    .map((a) => ({ kind: 'action', group: 'Actions', label: a.label, desc: a.desc, icon: a.icon, keywords: a.keywords, action: a.action, qlRank: 0 }));
+}
+function qlScore(it, query) {
+  const q = query.trim().toLowerCase();
+  if (!q) return it.qlRank || 0;
+  const label = String(it.label || it.name || it.title || '').toLowerCase();
+  const hay = `${label} ${it.desc || ''} ${it.url || ''} ${it.path || ''} ${it.cmd || ''} ${it.keywords || ''}`.toLowerCase();
+  let s = 0;
+  if (label.startsWith(q)) s += 1000;
+  else if (label.includes(q)) s += 800;
+  if (hay.includes(q)) s += 300;
+  if (hay.split(/[^a-z0-9]+/).filter(Boolean).some((w) => w.startsWith(q))) s += 250;
+  if (it.kind === 'app') s += 100;
+  else if (it.kind === 'command') s += 40;
+  else if (it.kind === 'file' || it.kind === 'dir') s += 10;
+  if (it.qlRank) s += Math.min(50, it.qlRank / 100000);
+  return s;
+}
+function qlBuildItems(query) {
+  if (!query.trim()) {
+    const apps = [...appRegistry.values()].slice(0, 14).map((d) => ({
+      kind: 'app', group: 'Apps', name: d.name, label: d.label, desc: d.desc || '', icon: d.icon || '▪'
+    }));
+    return [...qlPageItems(''), ...qlActionItems(''), ...apps];
+  }
+  const items = shellSearch(query).map((r) => {
+    if (r.kind === 'app') return { kind: 'app', group: 'Apps', name: r.name, label: r.label, desc: r.desc, icon: r.icon || '▪' };
+    if (r.kind === 'file' || r.kind === 'dir') return { kind: r.kind, group: r.kind === 'dir' ? 'Folders' : 'Files', path: r.path, label: r.label, desc: r.desc, icon: r.icon || '▪' };
+    if (r.kind === 'command') return { kind: 'command', group: 'Commands', cmd: r.cmd, label: r.label, desc: r.desc, icon: r.icon || '›' };
+    return r;
+  });
+  items.push(...qlPageItems(query));
+  items.push(...qlActionItems(query));
+  items.sort((a, b) => (qlScore(b, query) - qlScore(a, query)) || String(a.group).localeCompare(String(b.group)) || String(a.label || '').localeCompare(String(b.label || '')));
+  return items.slice(0, 120);
+}
+let quickLaunchResults = [];
+let quickLaunchIndex = 0;
+let lastQuickFocus = null;
+function renderQuickLaunch() {
+  const input = $('#cmdInput');
+  const box = $('#cmdResults');
+  if (!input || !box) return;
+  quickLaunchResults = qlBuildItems(input.value);
+  quickLaunchIndex = 0;
+  if (!quickLaunchResults.length) {
+    box.innerHTML = `<div class="cmd-empty">No matches${input.value.trim() ? ` for “${esc(input.value.trim())}”` : ''}.</div>`;
+    return;
+  }
+  let html = '';
+  let lastGroup = null;
+  quickLaunchResults.forEach((it, i) => {
+    if (it.group !== lastGroup) {
+      html += `<div class="cmd-group">${esc(it.group)}</div>`;
+      lastGroup = it.group;
+    }
+    html += `<div class="cmd-item${i === 0 ? ' selected' : ''}" role="option" aria-selected="${i === 0}" data-i="${i}">
+      <span class="cmd-ico">${esc(it.icon || '▪')}</span>
+      <span class="cmd-t"><span class="cmd-n">${esc(it.label)}</span>${it.desc ? `<br><span class="cmd-d">${esc(it.desc)}</span>` : ''}</span>
+      <span class="cmd-k">${esc(it.group)}</span>
+    </div>`;
+  });
+  box.innerHTML = html;
+  const sel = box.querySelector('.cmd-item.selected');
+  if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest' });
+}
+function paintQuickLaunch() {
+  const box = $('#cmdResults');
+  if (!box) return;
+  const items = box.querySelectorAll('.cmd-item');
+  items.forEach((el, i) => {
+    const sel = i === quickLaunchIndex;
+    el.classList.toggle('selected', sel);
+    el.setAttribute('aria-selected', String(sel));
+  });
+  const sel = items[quickLaunchIndex];
+  if (sel && sel.scrollIntoView) sel.scrollIntoView({ block: 'nearest' });
+}
+function activateQuickLaunch(index) {
+  const it = quickLaunchResults[index];
+  if (!it) return;
+  closeQuickLaunch();
+  if (it.kind === 'app') {
+    launch(it.name);
+    return;
+  }
+  if (it.kind === 'file' || it.kind === 'dir') {
+    for (const w of [...OS.windows]) if (w.app && w.app.name === 'filemanager') closeWindow(w);
+    const openPath = it.kind === 'file'
+      ? (it.path.lastIndexOf('/') > 0 ? it.path.slice(0, it.path.lastIndexOf('/')) : '/')
+      : it.path;
+    launch('filemanager', { path: openPath, force: true });
+    return;
+  }
+  if (it.kind === 'command') {
+    const sh = OS.shells && OS.shells[0];
+    if (sh) {
+      if (sh.win) focusWindow(sh.win);
+      sh.run(it.cmd);
+    } else {
+      launch('terminal');
+    }
+    return;
+  }
+  if (it.kind === 'page') {
+    launch('browser', { url: it.url, force: true });
+    return;
+  }
+  if (it.action) {
+    try { it.action(); } catch (e) { console.warn('quick launch action failed', e); toast('Action failed', 'error'); }
+  }
+}
+function quickLaunchOpen() {
+  const p = $('#cmdPalette');
+  return !!p && !p.hidden;
+}
+function openQuickLaunch() {
+  const palette = $('#cmdPalette');
+  if (!palette) return;
+  const startMenu = $('#startMenu');
+  if (startMenu && !startMenu.hidden) {
+    startMenu.hidden = true;
+    const startBtn = $('#startBtn');
+    if (startBtn) startBtn.setAttribute('aria-expanded', 'false');
+  }
+  lastQuickFocus = document.activeElement;
+  palette.hidden = false;
+  const input = $('#cmdInput');
+  if (input) { input.value = ''; renderQuickLaunch(); input.focus(); }
+  const closeBtn = $('#cmdCloseBtn');
+  if (closeBtn) closeBtn.setAttribute('aria-expanded', 'true');
+}
+function closeQuickLaunch() {
+  const palette = $('#cmdPalette');
+  if (!palette || palette.hidden) return;
+  palette.hidden = true;
+  const closeBtn = $('#cmdCloseBtn');
+  if (closeBtn) closeBtn.setAttribute('aria-expanded', 'false');
+  const target = lastQuickFocus;
+  const visible = (el) => !!el && typeof el.getClientRects === 'function' && el.getClientRects().length > 0;
+  if (visible(target) && typeof target.focus === 'function') target.focus();
+  else {
+    const startBtn = $('#startBtn');
+    if (visible(startBtn)) startBtn.focus();
+  }
+}
+function wireQuickLaunch() {
+  const palette = $('#cmdPalette');
+  if (!palette) return;
+  const closeBtn = $('#cmdCloseBtn');
+  if (closeBtn) closeBtn.addEventListener('click', closeQuickLaunch);
+  palette.addEventListener('click', (e) => { if (e.target === palette) closeQuickLaunch(); });
+  const input = $('#cmdInput');
+  if (input) {
+    input.addEventListener('input', renderQuickLaunch);
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        quickLaunchIndex = Math.min(quickLaunchResults.length - 1, quickLaunchIndex + 1);
+        paintQuickLaunch();
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        quickLaunchIndex = Math.max(0, quickLaunchIndex - 1);
+        paintQuickLaunch();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        activateQuickLaunch(quickLaunchIndex);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeQuickLaunch();
+      }
+    });
+  }
+  const results = $('#cmdResults');
+  if (results) {
+    results.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-i]');
+      if (!b) return;
+      activateQuickLaunch(Number(b.dataset.i));
+    });
+  }
+  const btn = $('#paletteBtn');
+  if (btn) btn.addEventListener('click', openQuickLaunch);
+  document.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.shiftKey && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (quickLaunchOpen()) closeQuickLaunch(); else openQuickLaunch();
+      return;
+    }
+    if (e.key === 'Escape' && quickLaunchOpen()) {
+      e.preventDefault();
+      closeQuickLaunch();
+    }
+  });
+}
+
 function wireShellPanel() {
   const panel = $('#shellPanel');
   if (!panel) return;
@@ -8357,8 +8768,9 @@ function wireShellPanel() {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && !e.shiftKey && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      if (panel.hidden) openShellPanel('search');
-      else closeShellPanel();
+      // Ctrl+K owns the quick-launch palette; close the shell panel if it is
+      // open so the two overlays never stack.
+      if (!panel.hidden) closeShellPanel();
       return;
     }
     if (mod && e.shiftKey && e.key.toLowerCase() === 'n') {
@@ -8427,6 +8839,7 @@ async function boot() {
   buildStartMenu();
   wireChrome();
   wireShellPanel();
+  wireQuickLaunch();
   applyTheme(currentTheme);
   applyLanguage(currentLang, { notify: false });
   startClock();

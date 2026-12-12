@@ -71,6 +71,7 @@
       <div class="start-apps" id="startApps"></div>
       <div class="start-foot">
         <button id="shellOpenBtn" class="ghost tiny" type="button" data-i18n="start.shell">Shell</button>
+        <button id="paletteBtn" class="ghost tiny" type="button" title="Command palette (Ctrl+K)">Palette</button>
         <button id="resetOsBtn" class="ghost tiny" type="button">Reset OS</button>
         <button id="pwaInstallBtn" class="ghost tiny" type="button">Install OS</button>
         <button id="shutdownOsBtn" class="ghost tiny danger" type="button">Shut down</button>
@@ -134,13 +135,30 @@
     </div>
   </div>
 
+  <div id="cmdPalette" class="cmd-palette" role="dialog" aria-modal="true" aria-labelledby="cmdPaletteTitle" hidden>
+    <div class="cmd-card">
+      <div class="cmd-head">
+        <div class="cmd-title" id="cmdPaletteTitle">Quick launch</div>
+        <button id="cmdCloseBtn" class="cmd-close" type="button" aria-label="Close command palette" aria-expanded="false">×</button>
+      </div>
+      <input id="cmdInput" class="cmd-input" type="text" placeholder="Type to search apps, files, commands, pages…" autocomplete="off" spellcheck="false" aria-label="Command search" />
+      <div id="cmdResults" class="cmd-results" role="listbox" aria-label="Command results"></div>
+      <div class="cmd-foot">
+        <span>↑↓ select</span>
+        <span>↵ open</span>
+        <span>esc close</span>
+        <span class="cmd-hint">Ctrl+K</span>
+      </div>
+    </div>
+  </div>
+
   <script src="qnn_core.js?v=5" defer></script>
   <script src="qnn_text.js?v=5" defer></script>
   <script src="llm_core.js?v=7" defer></script>
   <script src="svl_fetch.js?v=2" defer></script>
   <script src="svl_browser.js?v=8" defer></script>
-  <script src="tinybrowser/client.js?v=12" defer></script>
-  <script src="qminsky_os.js?v=107" defer></script>
+  <script src="tinybrowser/client.js?v=13" defer></script>
+  <script src="qminsky_os.js?v=120" defer></script>
   <script src="cluster_app.js?v=4" defer></script>
   <script src="raft_app.js?v=6" defer></script>
   <!-- agent_brain.js disabled per request (re-enable by restoring the script tag) -->
