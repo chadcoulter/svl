@@ -184,6 +184,27 @@ studio and shares no code with it.
   returns the raw upstream response bytes. `make serve` runs it; the browser
   page calls it same-origin, so no CORS.
 
+### Browser tabs (`site/qminsky_os.html`)
+
+The Browser app keeps a tab strip per window (maximum 8 tabs). Each tab has
+its own URL, history, back/forward stack, scroll position and label; switching
+tabs leaves the other tabs untouched. Tabs run inside the window's single
+browser engine context, so they share cookies/storage like real tabs while
+keeping separate navigation stacks.
+
+- Toolbar `+` or Ctrl+T opens a tab; Ctrl+W closes it; Ctrl+Shift+O opens a
+  second window.
+- Closing the active tab returns to the tab that was active before it (falling
+  back to the left neighbour when there is no such tab).
+- A failed navigation (for example a refused connection) shows a status error
+  and leaves the browser usable; switching away and back, or closing the tab,
+  leaves the other tabs intact.
+- The bookmark (★) toggles for the active tab.
+
+Workspace persistence saves the browser window and its active tab; a reload
+restores that window with the active tab. Other tabs and their histories are
+not restored yet (follow-up).
+
 Build the two kernels and check they still match the shipped bytes:
 
 ```bash
@@ -286,7 +307,8 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   reaches 3.5505 (b16 3.6482, worse); a 320-char cyclic corpus gives NaN
   val (short-val edge case, unrelated to the Tanakh path).
 - Tanakh corpus (WLC Hebrew, `site/tanakh.txt`, 2.66 MB / 1,455,831 chars):
-  the shell preloads it at boot and accepts `llm train tanakh ...` as the file.
+  the shell fetches it shortly after boot (~2.5 s, not on the boot path) and
+  accepts `llm train tanakh ...` as the file once it has loaded.
   Measured on the same core (block 32, d64/L4, 8 heads, batch 8, lr 0.1,
   val capped at 40k tokens so each eval is seconds; train split 1,310,247
   tokens; vocab 30 char-level): 800 steps take val 3.4221 → 3.2312,
@@ -305,6 +327,50 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   overrides lr (`llm train tanakh 1000 64 4 0.05`).
 - QMinSky panel: live branch table (bp 2 with two runnable processes), call
   counter and tick trace update every 500 ms.
+
+### Python and pip in the terminal
+
+The terminal boots a Pyodide (Python 3.13.2) runtime and micropip 0.10.1 on
+first use, loaded from
+`https://cdn.jsdelivr.net/pyodide/v0.28.1/full/` (~10 MB; needs network).
+The runtime runs in the browser; there is no host Python bridge.
+
+```
+python -c "print('hello')"
+python script.py
+python --version
+pip install <package> [...]
+pip install -r requirements.txt
+pip list
+pip show <package>
+pip uninstall <package> [...]
+pip freeze
+pip --version
+```
+
+- `pip install` prints per-package progress and errors; requirements files
+  accept comments, blank lines, and specifiers (`pkg>=1.0`). Redirections
+  work (`pip list > /pip_list.txt`), and the shell's `>`/`>>` splitting is
+  quote-aware, so `echo 'pkg>=1.0' > requirements.txt` writes the line
+  instead of treating `>` as a redirect.
+- Installed distributions persist across reloads in IndexedDB (snapshot
+  `/qms_backup.json` restored into `/pyodide/site-packages`); the OS
+  filesystem itself persists in localStorage. `pip freeze` shows the
+  installed set (micropip plus any dependency left behind by uninstall, as
+  pip does).
+- `pip` is micropip, not CPython pip: Pyodide-compatible/PyPI pure-Python
+  wheels only. A package without a Pyodide wheel fails with its fetch error
+  (`pip install no-such-package` shows the metadata error); native builds
+  and non-Pyodide ABIs are not supported.
+- First use downloads Pyodide (~10 MB); offline use fails until it is cached.
+- `python` runs `-c`, a script file, or `--version`; redirects capture
+  stdout/stderr. The shell's `>`/`>>` splitting is quote-aware.
+
+Verified in a real browser: install pygments + python-dateutil from a
+requirements file, import both (`2.19.1`, `2.9.0.post0`), `pip list/show/
+freeze`, uninstall both, reinstall from the same file, and persistence after
+reload. Uninstall of a not-installed package prints micropip's
+`Skipping ... as it is not installed` warning.
 
 ### Comparing QNNText and LLMCore
 
