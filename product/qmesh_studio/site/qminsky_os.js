@@ -1222,9 +1222,16 @@ function snapshotWorkspace() {
       try { url = w.app && w.app.getCurrent ? w.app.getCurrent().url : null; } catch (e) { url = null; }
     }
     if (!url && w.app && w.app.siteUrl) url = w.app.siteUrl;
+    let st = null;
+    try { st = w.app && w.app.getCurrent ? w.app.getCurrent() : null; } catch (e) { st = null; }
+    const hist = st && Array.isArray(st.history) && st.history.length ? st.history.slice(-200) : null;
     return {
       name: w.app.name,
       url,
+      scrollX: st && Number.isFinite(st.scrollX) ? Math.round(st.scrollX) : null,
+      scrollY: st && Number.isFinite(st.scrollY) ? Math.round(st.scrollY) : null,
+      history: hist,
+      historyIndex: hist && st && Number.isFinite(st.index) ? Math.max(0, Math.min(hist.length - 1, st.index)) : null,
       left: Math.round(r.left),
       top: Math.round(r.top),
       width: Math.round(r.width),
@@ -1268,6 +1275,13 @@ function restoreWorkspace() {
       }
       const opts = { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true };
       if (url) opts.url = url;
+      if (Number.isFinite(ws.scrollX) && Number.isFinite(ws.scrollY)) {
+        opts.scroll = { x: ws.scrollX, y: ws.scrollY };
+      }
+      if (Array.isArray(ws.history) && ws.history.length) {
+        opts.history = ws.history;
+        opts.historyIndex = Number.isFinite(ws.historyIndex) ? ws.historyIndex : ws.history.length - 1;
+      }
       const win = launch(ws.name, opts);
       if (win && ws.maximized) win.toggleMaximize();
     } catch (e) {
@@ -4924,6 +4938,10 @@ function makeRealBrowserApp(opts = {}) {
   let session = null;
   let history = [];
   let hindex = -1;
+  let scrollX = 0;
+  let scrollY = 0;
+  let pendingScroll = null;
+  let scrollTimer = 0;
   let token = 0;
   let current = '';
   let pageW = 0;
@@ -4957,6 +4975,9 @@ function makeRealBrowserApp(opts = {}) {
   let resizeObserver = null;
   let resizeTimer = null;
   const HIST_KEY = 'qminsky_browser_history_real_v1';
+  if (opts.scroll && Number.isFinite(opts.scroll.x) && Number.isFinite(opts.scroll.y)) {
+    pendingScroll = { x: opts.scroll.x, y: opts.scroll.y };
+  }
   const debugLog = [];
   const dbg = (m) => {
     debugLog.push(m + ' @' + Math.round(performance.now()));
@@ -5443,6 +5464,29 @@ function makeRealBrowserApp(opts = {}) {
     if (statusEl) statusEl.textContent = 'zoom ' + Math.round(zoom * 100) + '%';
   };
 
+  const applyPendingScroll = (tokenId) => {
+    if (!pendingScroll || !session) return;
+    const p = pendingScroll;
+    pendingScroll = null;
+    const run = () => {
+      if (tokenId !== token) return;
+      session.page.evaluate(({ x, y }) => { window.scrollTo(x, y); }, p).catch(() => {});
+    };
+    setTimeout(run, 0);
+    setTimeout(run, 250);
+  };
+
+  const startScrollPoll = () => {
+    if (scrollTimer) return;
+    scrollTimer = setInterval(async () => {
+      if (!session) return;
+      try {
+        const st = await session.page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
+        if (st && Number.isFinite(st.x) && Number.isFinite(st.y)) { scrollX = st.x; scrollY = st.y; }
+      } catch (e) {}
+    }, 700);
+  };
+
   const go = async (raw, add = true) => {
     let input = String(raw || '');
     const trimmed = input.trim();
@@ -5496,6 +5540,7 @@ function makeRealBrowserApp(opts = {}) {
       if (mine !== token) return;
       if (add) { pushHistory(url); saveHistory(); updateNavButtons(); }
       update(st, '');
+      applyPendingScroll(mine);
       if (st && st.html) applyAdBlock(s, st);
       if (st && st.html) {
         bcPut(url, {
@@ -6019,15 +6064,35 @@ function makeRealBrowserApp(opts = {}) {
     const DEFAULT_URL = location.protocol.startsWith('http')
       ? new URL('testpage.html', location.href).href
       : 'https://example.com/';
-    // Add the starting page to history. If it is not recorded, Back has nowhere
-    // to go after the first navigation.
-    loadHistory();
+    // Start at the restored page (or the saved default) when reopening.
+    const hasRestoredHistory = Array.isArray(opts.history) && opts.history.length > 0;
+    if (hasRestoredHistory) {
+      history = opts.history.filter((u) => typeof u === 'string' && /^https?:/i.test(u)).slice(-200);
+      hindex = Number.isFinite(opts.historyIndex)
+        ? Math.max(0, Math.min(history.length - 1, opts.historyIndex))
+        : history.length - 1;
+      if (history.length && initial && initial !== history[hindex]) {
+        // The workspace URL is authoritative; drop any forward entries past it.
+        history = history.slice(0, hindex + 1);
+        history.push(initial);
+        hindex = history.length - 1;
+      }
+    } else {
+      loadHistory();
+    }
     updateNavButtons();
+    startScrollPoll();
     // Restore the last page when reopening the app; otherwise start at the
     // local test page (or example.com when not served over HTTP).
-    if (initial) go(initial, true);
-    else if (history.length) go(history[hindex], true);
-    else go(DEFAULT_URL, true);
+    if (hasRestoredHistory && history.length) {
+      go(initial || history[hindex], false);
+    } else if (initial) {
+      go(initial, true);
+    } else if (history.length) {
+      go(history[hindex], true);
+    } else {
+      go(DEFAULT_URL, true);
+    }
   }
 
   return {
@@ -6038,7 +6103,16 @@ function makeRealBrowserApp(opts = {}) {
     baseMem: 4096,
     mount,
     load(url) { if (urlEl) go(url, true); },
-    getCurrent() { return { url: current, title: lastTitle || '' }; },
+    getCurrent() {
+      return {
+        url: current,
+        title: lastTitle || '',
+        scrollX,
+        scrollY,
+        history: history.slice(),
+        index: hindex,
+      };
+    },
     debug() {
       const w = viewportEl && viewportEl.closest('.window');
       return {
@@ -6054,6 +6128,7 @@ function makeRealBrowserApp(opts = {}) {
       svlPanelEl = null; svlBtn = null; backEl = null; forwardEl = null; reloadEl = null; goEl = null; startEl = null;
       if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
       if (resizeTimer) { clearInterval(resizeTimer); resizeTimer = null; }
+      if (scrollTimer) { clearInterval(scrollTimer); scrollTimer = null; }
       const s = session;
       session = null;
       if (s && s.destroy) s.destroy();
