@@ -116,24 +116,58 @@
     return stateOf(p);
   }
 
+  async function currentUrl(p) {
+    // Playwright's page.url() can lag the committed document by up to a second
+    // after a form submission; reading location.href is immediate and avoids
+    // treating the old URL as "still loading".
+    try { return await p.evaluate(() => location.href); } catch (e) { /* fall back */ }
+    try { return await p.url(); } catch (e) { return ''; }
+  }
+
+  async function waitForUrlChange(p, before, timeout = 2500) {
+    // Prefer Playwright's navigation event: polling page.url()/location.href
+    // can lag the committed document, and the event resolves in tens of ms.
+    if (p.waitForURL) {
+      try {
+        await p.waitForURL((u) => String(u) !== before, { timeout });
+        return await currentUrl(p);
+      } catch (e) {
+        return before;
+      }
+    }
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeout) {
+      let u = '';
+      try { u = await currentUrl(p); } catch (e) { u = ''; }
+      if (u && u !== before) return u;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return before;
+  }
+
   async function clickPage(p, x, y) {
-    // If the click lands on a link, wait for the navigation it starts. A fixed
-    // timer was both slow (the engine can tick ~900ms late) and racy (it could
-    // capture the old document); polling the URL is immediate when a link
-    // navigates and avoids the fixed delay.
+    // If the click lands on a link or a submit control, wait for the navigation
+    // it starts. A fixed timer was both slow (the engine can tick ~900ms late)
+    // and racy (it could capture the old document); polling the URL is immediate
+    // when a link navigates and avoids the fixed delay.
     let startUrl = '';
     let isLink = false;
+    let isSubmit = false;
     try {
-      startUrl = p.url();
+      startUrl = await currentUrl(p);
       isLink = await p.evaluate(([cx, cy]) => {
         const el = document.elementFromPoint(cx, cy);
         const a = el && el.closest('a');
         return !!(a && a.href && a.href !== location.href);
       }, [x, y]).catch(() => false);
+      isSubmit = await p.evaluate(([cx, cy]) => {
+        const el = document.elementFromPoint(cx, cy);
+        return !!(el && el.closest('button[type=submit], input[type=submit], input[type=image]'));
+      }, [x, y]).catch(() => false);
     } catch (e) { /* ignore */ }
     await p.mouse.click(x, y);
-    if (isLink) {
-      await p.waitForFunction((u) => location.href !== u, startUrl, { timeout: 2000 }).catch(() => {});
+    if (isLink || isSubmit) {
+      await waitForUrlChange(p, startUrl, 2500);
     }
     return stateOf(p);
   }
@@ -145,7 +179,19 @@
   }
 
   async function pressPage(p, key) {
+    // Enter on a form control, button or link can navigate. Poll the URL after
+    // the press so the caller never paints the pre-submit document.
+    const activates = await p.evaluate(() => {
+      const a = document.activeElement;
+      if (!a) return false;
+      if (a.matches('button,a') || a.isContentEditable) return true;
+      return !!(a.matches('input,textarea,select') && a.closest('form'));
+    }).catch(() => false);
+    const before = await currentUrl(p);
     await p.keyboard.press(key);
+    if (key === 'Enter' && activates) {
+      await waitForUrlChange(p, before, 2500);
+    }
     await settle(p);
     return stateOf(p);
   }

@@ -302,18 +302,14 @@
         const session = await window.TinyBrowserApp.open();
         if (session) {
           const nav = await session.navigate(url);
-          if (nav && nav.html) html = nav.html;
-          // The client's goto resolves the load event immediately; give a
-                  // typical SPA a moment to hydrate before reading the DOM.
-                  if (session.page && session.page.waitForLoadState) {
-                    await session.page.waitForLoadState('networkidle', { timeout: 1200 }).catch(() => {});
-                  }
-                  if (session.page && session.page.waitForTimeout) {
-                    await session.page.waitForTimeout(300).catch(() => {});
-                  }
-          const state = await session.state().catch(() => null);
-          if (state && state.html) { html = state.html; finalUrl = state.url || finalUrl; }
+          if (nav && nav.html) {
+            html = nav.html;
+            finalUrl = nav.url || finalUrl;
+          }
         }
+        // No networkidle/settle wait here: the adapter's timers are coarse
+        // (a 150ms evaluate can take ~2s) and session.navigate already waits
+        // for the load event. The Real browser owns late/interactive scripts.
       } catch (e) {
         // Fall through to the static transcript below.
         return null;

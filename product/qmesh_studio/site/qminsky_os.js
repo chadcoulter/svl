@@ -1218,7 +1218,8 @@ function restoreWorkspace() {
     if (ws.name === 'shell') continue;
     if (OS.windows.some((w) => w.app && w.app.name === ws.name && !w.minimized)) continue;
     try {
-      launch(ws.name, { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true });
+      const win = launch(ws.name, { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true });
+      if (win && ws.maximized) win.toggleMaximize();
     } catch (e) {
       console.warn('qminsky: workspace restore failed for', ws.name, e);
     }
@@ -1367,6 +1368,7 @@ class Window {
       this.el.style.height = `${r.height}px`;
       this.maximized = false;
       this.prevRect = null;
+      this.el.classList.remove('maximized');
     } else {
       this.prevRect = {
         left: parseFloat(this.el.style.left) || 40,
@@ -1381,6 +1383,7 @@ class Window {
       this.el.style.width = `${w}px`;
       this.el.style.height = `${h}px`;
       this.maximized = true;
+      this.el.classList.add('maximized');
     }
     focusWindow(this);
     saveWorkspace();
@@ -1480,6 +1483,19 @@ function layoutWindows() {
   if (w <= 0 || h <= 0) return;
   OS.windows.forEach((win) => {
     if (!win.el || win.el.classList.contains('minimized')) return;
+    const w = windowsLayer.clientWidth;
+    const h = windowsLayer.clientHeight;
+    if (win.maximized) {
+      // A maximized window must track the desktop even if the shell was resized
+      // after it was maximized (embedded views often start small and grow).
+      const lw = windowsLayer.clientWidth;
+      const lh = windowsLayer.clientHeight;
+      win.el.style.width = `${Math.max(360, lw - 24)}px`;
+      win.el.style.height = `${Math.max(240, lh - 108)}px`;
+      win.el.style.left = '12px';
+      win.el.style.top = '60px';
+      return;
+    }
     const curW = parseFloat(win.el.style.width) || win.app.defaultWidth || 720;
     const curH = parseFloat(win.el.style.height) || win.app.defaultHeight || 480;
     const nw = clamp(curW, 260, w - 24);
@@ -3698,8 +3714,11 @@ function makeBrowserApp(opts = {}) {
   let backEl = null;
   let reloadEl = null;
   let jsEl = null;
-  let jsMode = typeof window !== 'undefined' && !!window.TinyBrowserApp &&
-    typeof SvlBrowser.runFetchJs === 'function';
+  let forwardEl = null;
+  let refreshTimer = null;
+  let zoom = 1;
+  let keyHandler = null;
+  let jsMode = 'auto'; // 'auto' | 'on' | 'off'
 
   const resolve = (u, base) => {
     try { return new URL(u, base).href; } catch (e) { return null; }
@@ -3744,9 +3763,10 @@ function makeBrowserApp(opts = {}) {
         // The stack is depth-indexed: pop any levels deeper than this node,
         // then attach to stack[depth - 1] (the parent at the previous depth).
         while (stack.length > depth) stack.pop();
-        const node = { id: nodes.length, tag, attrs: {}, text: '', options: [], children: [] };
+        const parent = depth > 0 ? stack[depth - 1] : null;
+        const node = { id: nodes.length, tag, attrs: {}, text: '', options: [], children: [], parent: parent || null };
         nodes.push(node);
-        if (depth > 0 && stack[depth - 1]) stack[depth - 1].children.push(node);
+        if (parent) parent.children.push(node);
         stack[depth] = node;
         if (tag === 'form') {
           currentForm = { attrs: node.attrs, controls: [], labels: [], node };
@@ -3782,19 +3802,22 @@ function makeBrowserApp(opts = {}) {
     // Attach the control list back to the form node in the tree; the renderer
     // walks the tree, not the flat form list.
     for (const f of forms) if (f.node) f.node.controls = f.controls;
-    for (const f of forms) {
-      for (const c of f.controls) {
-        c.labelText = '';
-        const id = c.attrs.id;
-        if (id) {
-          const lab = f.labels.find((l) => l.attrs.for === id);
-          if (lab) c.labelText = (lab.text || '').trim();
-        }
-        if (!c.labelText) {
-          c.labelText = c.attrs['aria-label'] || c.attrs.name || String(c.attrs.type || c.tag);
+    const controlTag = (t) => t === 'input' || t === 'select' || t === 'textarea' || t === 'button';
+    const labelTextFor = (c) => {
+      const id = c.attrs.id;
+      if (id) {
+        for (const n of nodes) {
+          if (n.tag === 'label' && n.attrs.for === id) return (n.text || '').trim();
         }
       }
-    }
+      let a = c.parent;
+      while (a) {
+        if (a.tag === 'label') return (a.text || '').trim();
+        a = a.parent;
+      }
+      return c.attrs['aria-label'] || c.attrs.name || String(c.attrs.type || c.tag);
+    };
+    for (const n of nodes) if (controlTag(n.tag)) n.labelText = labelTextFor(n);
     return { root: nodes[0] || null, images, forms };
   };
 
@@ -3866,6 +3889,10 @@ function makeBrowserApp(opts = {}) {
       if (a.name) inp.name = a.name;
       if (isButton) {
         inp.value = a.value !== undefined ? a.value : labelText;
+        if (a.disabled !== undefined) inp.disabled = true;
+        for (const k of ['formaction', 'formmethod', 'formenctype']) {
+          if (a[k] !== undefined) inp.setAttribute(k, a[k]);
+        }
         return inp;
       }
       if (a.value !== undefined) inp.value = a.value;
@@ -3911,6 +3938,9 @@ function makeBrowserApp(opts = {}) {
       if (a.value !== undefined) b.value = a.value;
       b.textContent = c.text || a.value || labelText;
       if (a.disabled !== undefined) b.disabled = true;
+      for (const k of ['formaction', 'formmethod', 'formenctype']) {
+        if (a[k] !== undefined) b.setAttribute(k, a[k]);
+      }
       return b;
     }
     return null;
@@ -3955,18 +3985,24 @@ function makeBrowserApp(opts = {}) {
     }
   };
 
-  const submitForm = async (form, f, method, enctype) => {
+  const submitForm = async (form, f, method, enctype, actionOverride, submitter) => {
     const mine = token;
     if (form.__hasFile || enctype === 'multipart/form-data') {
       statusEl.textContent = 'browser: file/multipart uploads are not supported by this app';
       return;
     }
-    const fd = new FormData(form);
+    let fd;
+    try {
+      fd = submitter ? new FormData(form, submitter) : new FormData(form);
+    } catch (e) {
+      fd = new FormData(form);
+      if (submitter && submitter.name) fd.append(submitter.name, submitter.value);
+    }
     const qs = new URLSearchParams();
     for (const [k, v] of fd.entries()) {
       if (typeof v === 'string') qs.append(k, v);
     }
-    const action = form.action || current;
+    const action = svlsResolve(actionOverride || f.attrs.action || current, current) || current;
     const t0 = performance.now();
     statusEl.textContent = `${method === 'post' ? 'POST' : 'GET'} ${action} …`;
     if (method === 'post') {
@@ -4022,7 +4058,19 @@ function makeBrowserApp(opts = {}) {
       form.enctype = enctype;
       form.addEventListener('submit', (e) => {
         e.preventDefault();
-        submitForm(form, f, method, enctype);
+        const sub = e.submitter || null;
+        let m = method;
+        let enc = enctype;
+        let act = f.attrs.action || '';
+        if (sub) {
+          const fa = sub.getAttribute('formaction');
+          if (fa) act = fa;
+          const fm = sub.getAttribute('formmethod');
+          if (fm) m = String(fm).toLowerCase();
+          const fe = sub.getAttribute('formenctype');
+          if (fe) enc = String(fe).toLowerCase();
+        }
+        submitForm(form, f, m, enc, act, sub);
       });
       for (const c of f.controls) {
         const el = renderControl(c, form);
@@ -4093,6 +4141,17 @@ function makeBrowserApp(opts = {}) {
       : root;
     if (!body || !svlsTreeHasContent(root)) return false;
 
+    let baseUrl = url;
+    const findBase = (n) => {
+      if (!n) return;
+      if (n.tag === 'base' && n.attrs.href) {
+        const b = svlsResolve(n.attrs.href, url);
+        if (b) baseUrl = b;
+      }
+      for (const c of n.children || []) findBase(c);
+    };
+    findBase(root);
+
     const style = document.createElement('style');
     style.textContent = `
       .svl-page { font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: #111; }
@@ -4160,12 +4219,24 @@ function makeBrowserApp(opts = {}) {
         const form = document.createElement('form');
         const method = String(node.attrs.method || 'get').toLowerCase();
         const enctype = String(node.attrs.enctype || 'application/x-www-form-urlencoded').toLowerCase();
-        form.action = svlsResolve(node.attrs.action || '', url) || url;
+        form.action = svlsResolve(node.attrs.action || '', baseUrl) || baseUrl;
         form.method = method === 'post' ? 'post' : 'get';
         form.enctype = enctype;
         form.addEventListener('submit', (e) => {
           e.preventDefault();
-          submitForm(form, node, method, enctype);
+          const sub = e.submitter || null;
+          let m = method;
+          let enc = enctype;
+          let act = node.attrs.action || '';
+          if (sub) {
+            const fa = sub.getAttribute('formaction');
+            if (fa) act = fa;
+            const fm = sub.getAttribute('formmethod');
+            if (fm) m = String(fm).toLowerCase();
+            const fe = sub.getAttribute('formenctype');
+            if (fe) enc = String(fe).toLowerCase();
+          }
+          submitForm(form, node, m, enc, act, sub);
         });
         container.appendChild(form);
         for (const c of node.controls || []) {
@@ -4176,21 +4247,46 @@ function makeBrowserApp(opts = {}) {
       }
 
       if (tag === 'img') {
-        container.appendChild(svlsMakeImage(node, url));
+        container.appendChild(svlsMakeImage(node, baseUrl));
         return;
       }
 
       if (tag === 'a') {
         const href = node.attrs.href || '';
         if (href.startsWith('#')) {
-          const span = document.createElement('span');
-          if (node.text) span.appendChild(document.createTextNode(node.text));
-          for (const child of node.children || []) renderNode(child, span);
-          container.appendChild(span);
+          const frag = href.slice(1);
+          const a = document.createElement('a');
+          a.href = '#' + frag;
+          if (node.text) a.appendChild(document.createTextNode(node.text));
+          for (const child of node.children || []) renderNode(child, a);
+          a.addEventListener('click', (e) => {
+            e.preventDefault();
+            const el = frag ? document.getElementById(frag) : null;
+            if (el) el.scrollIntoView({ block: 'start' });
+            else statusEl.textContent = 'browser: fragment not found: #' + frag;
+          });
+          container.appendChild(a);
           return;
         }
-        const abs = /^https?:/i.test(href) ? href : svlsResolve(href, url);
+        const abs = /^https?:/i.test(href) ? href : svlsResolve(href, baseUrl);
         if (!abs || !/^https?:/i.test(abs)) {
+          if (/^(mailto|tel):/i.test(href)) {
+            const a = document.createElement('a');
+            a.href = href;
+            a.textContent = node.text || href;
+            for (const child of node.children || []) renderNode(child, a);
+            a.addEventListener('click', (e) => {
+              e.preventDefault();
+              try {
+                window.location.href = href;
+                statusEl.textContent = 'browser: opening ' + href;
+              } catch (err) {
+                statusEl.textContent = 'browser: cannot open ' + href;
+              }
+            });
+            container.appendChild(a);
+            return;
+          }
           const span = document.createElement('span');
           if (node.text) span.appendChild(document.createTextNode(node.text));
           for (const child of node.children || []) renderNode(child, span);
@@ -4265,6 +4361,49 @@ function makeBrowserApp(opts = {}) {
     bodyEl.appendChild(row);
   };
 
+  const HIST_KEY = 'qminsky_browser_history_v1';
+  const saveHistory = () => {
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(history.slice(-200))); } catch (e) {}
+  };
+  const loadHistory = () => {
+    try {
+      const raw = localStorage.getItem(HIST_KEY);
+      if (!raw) return;
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        history = arr.filter((u) => typeof u === 'string' && /^https?:/i.test(u));
+        hindex = history.length - 1;
+      }
+    } catch (e) {}
+  };
+  const updateNavButtons = () => {
+    if (backEl) backEl.disabled = hindex <= 0;
+    if (forwardEl) forwardEl.disabled = hindex < 0 || hindex >= history.length - 1;
+  };
+  const scheduleMetaRefresh = (root, pageUrl, atToken) => {
+    if (!root) return;
+    let meta = null;
+    const find = (n) => {
+      if (!n || meta) return;
+      if (n.tag === 'meta' && (n.attrs['http-equiv'] || '').toLowerCase() === 'refresh') meta = n;
+      for (const c of n.children || []) find(c);
+    };
+    find(root);
+    if (!meta) return;
+    const m = String(meta.attrs.content || '').match(/^\s*(\d+)\s*;\s*url=(.*)$/i);
+    if (!m) return;
+    const delay = Number(m[1]);
+    if (!isFinite(delay) || delay < 0 || delay > 3600) return;
+    const target = svlsResolve(m[2].trim(), pageUrl) || pageUrl;
+    if (!/^https?:/i.test(target)) return;
+    if (target === pageUrl && delay < 3) return;
+    clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => {
+      refreshTimer = null;
+      if (atToken === token) navigate(target, true);
+    }, delay * 1000);
+  };
+
   const commitResponse = (res, url, ms, banner, add, shot) => {
     if (res.rc !== 0) {
       statusEl.textContent = `browser: engine failed (rc ${res.rc})`;
@@ -4286,6 +4425,17 @@ function makeBrowserApp(opts = {}) {
     current = url;
     if (urlEl) urlEl.value = url;
     render(st, url, ms, media, banner, shot);
+    if (add) saveHistory();
+    updateNavButtons();
+    try { bcPut(url, { output: res.output, dom: res.dom, ts: Date.now(), status: st.status }); } catch (e) {}
+    scheduleMetaRefresh(media && media.root, url, token);
+    if (url.indexOf('#') >= 0) {
+      const frag = decodeURIComponent(url.slice(url.indexOf('#') + 1));
+      setTimeout(() => {
+        const el = document.getElementById(frag);
+        if (el) el.scrollIntoView({ block: 'start' });
+      }, 0);
+    }
     const mode = res.mode === 'js' ? 'HTML + JS (TinyBrowser)' : 'static HTML (page JS/CSS not executed)';
     statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${media.images.length} image(s) · ${media.forms.length} form(s) · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url} · ${mode}`;
     return true;
@@ -4371,17 +4521,21 @@ function makeBrowserApp(opts = {}) {
   };
 
   const fetchPage = async (url) => {
-    if (jsMode && typeof SvlBrowser.runFetchJs === 'function') {
+    if (jsMode === 'on' && typeof SvlBrowser.runFetchJs === 'function') {
       try {
         const res = await SvlBrowser.runFetchJs(url, {});
         if (res && res.rc === 0) return { res, finalUrl: res.finalUrl || url };
       } catch (e) {
-        // Fall through to the static adapter; runFetchJs is supposed to fall
-        // back internally, but a host/TinyBrowser failure should not hide a
-        // working static path.
+        // Fall through to the auto/static adapter; a TinyBrowser failure
+        // should not hide a working static path.
       }
     }
-    const res = await SvlBrowser.runFetch(url, {});
+    // runFetch is the single-fetch adapter: it uses the static parser for
+    // script-free HTML and hydrates through TinyBrowser only when the response
+    // contains a <script>. Forcing runFetchJs here would initialize the 14 MB
+    // TinyBrowser wasm for every page, including plain static pages.
+    const opts = jsMode === 'off' ? { js: false } : {};
+    const res = await SvlBrowser.runFetch(url, opts);
     return { res, finalUrl: url };
   };
 
@@ -4408,6 +4562,15 @@ function makeBrowserApp(opts = {}) {
       commitResponse(res, finalUrl, ms, null, true, null);
     } catch (err) {
       if (mine !== token) return;
+      const cached = await bcGet(url).catch(() => null);
+      if (cached) {
+        const st = parseTranscript(cached.output);
+        const media = parseDom(cached.dom || '');
+        render(st, cached.url || url, 0, media, cacheLabel(cached), null);
+        statusEl.textContent = `offline · showing cached copy from ${new Date(cached.ts || 0).toLocaleString()}` +
+          (cached.status ? ` · HTTP ${cached.status}` : '');
+        return;
+      }
       statusEl.textContent = 'browser: request failed';
       bodyEl.innerHTML = '';
       const p = document.createElement('p');
@@ -4416,6 +4579,28 @@ function makeBrowserApp(opts = {}) {
       bodyEl.appendChild(p);
     } finally {
       if (mine === token) { goEl.disabled = false; backEl.disabled = false; reloadEl.disabled = false; }
+    }
+  };
+
+  const setZoom = (z) => {
+    zoom = Math.max(0.5, Math.min(3, Math.round(z * 100) / 100));
+    if (bodyEl) bodyEl.style.zoom = String(zoom);
+    if (statusEl) statusEl.textContent = 'zoom ' + Math.round(zoom * 100) + '%';
+  };
+  const onKey = (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    const k = (e.key || '').toLowerCase();
+    if (mod && k === 'l') { e.preventDefault(); if (urlEl) { urlEl.focus(); urlEl.select(); } return; }
+    if (mod && k === 'r') { e.preventDefault(); if (current) navigate(current, false); return; }
+    if (mod && (k === '+' || k === '=')) { e.preventDefault(); setZoom(zoom * 1.1); return; }
+    if (mod && k === '-') { e.preventDefault(); setZoom(zoom / 1.1); return; }
+    if (mod && k === '0') { e.preventDefault(); setZoom(1); return; }
+    if (e.altKey && e.key === 'ArrowLeft') {
+      e.preventDefault();
+      if (hindex > 0) { hindex -= 1; navigate(history[hindex], false); }
+    } else if (e.altKey && e.key === 'ArrowRight') {
+      e.preventDefault();
+      if (hindex >= 0 && hindex < history.length - 1) { hindex += 1; navigate(history[hindex], false); }
     }
   };
 
@@ -4429,10 +4614,11 @@ function makeBrowserApp(opts = {}) {
       body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
         <div style="display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex:0 0 auto">
           <button class="btn ghost" data-back title="Back">←</button>
+          <button class="btn ghost" data-forward title="Forward">→</button>
           <input class="input grow" data-url placeholder="https://example.com" spellcheck="false" aria-label="URL" />
           <button class="btn primary" data-go>Go</button>
           <button class="btn ghost" data-reload title="Reload">⟳</button>
-          <button class="btn ghost" data-js title="Toggle JavaScript execution with TinyBrowser">JS: on</button>
+          <button class="btn ghost" data-js title="Choose JavaScript execution mode (auto/on/off)">JS: auto</button>
           <span class="dim" style="font-size:11px" title="SVL/WASM browser engine">SVL</span>
         </div>
         <div class="dim" data-status style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;flex:0 0 auto">…</div>
@@ -4443,19 +4629,28 @@ function makeBrowserApp(opts = {}) {
       bodyEl = body.querySelector('[data-body]');
       goEl = body.querySelector('[data-go]');
       backEl = body.querySelector('[data-back]');
+      forwardEl = body.querySelector('[data-forward]');
       reloadEl = body.querySelector('[data-reload]');
       jsEl = body.querySelector('[data-js]');
       if (jsEl) {
-        jsEl.textContent = jsMode ? 'JS: on' : 'JS: off';
-        jsEl.disabled = !jsMode;
-        if (!jsMode) jsEl.title = 'TinyBrowser/JS execution is not available in this build';
+        const paintJs = () => {
+          jsEl.textContent = jsMode === 'auto' ? 'JS: auto' : jsMode === 'on' ? 'JS: on' : 'JS: off';
+          jsEl.title = jsMode === 'auto'
+            ? 'Auto: static HTML for script-free pages; TinyBrowser only when a page has <script>'
+            : jsMode === 'on'
+              ? 'Force TinyBrowser/JS execution for the next page'
+              : 'Force static HTML only (page JS/CSS not executed)';
+        };
+        paintJs();
         jsEl.addEventListener('click', () => {
-          jsMode = !jsMode;
-          jsEl.textContent = jsMode ? 'JS: on' : 'JS: off';
-          jsEl.title = jsMode ? 'Toggle JavaScript execution with TinyBrowser' : 'Static HTML only (page JS/CSS not executed)';
-          statusEl.textContent = jsMode
-            ? 'JavaScript execution enabled (TinyBrowser) for the next page'
-            : 'JavaScript execution disabled (static HTML)';
+          const order = ['auto', 'on', 'off'];
+          jsMode = order[(order.indexOf(jsMode) + 1) % order.length];
+          paintJs();
+          statusEl.textContent = jsMode === 'auto'
+            ? 'JavaScript auto: static unless the page contains a script'
+            : jsMode === 'on'
+              ? 'JavaScript forced on (TinyBrowser) for the next page'
+              : 'JavaScript forced off (static HTML only)';
         });
       }
       goEl.addEventListener('click', () => navigate(urlEl.value, true));
@@ -4464,14 +4659,24 @@ function makeBrowserApp(opts = {}) {
         if (hindex > 0) { hindex -= 1; navigate(history[hindex], false); }
         else statusEl.textContent = 'no earlier page';
       });
+      if (forwardEl) forwardEl.addEventListener('click', () => {
+        if (hindex >= 0 && hindex < history.length - 1) { hindex += 1; navigate(history[hindex], false); }
+        else statusEl.textContent = 'no later page';
+      });
       urlEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') navigate(urlEl.value, true); });
-      if (initial) navigate(initial, false);
+      loadHistory();
+      updateNavButtons();
+      keyHandler = onKey;
+      window.addEventListener('keydown', keyHandler);
+      if (initial) navigate(initial, true);
       else showStart();
     },
     load(url) { if (urlEl) navigate(url, true); },
     destroy() {
       token += 1;
-      urlEl = null; statusEl = null; bodyEl = null; goEl = null; backEl = null; reloadEl = null; jsEl = null;
+      if (keyHandler) { window.removeEventListener('keydown', keyHandler); keyHandler = null; }
+      if (refreshTimer) { clearTimeout(refreshTimer); refreshTimer = null; }
+      urlEl = null; statusEl = null; bodyEl = null; goEl = null; backEl = null; forwardEl = null; reloadEl = null; jsEl = null;
     },
   };
   return app;
@@ -4531,15 +4736,27 @@ function makeRealBrowserApp(opts = {}) {
   let pageW = 0;
   let pageH = 0;
   let lastSt = null;
+  let lastStUrl = '';
   let lastMedia = null;
   let lastHtml = '';
   let lastUrl = '';
   let lastTitle = '';
   let svlOpen = false;
+  let metaTimer = 0;
+  let metaGen = 0;
+  let metaBusy = false;
+  let metaDirty = false;
+  let metaRefreshTimer = 0;
+  let metaRefreshToken = 0;
+  let zoom = 1;
+  let zoomLabelEl = null;
+  let zoomInEl = null;
+  let zoomOutEl = null;
   let urlEl = null, statusEl = null, viewportEl = null, imgEl = null, loadingEl = null;
   let svlPanelEl = null, svlBtn = null, backEl = null, forwardEl = null, reloadEl = null, goEl = null, startEl = null;
   let resizeObserver = null;
   let resizeTimer = null;
+  const HIST_KEY = 'qminsky_browser_history_real_v1';
   const debugLog = [];
   const dbg = (m) => {
     debugLog.push(m + ' @' + Math.round(performance.now()));
@@ -4694,12 +4911,59 @@ function makeRealBrowserApp(opts = {}) {
     statusEl.textContent = bits.join(' · ');
   };
 
+  // Background extraction for the closed drawer: updates only the status line,
+  // never the transcript. The drawer-open path stays with refreshSVL() so the
+  // page appears immediately when the user asks for it.
+  const extractMeta = async () => {
+    if (metaBusy || svlOpen || !lastHtml) return;
+    metaBusy = true;
+    try {
+      const gen = metaGen;
+      const url = lastUrl;
+      if (!url || url !== current) return;
+      const r = await runSVL(lastHtml, url);
+      if (gen !== metaGen || svlOpen || current !== lastUrl || url !== lastUrl) return;
+      lastSt = r ? r.st : null;
+      lastMedia = r ? r.media : null;
+      lastStUrl = lastUrl;
+      updateStatus();
+    } finally {
+      metaBusy = false;
+      if (metaDirty && !svlOpen && lastHtml) {
+        metaDirty = false;
+        if (metaTimer) clearTimeout(metaTimer);
+        metaTimer = setTimeout(() => { metaTimer = 0; extractMeta(); }, 120);
+      }
+    }
+  };
+
+  const scheduleMeta = () => {
+    if (svlOpen) return;
+    metaDirty = true;
+    if (metaTimer) clearTimeout(metaTimer);
+    metaTimer = setTimeout(() => {
+      metaTimer = 0;
+      if (!svlOpen && lastHtml) extractMeta();
+    }, 120);
+  };
+
   const update = (s, banner) => {
     if (!s) return;
     current = s.url || current;
     lastTitle = s.title || '';
     lastHtml = s.html || '';
     lastUrl = s.url || current;
+    // Any new page invalidates the transcript/media snapshot: the status line
+    // must never keep showing the previous page's title, link count or media
+    // counts while the SVL drawer is closed. refreshSVL() re-extracts when the
+    // drawer is open (or when the user opens it), and updateStatus() falls
+    // back to the fresh title in the meantime.
+    lastStUrl = '';
+    lastSt = null;
+    lastMedia = null;
+    metaGen++;
+    metaDirty = true;
+    if (metaTimer) { clearTimeout(metaTimer); metaTimer = 0; }
     if (urlEl) urlEl.value = current;
     if (imgEl && s.screenshot) imgEl.src = s.screenshot;
     if (startEl) startEl.style.display = 'none';
@@ -4710,16 +4974,21 @@ function makeRealBrowserApp(opts = {}) {
     // when the drawer is closed; that work delayed the next page load. Do it
     // when the panel is open, or lazily the first time the user asks for it.
     if (svlOpen) refreshSVL();
+    else scheduleMeta();
   };
 
   const refreshSVL = async () => {
     if (!svlOpen) return;
-    if (lastSt) { renderSVL(); return; }
+    // lastSt is only reusable for the URL it was extracted from. Without this
+    // check a navigation while the drawer was open kept re-rendering the old
+    // transcript.
+    if (lastSt && lastStUrl === lastUrl) { renderSVL(); return; }
     if (!lastHtml) { renderSVL(); return; }
     const r = await runSVL(lastHtml, lastUrl);
     if (current !== lastUrl) return;
     lastSt = r ? r.st : null;
     lastMedia = r ? r.media : null;
+    lastStUrl = lastUrl;
     renderSVL();
     updateStatus();
   };
@@ -4758,18 +5027,109 @@ function makeRealBrowserApp(opts = {}) {
     svlOpen = !svlOpen;
     if (svlBtn) svlBtn.textContent = svlOpen ? 'Page' : 'SVL';
     if (svlOpen) refreshSVL();
-    else renderSVL();
+    else { renderSVL(); scheduleMeta(); }
+  };
+
+  // Meta refresh: the engine navigates links and submits forms, but a
+  // <meta http-equiv="refresh"> page is still a shell-level navigation. Find
+  // the first valid refresh directive and schedule it against the current
+  // navigation token so a newer page load cancels it.
+  const metaRefreshTarget = (html, pageUrl) => {
+    if (!html) return null;
+    const tagRe = /<meta\b[^>]*>/gi;
+    let m;
+    while ((m = tagRe.exec(html))) {
+      const tag = m[0];
+      if (!/http-equiv\s*=\s*(?:"refresh"|'refresh'|refresh)(?=\s|>)/i.test(tag)) continue;
+      const content = /content\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(tag);
+      if (!content) continue;
+      const value = content[1] ?? content[2] ?? content[3] ?? '';
+      const mm = /^\s*(\d+)\s*;\s*url=(.*)$/i.exec(value);
+      if (!mm) continue;
+      const delay = Number(mm[1]);
+      if (!isFinite(delay) || delay < 0 || delay > 3600) continue;
+      let target = mm[2].trim();
+      if ((target.startsWith('"') && target.endsWith('"')) || (target.startsWith("'") && target.endsWith("'"))) {
+        target = target.slice(1, -1);
+      }
+      target = resolve(target, pageUrl) || pageUrl;
+      if (!/^https?:/i.test(target)) continue;
+      if (target === pageUrl && delay < 3) continue;
+      return { delay, target };
+    }
+    return null;
+  };
+
+  const scheduleMetaRefresh = (html, pageUrl, token) => {
+    if (metaRefreshTimer) { clearTimeout(metaRefreshTimer); metaRefreshTimer = 0; }
+    metaRefreshToken = token;
+    const mr = metaRefreshTarget(html, pageUrl);
+    if (!mr) return;
+    metaRefreshTimer = setTimeout(() => {
+      metaRefreshTimer = 0;
+      if (token === metaRefreshToken) go(mr.target, true);
+    }, mr.delay * 1000);
+  };
+
+  const loadHistory = () => {
+    try {
+      const raw = localStorage.getItem(HIST_KEY);
+      if (!raw) return;
+      const arr = JSON.parse(raw);
+      if (Array.isArray(arr)) {
+        history = arr.filter((u) => typeof u === 'string' && /^https?:/i.test(u)).slice(-200);
+        hindex = history.length - 1;
+      }
+    } catch (e) {}
+  };
+
+  const saveHistory = () => {
+    try { localStorage.setItem(HIST_KEY, JSON.stringify(history.slice(-200))); } catch (e) {}
+  };
+
+  const updateNavButtons = () => {
+    if (backEl) backEl.disabled = hindex <= 0;
+    if (forwardEl) forwardEl.disabled = hindex < 0 || hindex >= history.length - 1;
+  };
+
+  const setZoom = (z) => {
+    zoom = Math.max(0.5, Math.min(3, Math.round(z * 100) / 100));
+    if (imgEl) imgEl.style.zoom = String(zoom);
+    if (zoomLabelEl) zoomLabelEl.textContent = Math.round(zoom * 100) + '%';
+    if (statusEl) statusEl.textContent = 'zoom ' + Math.round(zoom * 100) + '%';
+  };
+
+  // Normalize what the user typed. A bare token is a host (example.com);
+  // anything path-like or ambiguous is resolved against the OS document base,
+  // so "/testpage.html" and "sub/page.html" work instead of becoming
+  // "http:///testpage.html". The old "prefix http://" logic mangled every
+  // relative path and produced a silent navigation failure.
+  const normalizeUrl = (raw) => {
+    const s = String(raw || '').trim();
+    if (!s) return {error: 'empty URL'};
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+      if (!/^https?:\/\//i.test(s)) return {error: `unsupported scheme (http/https only): ${s}`};
+      return {url: s};
+    }
+    // Host, optional port and optional path. The TLD guard keeps a local
+    // file name such as "testpage.html" from being read as a host.
+    const HOST_TLD = /(?:\.(?:com|org|net|edu|gov|io|dev|app|co|ai|info|biz|xyz|me|tv|cc|us|uk|de|eu|cn|ru|br|in|jp|au|ca|nl|se|no|fi|pl|tr|sg|hk|local))$/i;
+    if (/^(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?(?:\/.*)?$/i.test(s) ||
+        (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/i.test(s) && HOST_TLD.test(s))) {
+      return {url: /^https?:\/\//i.test(s) ? s : 'http://' + s};
+    }
+    // Path-like: leading slash, ./, ../, or a slash after the first segment.
+    if (/^\/(?!\/)/.test(s) || /^\.{1,2}\//.test(s) || /^[^/]*\//.test(s)) {
+      try { return {url: new URL(s, location.href).href}; } catch (e) { return {error: 'bad URL'}; }
+    }
+    // Fallback: treat anything else as relative to the current document.
+    try { return {url: new URL(s, location.href).href}; } catch (e) { return {error: 'bad URL'}; }
   };
 
   const go = async (raw, add = true) => {
-    let url = String(raw || '').trim();
-    dbg('go start ' + url);
-    if (!url) { if (statusEl) statusEl.textContent = 'type a URL first'; return; }
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//i.test(url)) {
-      if (!/^https?:\/\//i.test(url)) { if (statusEl) statusEl.textContent = `unsupported scheme (http/https only): ${url}`; return; }
-    } else {
-      url = 'http://' + url;
-    }
+    const parsed = normalizeUrl(raw);
+    if (parsed.error) { if (statusEl) statusEl.textContent = parsed.error; return; }
+    let url = parsed.url;
     if (urlEl) urlEl.value = url;
     if (!navigator.onLine) {
       const cached = await bcGet(url).catch(() => null);
@@ -4809,10 +5169,7 @@ function makeRealBrowserApp(opts = {}) {
       const st = await s.navigate(url);
       dbg('nav done ' + (st && st.url));
       if (mine !== token) return;
-      if (add) {
-        if (hindex >= 0 && history[hindex] === url) history[hindex] = url;
-        else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
-      }
+      if (add) { pushHistory(url); saveHistory(); updateNavButtons(); }
       update(st, '');
       if (st && st.html) {
         bcPut(url, {
@@ -4822,6 +5179,7 @@ function makeRealBrowserApp(opts = {}) {
           screenshot: st.screenshot || '',
           ts: Date.now(),
         }).catch(() => {});
+        scheduleMetaRefresh(st.html, st.url || url, mine);
       }
       if (backEl) backEl.disabled = hindex <= 0;
       if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
@@ -4850,53 +5208,41 @@ function makeRealBrowserApp(opts = {}) {
   const back = async () => {
     if (hindex <= 0) { if (statusEl) statusEl.textContent = 'no earlier page'; return; }
     hindex -= 1;
+    const target = history[hindex];
     try {
-      const s = await ensure();
-      const st = await s.back();
-      if (st) {
-        current = st.url || current;
-        if (urlEl) urlEl.value = current;
-        if (imgEl && st.screenshot) imgEl.src = st.screenshot;
-        updateStatus();
-      }
+      await go(target, false);
+      updateNavButtons();
     } catch (err) {
       hindex += 1;
       if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
-    } finally {
-      if (backEl) backEl.disabled = hindex <= 0;
-      if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
     }
   };
 
   const forward = async () => {
     if (hindex < 0 || hindex >= history.length - 1) { if (statusEl) statusEl.textContent = 'no later page'; return; }
     hindex += 1;
+    const target = history[hindex];
     try {
-      const s = await ensure();
-      const st = await s.forward();
-      if (st) {
-        current = st.url || current;
-        if (urlEl) urlEl.value = current;
-        if (imgEl && st.screenshot) imgEl.src = st.screenshot;
-        updateStatus();
-      }
+      await go(target, false);
+      updateNavButtons();
     } catch (err) {
       hindex -= 1;
       if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
-    } finally {
-      if (backEl) backEl.disabled = hindex <= 0;
-      if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
     }
   };
 
   const reload = async () => {
     const s = await ensure();
+    const mt = ++token;
     try {
       const st = await s.reload();
       if (st) {
         current = st.url || current;
         if (urlEl) urlEl.value = current;
         if (imgEl && st.screenshot) imgEl.src = st.screenshot;
+        saveHistory();
+        updateNavButtons();
+        if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
         updateStatus();
       }
     } catch (err) {
@@ -4924,26 +5270,30 @@ function makeRealBrowserApp(opts = {}) {
   const clickAt = async (x, y) => {
     const s = await ensure();
     const before = current;
+    const mt = ++token;
     const st = await s.click(x, y);
-    // In-page clicks (links, form submits) change the URL without going
-    // through the URL bar; record them so Back/Forward work.
-    if (st && st.url && st.url !== before) pushHistory(st.url);
+    if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
+    if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
   };
 
   const typeAt = async (text) => {
     const s = await ensure();
     const before = current;
+    const mt = ++token;
     const st = await s.type(text);
-    if (st && st.url && st.url !== before) pushHistory(st.url);
+    if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
+    if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
   };
 
   const pressAt = async (key) => {
     const s = await ensure();
     const before = current;
+    const mt = ++token;
     const st = await s.press(key);
-    if (st && st.url && st.url !== before) pushHistory(st.url);
+    if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
+    if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
   };
 
@@ -4978,6 +5328,9 @@ function makeRealBrowserApp(opts = {}) {
         <input class="input grow" data-url placeholder="https://example.com" spellcheck="false" aria-label="URL" />
         <button class="btn primary" data-go>Go</button>
         <button class="btn ghost" data-reload title="Reload">⟳</button>
+        <button class="btn ghost" data-zoom-out title="Zoom out">−</button>
+        <span class="dim" data-zoom-label title="Click to reset zoom">100%</span>
+        <button class="btn ghost" data-zoom-in title="Zoom in">+</button>
         <button class="btn ghost" data-svl title="SVL text/links/forms">SVL</button>
       </div>
       <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
@@ -5008,26 +5361,47 @@ function makeRealBrowserApp(opts = {}) {
     backEl = body.querySelector('[data-back]');
     forwardEl = body.querySelector('[data-forward]');
     reloadEl = body.querySelector('[data-reload]');
+    zoomOutEl = body.querySelector('[data-zoom-out]');
+    zoomLabelEl = body.querySelector('[data-zoom-label]');
+    zoomInEl = body.querySelector('[data-zoom-in]');
     goEl = body.querySelector('[data-go]');
     startEl = body.querySelector('[data-start]');
 
     goEl.addEventListener('click', () => go(urlEl.value, true));
     reloadEl.addEventListener('click', () => reload());
+    if (zoomOutEl) zoomOutEl.addEventListener('click', () => setZoom(zoom / 1.1));
+    if (zoomInEl) zoomInEl.addEventListener('click', () => setZoom(zoom * 1.1));
+    if (zoomLabelEl) zoomLabelEl.addEventListener('click', () => setZoom(1));
     backEl.addEventListener('click', () => back());
     forwardEl.addEventListener('click', () => forward());
     svlBtn.addEventListener('click', toggleSVL);
     urlEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); go(urlEl.value, true); }
-      else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'l') { e.preventDefault(); urlEl.select(); }
+      if (e.key === 'Enter') { e.preventDefault(); go(urlEl.value, true); return; }
+      if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); back(); return; }
+      if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); forward(); return; }
+      if (e.ctrlKey || e.metaKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'l') { e.preventDefault(); urlEl.select(); return; }
+        if (k === 'r') { e.preventDefault(); reload(); return; }
+        if (k === '+' || k === '=') { e.preventDefault(); setZoom(zoom * 1.1); return; }
+        if (k === '-') { e.preventDefault(); setZoom(zoom / 1.1); return; }
+        if (k === '0') { e.preventDefault(); setZoom(1); return; }
+      }
     });
 
     viewportEl.addEventListener('click', (e) => {
       if (e.target.closest('[data-svl-panel]') || e.target.closest('[data-start]')) return;
       viewportEl.focus();
       if (svlOpen) toggleSVL();
+      // Map through the rendered layout box, not clientWidth: the window can
+      // be fractional-scaled, so rect.width and clientWidth differ by a few
+      // pixels. Using clientWidth as both the origin size and the click scale
+      // put clicks up to ~1px off, which misses link edges.
       const r = viewportEl.getBoundingClientRect();
-      const x = Math.max(0, Math.min(pageW - 1, e.clientX - r.left));
-      const y = Math.max(0, Math.min(pageH - 1, e.clientY - r.top));
+      const sx = pageW / Math.max(1, r.width);
+      const sy = pageH / Math.max(1, r.height);
+      const x = Math.max(0, Math.min(pageW - 1, (e.clientX - r.left) * sx));
+      const y = Math.max(0, Math.min(pageH - 1, (e.clientY - r.top) * sy));
       clickAt(x, y).catch(() => {});
     });
 
@@ -5043,10 +5417,15 @@ function makeRealBrowserApp(opts = {}) {
       if (!s) return;
       e.preventDefault();
       const key = e.key;
+      if (e.altKey && key === 'ArrowLeft') { e.preventDefault(); back(); return; }
+      if (e.altKey && key === 'ArrowRight') { e.preventDefault(); forward(); return; }
       if (e.ctrlKey || e.metaKey) {
         const k = key.toLowerCase();
         if (k === 'l') { urlEl.focus(); urlEl.select(); return; }
         if (k === 'r') { reload(); return; }
+        if (k === '+' || k === '=') { setZoom(zoom * 1.1); return; }
+        if (k === '-') { setZoom(zoom / 1.1); return; }
+        if (k === '0') { setZoom(1); return; }
         s.press('Control+' + key).catch(() => {});
         return;
       }
@@ -5105,11 +5484,16 @@ function makeRealBrowserApp(opts = {}) {
     // Open a real local page by default when possible; fall back to example.com
     // when the OS is not being served over HTTP (file://, exotic origins).
     const DEFAULT_URL = location.protocol.startsWith('http')
-      ? (location.origin + '/testpage.html')
+      ? new URL('testpage.html', location.href).href
       : 'https://example.com/';
     // Add the starting page to history. If it is not recorded, Back has nowhere
     // to go after the first navigation.
+    loadHistory();
+    updateNavButtons();
+    // Restore the last page when reopening the app; otherwise start at the
+    // local test page (or example.com when not served over HTTP).
     if (initial) go(initial, true);
+    else if (history.length) go(history[hindex], true);
     else go(DEFAULT_URL, true);
   }
 
@@ -6958,6 +7342,11 @@ function makeSeedApp(opts = {}) {
   return app;
 }
 
+function makeDefaultBrowserApp(opts = {}) {
+  if (currentDefaultBrowser === 'real' && window.TinyBrowserApp) return makeRealBrowserApp(opts);
+  return makeBrowserApp(opts);
+}
+
 const DESKTOP_APPS = [
   { name: 'terminal', label: 'Terminal', icon: '»' },
   { name: 'browser', label: 'Browser', icon: '◧' },
@@ -6983,8 +7372,8 @@ appRegistry.set('calculator', {
 });
 appRegistry.set('browser', {
     name: 'browser', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
-    desc: 'rendered browser · links, forms, CSS/JS · SVL transcript',
-    create: (opts) => (window.TinyBrowserApp ? makeRealBrowserApp(opts) : makeBrowserApp(opts)),
+    desc: 'default browser · links, forms, CSS/JS · SVL transcript',
+    create: (opts) => makeDefaultBrowserApp(opts),
   });
   appRegistry.set('browser-svl', {
     name: 'browser-svl', label: 'Browser (SVL)', icon: '◧', kind: 'app', priority: 2, baseMem: 4096,
@@ -7166,6 +7555,7 @@ function wireChrome() {
  * Everything is local to the browser and persisted in localStorage. */
 const THEME_KEY = 'qminsky_theme_v1';
 const LANG_KEY = 'qminsky_lang_v1';
+const BROWSER_KEY = 'qminsky_default_browser_v1';
 const NOTIFY_KEY = 'qminsky_notifications_v1';
 const I18N = {
   en: {
@@ -7183,12 +7573,15 @@ const I18N = {
     'search.noResults': 'No matches.',
     'settings.theme': 'Theme',
     'settings.language': 'Language',
+    'settings.defaultBrowser': 'Default browser',
+    'settings.browserSvl': 'SVL (text/links/forms)',
+    'settings.browserReal': 'Real (rendered)',
     'settings.dark': 'Dark',
     'settings.light': 'Light',
     'settings.english': 'English',
     'settings.spanish': 'Spanish',
     'settings.resetWorkspace': 'Reset workspace',
-    'settings.hint': 'Theme and language are stored locally in this browser.',
+    'settings.hint': 'Theme, language, and the default browser are stored locally in this browser.',
     'notifications.empty': 'No notifications yet.',
     'notifications.clear': 'Clear notifications',
     'taskbar.search': 'Search',
@@ -7200,7 +7593,8 @@ const I18N = {
     'notify.boot': 'QMinSky OS booted',
     'notify.bootBody': 'Scheduler and control plane online.',
     'notify.theme': 'Theme changed',
-    'notify.lang': 'Language changed'
+    'notify.lang': 'Language changed',
+    'notify.browser': 'Default browser changed'
   },
   es: {
     'start.title': 'QMinSky OS',
@@ -7217,12 +7611,15 @@ const I18N = {
     'search.noResults': 'Sin coincidencias.',
     'settings.theme': 'Tema',
     'settings.language': 'Idioma',
+    'settings.defaultBrowser': 'Navegador predeterminado',
+    'settings.browserSvl': 'SVL (texto/enlaces/formularios)',
+    'settings.browserReal': 'Real (renderizado)',
     'settings.dark': 'Oscuro',
     'settings.light': 'Claro',
     'settings.english': 'Inglés',
     'settings.spanish': 'Español',
     'settings.resetWorkspace': 'Restablecer espacio de trabajo',
-    'settings.hint': 'El tema y el idioma se guardan localmente en este navegador.',
+    'settings.hint': 'El tema, el idioma y el navegador predeterminado se guardan localmente en este navegador.',
     'notifications.empty': 'Aún no hay notificaciones.',
     'notifications.clear': 'Borrar notificaciones',
     'taskbar.search': 'Buscar',
@@ -7234,11 +7631,13 @@ const I18N = {
     'notify.boot': 'QMinSky OS iniciado',
     'notify.bootBody': 'Planificador y plano de control en línea.',
     'notify.theme': 'Tema cambiado',
-    'notify.lang': 'Idioma cambiado'
+    'notify.lang': 'Idioma cambiado',
+    'notify.browser': 'Navegador predeterminado cambiado'
   }
 };
 let currentTheme = 'dark';
 let currentLang = 'en';
+let currentDefaultBrowser = 'svl';
 let notifications = [];
 let shellResults = [];
 let shellResultIndex = 0;
@@ -7247,6 +7646,8 @@ try {
   currentTheme = localStorage.getItem(THEME_KEY) === 'light' ? 'light' : 'dark';
   const savedLang = localStorage.getItem(LANG_KEY);
   currentLang = savedLang && I18N[savedLang] ? savedLang : 'en';
+  const savedBrowser = localStorage.getItem(BROWSER_KEY);
+  currentDefaultBrowser = savedBrowser === 'real' ? 'real' : 'svl';
 } catch (e) { /* private mode */ }
 document.documentElement.dataset.theme = currentTheme;
 document.documentElement.lang = currentLang;
@@ -7290,6 +7691,14 @@ function renderSettingsControls() {
     const es = lang.querySelector('option[value="es"]');
     if (en) en.textContent = t('settings.english');
     if (es) es.textContent = t('settings.spanish');
+  }
+  const browser = $('#shellBrowserSelect');
+  if (browser) {
+    browser.value = currentDefaultBrowser;
+    const svl = browser.querySelector('option[value="svl"]');
+    const real = browser.querySelector('option[value="real"]');
+    if (svl) svl.textContent = t('settings.browserSvl');
+    if (real) real.textContent = t('settings.browserReal');
   }
 }
 
@@ -7339,6 +7748,14 @@ function applyLanguage(lang, opts = {}) {
   const sel = $('#shellLangSelect');
   if (sel) sel.value = currentLang;
   if (opts.notify) notify(t('notify.lang'), `${t('settings.language')}: ${currentLang === 'es' ? t('settings.spanish') : t('settings.english')}`, 'ok');
+}
+
+function applyDefaultBrowser(browser, opts = {}) {
+  currentDefaultBrowser = browser === 'real' ? 'real' : 'svl';
+  try { localStorage.setItem(BROWSER_KEY, currentDefaultBrowser); } catch (e) { /* private mode */ }
+  const sel = $('#shellBrowserSelect');
+  if (sel) sel.value = currentDefaultBrowser;
+  if (opts.notify) notify(t('notify.browser'), currentDefaultBrowser === 'real' ? t('settings.browserReal') : t('settings.browserSvl'), 'ok');
 }
 
 function loadNotifications() {
@@ -7577,6 +7994,8 @@ function wireShellPanel() {
   if (themeSel) themeSel.addEventListener('change', () => applyTheme(themeSel.value, { notify: true }));
   const langSel = $('#shellLangSelect');
   if (langSel) langSel.addEventListener('change', () => applyLanguage(langSel.value, { notify: true }));
+  const browserSel = $('#shellBrowserSelect');
+  if (browserSel) browserSel.addEventListener('change', () => applyDefaultBrowser(browserSel.value, { notify: true }));
   const reset = $('#shellResetWorkspace');
   if (reset) reset.addEventListener('click', () => {
     // Drop the beforeunload saver so removing the key is not immediately
@@ -7612,48 +8031,50 @@ function wireShellPanel() {
 /* ================================================================ boot */
 async function boot() {
   const t0 = performance.now();
+  window.__bootMarks = [];
+  const bootMark = (name) => window.__bootMarks.push([name, Math.round(performance.now() - t0)]);
   if (bootEl) {
     bootEl.inert = false;
     bootEl.removeAttribute('aria-hidden');
   }
   setBoot(0.04, 'reading qminsky control plane…', 'qminsky_qsim_batch.wasm · qminsky_grover256.wasm');
-  // Warm the SVL/WASM browser engine and DOM parser with a local page.
-  // The fetch is async and does not block boot; the first Browser window
-  // reuses the loaded module instead of paying WASM startup.
-  if (window.SvlBrowser) {
-    SvlBrowser.runFetch(location.origin + '/tinybrowser/ui_test.html').catch(() => {});
-  }
-  await sleep(140);
-  setBoot(0.18, 'loading qsim batch kernel…', 'qminsky_qsim_batch.wasm');
-  try {
-    await loadQsim();
-    setBoot(0.36, 'qsim online', `${QSIM_PAGES} pages · ${QSIM_AMPS} amplitudes`);
-  } catch (e) {
+  bootMark('start');
+  // Warm the SVL/WASM browser engine after the desktop is up, not during
+  // boot: compiling browser.wasm is synchronous on the main thread and would
+  // hold the boot screen. The first Browser window after the warm is fast;
+  // open immediately after boot and it pays the same startup once.
+  setTimeout(() => {
+    if (window.SvlBrowser) {
+      SvlBrowser.runFetch(location.origin + '/tinybrowser/ui_test.html', { js: false }).catch(() => {});
+    }
+  }, 4000);
+  await sleep(80);
+  bootMark('before-kernels');
+  setBoot(0.18, 'loading qsim/grover kernels…', 'qminsky_qsim_batch.wasm · qminsky_grover256.wasm');
+  // Start both kernel compiles at once: they are independent and share no
+  // state, so sequential loading wastes one kernel's compile time while the
+  // other is already loaded.
+  const qsimTask = loadQsim().then(() => {
+    setBoot(0.30, 'qsim online', `${QSIM_PAGES} pages · ${QSIM_AMPS} amplitudes`);
+  }).catch((e) => {
     console.warn('qsim load failed', e);
-    setBoot(0.36, 'qsim module not found', 'qsim and qminsky will be offline');
-  }
-  await sleep(140);
-  setBoot(0.48, 'loading grover kernel…', 'qminsky_grover256.wasm');
-  try {
-    await loadGrover();
-    setBoot(0.66, 'grover online', `${G_PAGES} pages · ${G_PAGES * 64} hash slots`);
-  } catch (e) {
+    setBoot(0.30, 'qsim module not found', 'qsim and qminsky will be offline');
+  });
+  const groverTask = loadGrover().then(() => {
+    setBoot(0.44, 'grover online', `${G_PAGES} pages · ${G_PAGES * 64} hash slots`);
+  }).catch((e) => {
     console.warn('grover load failed', e);
-    setBoot(0.66, 'grover module not found', 'qgrep will report an offline kernel');
-  }
-  await sleep(140);
-  // Preload the full Tanakh (WLC, ~2.66M chars) for `llm train tanakh`. The
-  // fetch is non-blocking: the shell boots immediately and the corpus is
-  // ready a moment later; if it fails, `llm train tanakh` says so.
-  fetch('tanakh.txt', { cache: 'no-store' }).then((r) => {
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    return r.text();
-  }).then((t) => { OS.llmTanakh = t; })
-    .catch((e) => { console.warn('tanakh preload failed', e); OS.llmTanakh = null; });
+    setBoot(0.44, 'grover module not found', 'qgrep will report an offline kernel');
+  });
+  await Promise.all([qsimTask, groverTask]);
+  bootMark('kernels');
+  setBoot(0.58, OS.qsimEx && OS.groverEx ? 'kernels online' : 'kernels partially online',
+    OS.qsimEx && OS.groverEx ? `${QSIM_PAGES}/${G_PAGES} wasm pages ready` : 'one kernel unavailable');
   setBoot(0.76, 'mounting virtual filesystem…', 'qminsky_os_fs_v1 · localStorage');
   OS.fs = loadFS();
   initFSSync();
-  await sleep(140);
+  bootMark('fs');
+  bootMark('desktop-before');
   setBoot(0.86, 'starting scheduler and control plane…', '4 registers · 6 steps · 8-way batched');
   buildDesktopIcons();
   buildStartMenu();
@@ -7662,6 +8083,7 @@ async function boot() {
   applyTheme(currentTheme);
   applyLanguage(currentLang, { notify: false });
   startClock();
+  bootMark('chrome');
 
   const desktop = $('#desktop');
   if (desktop) desktop.hidden = false;
@@ -7679,6 +8101,7 @@ async function boot() {
   shell.win = win;
 
   installGlobalShortcuts();
+  bootMark('before-restore');
   window.addEventListener('beforeunload', saveWorkspace);
   restoreWorkspace();
   saveWorkspace();
@@ -7689,7 +8112,7 @@ async function boot() {
   startScheduler();
   renderTaskbar();
   updateTaskMetrics();
-
+  bootMark('ready');
   bootEl.classList.add('gone');
   bootEl.inert = true;
   bootEl.setAttribute('aria-hidden', 'true');
@@ -7698,6 +8121,17 @@ async function boot() {
   shell.printLine(`QMinSky OS booted in ${(performance.now() - t0).toFixed(0)} ms. Type help, qgrep quantum, qsim, or open an app from the Start menu.`, 'ok');
   notify(t('notify.boot'), t('notify.bootBody'), 'ok');
   console.log('QMinSky OS booted', { ms: performance.now() - t0, processes: OS.processes.length, wasm: { qsim: !!OS.qsimEx, grover: !!OS.groverEx } });
+
+  // Tanakh is 2.66 MB; fetching it on the critical path held the main thread
+  // for ~1s before the desktop appeared. Start it after boot so
+  // `llm train tanakh` still works a few seconds later.
+  setTimeout(() => {
+    fetch('tanakh.txt', { cache: 'no-store' }).then((r) => {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.text();
+    }).then((t) => { OS.llmTanakh = t; })
+      .catch((e) => { console.warn('tanakh preload failed', e); OS.llmTanakh = null; });
+  }, 2500);
 }
 
 // Register the offline app shell. The worker precaches the boot, editor and
