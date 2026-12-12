@@ -4218,6 +4218,84 @@ function makeBrowserApp(opts = {}) {
     return (body.children || []).some((c) => !SVL_SKIP_TAGS.has(c.tag));
   };
 
+  const SVL_MAX_CSS_BYTES = 4 * 1024 * 1024;
+
+  const svlsAbsUrl = (u, base) => {
+    try { return new URL(u, base).href; } catch (e) { return null; }
+  };
+
+  const svlsRewriteCssUrls = (css, baseUrl) => css.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/g, (m, q, raw) => {
+    const abs = svlsAbsUrl(raw.trim(), baseUrl);
+    if (!abs) return m;
+    const safe = abs.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `url("${safe}")`;
+  });
+
+  const svlsCleanCss = (css) => {
+    const sep = css.search(/\r?\n\r?\n/);
+    if (sep !== -1) {
+      const head = css.slice(0, sep);
+      if (/^HTTP\//.test(head.trim()) || /Content-(Length|Type|Encoding|Location|Transfer-Encoding):/i.test(head)) {
+        return css.slice(sep + 2);
+      }
+    }
+    return css;
+  };
+
+  const svlsFetchCss = async (url, depth, seen) => {
+    if (depth > 2 || seen.has(url)) return '';
+    seen.add(url);
+    try {
+      const res = await fetch('/proxy?url=' + encodeURIComponent(url), { credentials: 'same-origin' });
+      if (!res.ok) return '';
+      const css = await res.text();
+      if (!css || css.length > SVL_MAX_CSS_BYTES) return '';
+      return svlsRewriteCssUrls(svlsCleanCss(css), url);
+    } catch (e) { return ''; }
+  };
+
+  const svlsCollectCss = (root, baseUrl, links, styles, depth) => {
+    if (!root || depth > 12) return;
+    if (root.tag === 'link') {
+      const rel = String(root.attrs.rel || '').toLowerCase();
+      if (rel.indexOf('stylesheet') !== -1 && root.attrs.href) {
+        const abs = svlsAbsUrl(root.attrs.href, baseUrl);
+        if (abs) links.push(abs);
+      }
+    } else if (root.tag === 'style' && root.text) {
+      styles.push(root.text);
+    }
+    for (const c of root.children || []) svlsCollectCss(c, baseUrl, links, styles, depth + 1);
+  };
+
+  const svlsLoadPageCss = (root, baseUrl, styleEl) => {
+    const links = [], styles = [];
+    svlsCollectCss(root, baseUrl, links, styles, 0);
+    if (!links.length && !styles.length) return;
+    const parts = styles.slice();
+    const seen = new Set();
+    Promise.all(links.slice(0, 12).map((u) => svlsFetchCss(u, 0, seen)))
+      .then((csses) => {
+        for (const c of csses) if (c) parts.push(c);
+        if (parts.length) styleEl.textContent += '\n' + parts.join('\n');
+      })
+      .catch(() => {});
+  };
+
+  const svlsCopyAttrs = (el, node) => {
+    const attrs = node.attrs || {};
+    if (attrs.id) el.id = attrs.id;
+    if (attrs.class) el.className = attrs.class;
+    if (attrs.title) el.title = attrs.title;
+    if (attrs.dir) el.dir = attrs.dir;
+    if (attrs.lang) el.lang = attrs.lang;
+    if (attrs.role) el.setAttribute('role', attrs.role);
+    for (const k of Object.keys(attrs)) {
+      if (k.indexOf('aria-') === 0) el.setAttribute(k, attrs[k]);
+    }
+    return el;
+  };
+
   const svlsRenderTree = (root, url, st, ms, media, banner) => {
     if (!root) return false;
     const body = root.tag === 'html'
@@ -4270,6 +4348,7 @@ function makeBrowserApp(opts = {}) {
       .svl-page [data-svl-inline] { display: inline; }
     `;
     bodyEl.appendChild(style);
+    svlsLoadPageCss(root, baseUrl, style);
 
     const wrap = document.createElement('div');
     wrap.className = 'svl-page';
@@ -4340,6 +4419,7 @@ function makeBrowserApp(opts = {}) {
         if (href.startsWith('#')) {
           const frag = href.slice(1);
           const a = document.createElement('a');
+          svlsCopyAttrs(a, node);
           a.href = '#' + frag;
           if (node.text) a.appendChild(document.createTextNode(node.text));
           for (const child of node.children || []) renderNode(child, a);
@@ -4356,6 +4436,7 @@ function makeBrowserApp(opts = {}) {
         if (!abs || !/^https?:/i.test(abs)) {
           if (/^(mailto|tel):/i.test(href)) {
             const a = document.createElement('a');
+            svlsCopyAttrs(a, node);
             a.href = href;
             a.textContent = node.text || href;
             for (const child of node.children || []) renderNode(child, a);
@@ -4378,6 +4459,7 @@ function makeBrowserApp(opts = {}) {
           return;
         }
         const a = document.createElement('a');
+        svlsCopyAttrs(a, node);
         a.href = abs;
         if (node.text) a.appendChild(document.createTextNode(node.text));
         for (const child of node.children || []) renderNode(child, a);
@@ -4412,6 +4494,7 @@ function makeBrowserApp(opts = {}) {
         el = document.createElement('div');
         el.dataset.svlTag = tag;
       }
+      svlsCopyAttrs(el, node);
       if (node.text) el.appendChild(document.createTextNode(node.text));
       for (const child of node.children || []) renderNode(child, el);
       container.appendChild(el);
