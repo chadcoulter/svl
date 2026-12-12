@@ -292,6 +292,11 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   apps). The active category updates the app pane, and the pane scrolls when a
   category has more apps than the menu height; the menu itself is capped to the
   viewport so it cannot run off the top at the shipped 780×437 headless size.
+- Windows keep a clear left desktop-icon rail (150 px on wide screens, 104 px
+  on narrow screens), so demo icons stay visible when a window is open. Geometry
+  is clamped on create, drag, resize, workspace restore, and viewport changes.
+- A persistent taskbar **Demos** button opens the Start menu on the Demos
+  category; it is hidden only below 420 px, where the Start button remains.
 - Seed app: launched from the start menu and from a desktop icon; auto-derives
   the empty string on open, and `Derive`/Enter re-runs the exact input. Verified
   in a real browser (780×437 headless) with no console/page errors: empty →

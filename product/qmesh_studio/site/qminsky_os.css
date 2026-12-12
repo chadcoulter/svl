@@ -424,6 +424,22 @@ a { color: var(--cyan); }
   z-index: 60;
 }
 .taskbar-apps { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; overflow: hidden; }
+.tb-demos {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid rgba(77, 208, 225, 0.32);
+  border-radius: 8px;
+  background: rgba(16, 38, 48, 0.92);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.tb-demos:hover { border-color: var(--cyan); background: rgba(22, 48, 60, 0.95); }
 .task-app {
   display: inline-flex;
   align-items: center;
@@ -1052,7 +1068,10 @@ a { color: var(--cyan); }
   .desktop-icon { width: 84px; font-size: 10px; }
   .tb-clock { display: none; }
   .taskbar-qsim { display: none; }
-  .window { min-width: 260px; }
+  .window { min-width: 200px; }
+}
+@media (max-width: 420px) {
+  .tb-demos { display: none; }
 }
 /* ---------- browser app ---------- */
 .browser-body a { color: var(--cyan-2); }

@@ -1481,6 +1481,15 @@ function closeWindow(win) {
   removeWindow(win);
 }
 
+/* Keep windows clear of the desktop icon rail on wide screens. */
+const desktopRail = () => {
+  const w = windowsLayer.clientWidth;
+  if (w >= 700) return 150;
+  if (w >= 320) return 104;
+  return 0;
+};
+const minWindowWidth = () => (desktopRail() ? 200 : 260);
+
 class Window {
   constructor(app, opts = {}) {
     this.id = ++OS.windowSeq;
@@ -1575,7 +1584,8 @@ class Window {
       const dy = e.clientY - drag.y;
       let left = drag.left + dx;
       let top = drag.top + dy;
-      left = clamp(left, -160, windowsLayer.clientWidth - 180);
+      const rail = desktopRail();
+      left = clamp(left, rail, windowsLayer.clientWidth - 180);
       top = clamp(top, 48, windowsLayer.clientHeight - 80);
       this.el.style.left = `${left}px`;
       this.el.style.top = `${top}px`;
@@ -1602,9 +1612,11 @@ class Window {
     };
     const move = (e) => {
       if (!drag) return;
-      const w = clamp(drag.w + e.clientX - drag.x, 260, windowsLayer.clientWidth - 8);
+      const rail = desktopRail();
+      const minW = minWindowWidth();
+      const w = clamp(drag.w + e.clientX - drag.x, minW, windowsLayer.clientWidth - rail - 8);
       const h = clamp(drag.h + e.clientY - drag.y, 180, windowsLayer.clientHeight - 96);
-      const left = clamp(drag.left, 8, windowsLayer.clientWidth - w - 8);
+      const left = clamp(drag.left, rail, windowsLayer.clientWidth - w - 8);
       const top = clamp(drag.top, 48, windowsLayer.clientHeight - h - 48);
       this.el.style.width = `${w}px`;
       this.el.style.height = `${h}px`;
@@ -1623,12 +1635,15 @@ class Window {
     handle.addEventListener('pointercancel', end);
   }
   place(opts = {}) {
-    const w = clamp(opts.width || this.app.defaultWidth || 720, 320, windowsLayer.clientWidth - 24);
+    const rail = desktopRail();
+    const minW = minWindowWidth();
+    const maxW = Math.max(minW, windowsLayer.clientWidth - rail - 24);
+    const w = clamp(opts.width || this.app.defaultWidth || 720, minW, maxW);
     const h = clamp(opts.height || this.app.defaultHeight || 480, 220, windowsLayer.clientHeight - 110);
     const off = (OS.windowSeq % 5 - 2) * 22;
     this.el.style.width = `${w}px`;
     this.el.style.height = `${h}px`;
-    this.el.style.left = `${clamp(opts.left != null ? opts.left : (windowsLayer.clientWidth - w) / 2 + off, 12, windowsLayer.clientWidth - w - 12)}px`;
+    this.el.style.left = `${clamp(opts.left != null ? opts.left : (windowsLayer.clientWidth - w) / 2 + off, rail, windowsLayer.clientWidth - w - 12)}px`;
     this.el.style.top = `${clamp(opts.top != null ? opts.top : 72 + (OS.windowSeq % 4) * 16, 52, windowsLayer.clientHeight - h - 12)}px`;
   }
   open(opts = {}) {
@@ -1666,11 +1681,13 @@ function layoutWindows() {
     }
     const curW = parseFloat(win.el.style.width) || win.app.defaultWidth || 720;
     const curH = parseFloat(win.el.style.height) || win.app.defaultHeight || 480;
-    const nw = clamp(curW, 260, w - 24);
+    const rail = desktopRail();
+    const minW = minWindowWidth();
+    const nw = clamp(curW, minW, w - rail - 24);
     const nh = clamp(curH, 190, h - 110);
     win.el.style.width = `${nw}px`;
     win.el.style.height = `${nh}px`;
-    win.el.style.left = `${clamp(parseFloat(win.el.style.left) || (w - nw) / 2, 8, Math.max(8, w - nw - 8))}px`;
+    win.el.style.left = `${clamp(parseFloat(win.el.style.left) || (w - nw) / 2, rail, Math.max(rail, w - nw - 8))}px`;
     win.el.style.top = `${clamp(parseFloat(win.el.style.top) || 72, 52, Math.max(52, h - nh - 12))}px`;
   });
 }
@@ -9145,6 +9162,14 @@ function wireChrome() {
   }
   const qsimBtn = $('#qsimBtn');
   if (qsimBtn) qsimBtn.addEventListener('click', () => { if (startMenu) startMenu.hidden = true; launch('qminsky'); });
+  const demosBtn = $('#demosBtn');
+  if (demosBtn) demosBtn.addEventListener('click', () => {
+    if (!startMenu || startMenu.hidden) {
+      if (startBtn) startBtn.click();
+    }
+    const demosGroup = document.querySelector('[data-start-group="demos"]');
+    if (demosGroup && startMenu && !startMenu.hidden) demosGroup.click();
+  });
   const taskBtn = $('#taskBtn');
   if (taskBtn) taskBtn.addEventListener('click', () => { if (startMenu) startMenu.hidden = true; launch('sysinfo'); });
   const resetBtn = $('#resetOsBtn');
