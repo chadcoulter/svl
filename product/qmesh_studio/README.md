@@ -205,6 +205,18 @@ Workspace persistence saves the browser window and its active tab; a reload
 restores that window with the active tab. Other tabs and their histories are
 not restored yet (follow-up).
 
+### pip and installed programs
+
+`pip install <package>` installs into the in-browser Pyodide Python
+(micropip; pure-Python/Pyodide wheels only). Console-script entry points are
+registered as terminal commands, so after `pip install cowsay` the command
+`cowsay` works like a system program: arguments and quoting
+(`cowsay -t "hello world"`), and `>` redirection writes the output to a file.
+The command registry is kept in localStorage and the package tree in
+IndexedDB, so installed commands survive an OS reload without reinstalling.
+Built-in command names are never replaced; `pip uninstall` removes the
+command.
+
 Build the two kernels and check they still match the shipped bytes:
 
 ```bash
