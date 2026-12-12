@@ -32,7 +32,10 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
+from email.utils import parsedate_to_datetime
 from functools import partial
+from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -350,6 +353,105 @@ def _start_ssh_bridge() -> None:
     print(f"vnc bridge: ws://{SSH_BRIDGE_HOST}:{SSH_BRIDGE_PORT}/vnc?host=<host>&port=<port>", flush=True)
 
 
+COOKIE_JAR = {}  # domain -> list of cookie dicts (single-user local proxy)
+MAX_COOKIES = 2000
+
+
+def _delete_cookie(dom, name, path):
+    lst = COOKIE_JAR.get(dom)
+    if not lst:
+        return
+    COOKIE_JAR[dom] = [c for c in lst if not (c['name'] == name and c['path'] == path)]
+    if not COOKIE_JAR[dom]:
+        COOKIE_JAR.pop(dom, None)
+
+
+def _cookie_matches(c, host, path, scheme):
+    if c.get('secure') and scheme != 'https':
+        return False
+    dom = c['domain'].lstrip('.').lower()
+    if host != dom and not host.endswith('.' + dom):
+        return False
+    cpath = (c.get('path') or '/').rstrip('/') or '/'
+    if cpath == '/':
+        return True
+    return path == cpath or path.startswith(cpath + '/')
+
+
+def _cookie_header(url):
+    u = urlsplit(url)
+    host = (u.hostname or '').lower()
+    path = u.path or '/'
+    scheme = u.scheme
+    now = time.time()
+    seen = set()
+    parts = []
+    for dom in list(COOKIE_JAR.keys()):
+        for c in COOKIE_JAR[dom]:
+            if c.get('expires') and c['expires'] <= now:
+                continue
+            if not _cookie_matches(c, host, path, scheme):
+                continue
+            if c['name'] in seen:
+                continue
+            seen.add(c['name'])
+            parts.append(f"{c['name']}={c['value']}")
+    return '; '.join(parts)
+
+
+def _store_cookies(url, headers):
+    u = urlsplit(url)
+    host = (u.hostname or '').lower()
+    now = time.time()
+    for k, v in headers:
+        if k.lower() != 'set-cookie':
+            continue
+        c = SimpleCookie()
+        try:
+            c.load(v)
+        except Exception:
+            continue
+        for morsel in c.values():
+            dom = (morsel['domain'] or host).lstrip('.').lower()
+            path = (morsel['path'] or '/').rstrip('/') or '/'
+            expires = None
+            if morsel['max-age']:
+                try:
+                    age = int(morsel['max-age'])
+                    if age <= 0:
+                        _delete_cookie(dom, morsel.key, path)
+                        continue
+                    expires = now + age
+                except ValueError:
+                    pass
+            if not expires and morsel['expires']:
+                try:
+                    expires = parsedate_to_datetime(morsel['expires']).timestamp()
+                except Exception:
+                    expires = None
+            cookie = {
+                'name': morsel.key,
+                'value': morsel.value,
+                'domain': dom,
+                'path': path,
+                'secure': bool(morsel['secure']),
+                'expires': expires,
+            }
+            lst = COOKIE_JAR.setdefault(dom, [])
+            for i, old in enumerate(lst):
+                if old['name'] == cookie['name'] and old['path'] == path:
+                    lst[i] = cookie
+                    break
+            else:
+                lst.append(cookie)
+    total = sum(len(v) for v in COOKIE_JAR.values())
+    if total > MAX_COOKIES:
+        for dom in list(COOKIE_JAR):
+            COOKIE_JAR[dom] = COOKIE_JAR[dom][-500:]
+            if not COOKIE_JAR[dom]:
+                COOKIE_JAR.pop(dom, None)
+
+
 class ProxyHandler(SimpleHTTPRequestHandler):
     """Static files for the site, plus /proxy?url=<absolute http(s) url>."""
 
@@ -558,7 +660,7 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             "Host": host_header,
             "Accept": "*/*",
             "Connection": "close",
-            "User-Agent": "qminsky-os-svl-fetch/1.0",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         }
         if method != "GET":
             headers["Content-Length"] = str(len(body or b""))
@@ -569,6 +671,9 @@ class ProxyHandler(SimpleHTTPRequestHandler):
                 headers[k] = v
         if method == "POST":
             headers.setdefault("Content-Type", "application/x-www-form-urlencoded")
+        cookie = _cookie_header(target)
+        if cookie:
+            headers["Cookie"] = cookie
         if scheme == "https":
             conn = http.client.HTTPSConnection(host, port, timeout=timeout)
         else:
@@ -582,7 +687,9 @@ class ProxyHandler(SimpleHTTPRequestHandler):
                 resp_body = resp.read(max_body + 1)
                 if len(resp_body) > max_body:
                     raise ValueError("limit")
-            return resp.status, resp.reason, resp.getheaders(), resp_body
+            out_headers = resp.getheaders()
+            _store_cookies(target, out_headers)
+            return resp.status, resp.reason, out_headers, resp_body
         finally:
             conn.close()
 
