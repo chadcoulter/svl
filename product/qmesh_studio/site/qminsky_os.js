@@ -1225,13 +1225,20 @@ function snapshotWorkspace() {
     let st = null;
     try { st = w.app && w.app.getCurrent ? w.app.getCurrent() : null; } catch (e) { st = null; }
     const hist = st && Array.isArray(st.history) && st.history.length ? st.history.slice(-200) : null;
+    const hscrolls = st && Array.isArray(st.historyScrolls) && st.historyScrolls.length ? st.historyScrolls.slice(-200) : null;
     return {
       name: w.app.name,
+      winId: w.id,
       url,
       scrollX: st && Number.isFinite(st.scrollX) ? Math.round(st.scrollX) : null,
       scrollY: st && Number.isFinite(st.scrollY) ? Math.round(st.scrollY) : null,
       history: hist,
       historyIndex: hist && st && Number.isFinite(st.index) ? Math.max(0, Math.min(hist.length - 1, st.index)) : null,
+      historyScrolls: hscrolls && hist && hscrolls.length === hist.length ? hscrolls : null,
+      historyKey: st && typeof st.historyKey === 'string' ? st.historyKey : null,
+      // App-specific window state (editor buffer/path, terminal cwd/history).
+      // Apps opt in with a getState/setState pair; browser windows return null.
+      state: w.app && typeof w.app.getState === 'function' ? w.app.getState() : null,
       left: Math.round(r.left),
       top: Math.round(r.top),
       width: Math.round(r.width),
@@ -1242,7 +1249,14 @@ function snapshotWorkspace() {
   });
 }
 
-function saveWorkspace() {
+var workspaceRestoreGuardUntil = 0;
+
+function saveWorkspace(force) {
+  // While a restore is creating its windows, live browser apps may still be
+  // at their pre-restore scroll (or y=0) and would overwrite the restored
+  // snapshot with a transient state.  Suppress those autosaves for a few
+  // seconds; the restore itself forces one final write from the snapshot.
+  if (!force && Date.now() < workspaceRestoreGuardUntil) return;
   try {
     localStorage.setItem(WORKSPACE_KEY, JSON.stringify({ savedAt: Date.now(), windows: snapshotWorkspace() }));
   } catch (e) {
@@ -1257,23 +1271,63 @@ function restoreWorkspace() {
   } catch (e) {
     return;
   }
-  if (!data || !Array.isArray(data.windows) || !data.windows.length) return;
+  // Ignore transient autosaves from the pre-restore windows; the final write
+  // below is forced and comes from the snapshot, not the live y=0 state.
+  workspaceRestoreGuardUntil = Date.now() + 3000;
+  if (!data || !Array.isArray(data.windows) || !data.windows.length) {
+    saveWorkspace(true);
+    return;
+  }
   const shellWs = data.windows.find((w) => w.name === 'shell');
+  // Replace windows from a previous restore instead of skipping them.  The
+  // saved winId is an identity for restore, not a live window; leaving the
+  // old restored windows in place makes a second restore duplicate the
+  // browser windows and silently ignore their snapshots.
+  const savedIds = new Set(data.windows.map((w) => w.winId).filter((id) => id != null));
+  for (const old of OS.windows.slice()) {
+    if (old.app && old.app.name === 'shell') continue;
+    if (old._restoreId != null || (old.id != null && savedIds.has(old.id))) {
+      try { if (old.app && typeof old.app.destroy === 'function') old.app.destroy(); } catch (e) {}
+      removeWindow(old);
+    }
+  }
   if (shellWs && OS.shells[0] && OS.shells[0].win) {
     const w = OS.shells[0].win;
     if (shellWs.maximized) w.toggleMaximize();
     else w.place({ left: shellWs.left, top: shellWs.top, width: shellWs.width, height: shellWs.height });
   }
   for (const ws of data.windows) {
-    if (ws.name === 'shell') continue;
-    if (OS.windows.some((w) => w.app && w.app.name === ws.name && !w.minimized)) continue;
+    if (ws.name === 'shell') {
+      // The boot shell is the live shell; restore its app state (cwd/history)
+      // on it instead of skipping it, which used to drop the restored cwd.
+      const sw = OS.shells[0] && OS.shells[0].win;
+      if (sw && ws.winId != null) sw._restoreId = ws.winId;
+      if (sw && ws.state && sw.app && typeof sw.app.setState === 'function') {
+        try { sw.app.setState(ws.state); } catch (e) { console.warn('qminsky: workspace restore state failed for', ws.name, e); }
+      } else if (!sw) {
+        const win = launch('shell', { force: true, persist: false });
+        if (win) {
+          win._restoreId = ws.winId;
+          ws.winId = win.id;
+          win._restoreId = win.id;
+          if (ws.state && win.app && typeof win.app.setState === 'function') {
+            try { win.app.setState(ws.state); } catch (e) { console.warn('qminsky: workspace restore state failed for', ws.name, e); }
+          }
+        }
+      }
+      continue;
+    }
+    // Restore every window, including multiple instances of the same app.
+    // The window id (not the app name) identifies a restored window so
+    // e.g. two Browser (SVL) windows do not suppress each other.
+    if (ws.winId && OS.windows.some((w) => w._restoreId === ws.winId)) continue;
     try {
       let url = ws.url;
       if (!url && ws.name && ws.name.indexOf('site:') === 0) {
         const def = appRegistry.get(ws.name);
         if (def && def.siteUrl) url = def.siteUrl;
       }
-      const opts = { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true };
+      const opts = { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true, persist: false };
       if (url) opts.url = url;
       if (Number.isFinite(ws.scrollX) && Number.isFinite(ws.scrollY)) {
         opts.scroll = { x: ws.scrollX, y: ws.scrollY };
@@ -1281,13 +1335,47 @@ function restoreWorkspace() {
       if (Array.isArray(ws.history) && ws.history.length) {
         opts.history = ws.history;
         opts.historyIndex = Number.isFinite(ws.historyIndex) ? ws.historyIndex : ws.history.length - 1;
+        if (Array.isArray(ws.historyScrolls)) opts.historyScrolls = ws.historyScrolls;
+        if (typeof ws.historyKey === 'string' && ws.historyKey) opts.historyKey = ws.historyKey;
       }
       const win = launch(ws.name, opts);
-      if (win && ws.maximized) win.toggleMaximize();
+      if (win) {
+        // Persist the restored entry with the live window id so a reload
+        // keeps the same identity, while _restoreId marks it as a restored
+        // instance for cleanup on the next restore.
+        win._restoreId = ws.winId;
+        ws.winId = win.id;
+        win._restoreId = win.id;
+        // Restore app-specific state (editor buffer/path, terminal cwd/history).
+        if (ws.state && win.app && typeof win.app.setState === 'function') {
+          try { win.app.setState(ws.state); } catch (e) { console.warn('qminsky: workspace restore state failed for', ws.name, e); }
+        }
+        // The snapshot's top-level scroll can lag behind its per-URL history
+        // entries (the browser app may have y=0 while historyScrolls[index]
+        // already holds the restored position).  Normalize from the history
+        // entry so the final snapshot has a consistent current scroll.
+        if (Array.isArray(ws.historyScrolls) && Array.isArray(ws.history) &&
+            Number.isFinite(ws.historyIndex) && ws.historyIndex >= 0 &&
+            ws.historyIndex < ws.historyScrolls.length) {
+          const hs = ws.historyScrolls[ws.historyIndex];
+          if (hs && Number.isFinite(hs.y)) ws.scrollY = hs.y;
+          if (hs && Number.isFinite(hs.x)) ws.scrollX = hs.x;
+        }
+        if (ws.maximized) win.toggleMaximize();
+      }
     } catch (e) {
       console.warn('qminsky: workspace restore failed for', ws.name, e);
     }
   }
+  // Persist the restored snapshot with the live window ids immediately.  The
+  // browser apps apply their saved scrolls asynchronously after launch, so
+  // saving from the snapshot (not the still-at-top live state) keeps the
+  // workspace correct before a reload.
+  data.savedAt = Date.now();
+  // Write the normalized snapshot itself (not the live windows, which may
+  // still report y=0 before the browser app applies its restored scroll),
+  // and keep the guard active so transient autosaves cannot overwrite it.
+  try { localStorage.setItem(WORKSPACE_KEY, JSON.stringify(data)); } catch (e) {}
 }
 
 function tileWindow(dir) {
@@ -1618,7 +1706,7 @@ function launch(name, opts = {}) {
   if (name === 'qminsky') OS.qminskyApp = app;
   if (name === 'sysinfo') OS.sysinfoApp = app;
   renderTaskbar();
-  saveWorkspace();
+  if (opts.persist !== false) saveWorkspace();
   return win;
 }
 
@@ -1716,6 +1804,18 @@ class Shell {
     this.onFocus = null;
   }
   prompt() { return `qminsky:${this.cwd}$ `; }
+  getState() {
+    return { cwd: this.cwd, history: this.history.slice(-120) };
+  }
+  setState(st) {
+    if (!st) return;
+    if (typeof st.cwd === 'string') this.cwd = normalizePath(st.cwd, '/');
+    if (Array.isArray(st.history)) {
+      this.history = st.history.slice(-120);
+      this.historyIdx = this.history.length;
+    }
+    if (this.promptEl) this.promptEl.textContent = this.prompt();
+  }
   mount(body, win) {
     this.win = win;
     body.innerHTML = `
@@ -4564,11 +4664,11 @@ function makeBrowserApp(opts = {}) {
 
   const HIST_KEY = 'qminsky_browser_history_v1';
   const saveHistory = () => {
-    try { localStorage.setItem(HIST_KEY, JSON.stringify(history.slice(-200))); } catch (e) {}
+    try { localStorage.setItem(historyStorageKey(), JSON.stringify(history.slice(-200))); } catch (e) {}
   };
   const loadHistory = () => {
     try {
-      const raw = localStorage.getItem(HIST_KEY);
+      const raw = localStorage.getItem(historyStorageKey());
       if (!raw) return;
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) {
@@ -4580,6 +4680,11 @@ function makeBrowserApp(opts = {}) {
   const updateNavButtons = () => {
     if (backEl) backEl.disabled = hindex <= 0;
     if (forwardEl) forwardEl.disabled = hindex < 0 || hindex >= history.length - 1;
+  };
+
+  const alignScrolls = () => {
+    while (scrolls.length < history.length) scrolls.push({ x: 0, y: 0 });
+    if (scrolls.length > history.length) scrolls.length = history.length;
   };
   const scheduleMetaRefresh = (root, pageUrl, atToken) => {
     if (!root) return;
@@ -4938,6 +5043,13 @@ function makeRealBrowserApp(opts = {}) {
   let session = null;
   let history = [];
   let hindex = -1;
+  let scrolls = [];
+  const alignScrolls = () => {
+    while (scrolls.length < history.length) scrolls.push({ x: 0, y: 0 });
+    if (scrolls.length > history.length) scrolls.length = history.length;
+  };
+  let historyRestore = false;
+  let historyKey = opts.historyKey || null;
   let scrollX = 0;
   let scrollY = 0;
   let pendingScroll = null;
@@ -4957,7 +5069,24 @@ function makeRealBrowserApp(opts = {}) {
   let lastHtml = '';
   let lastUrl = '';
   let lastTitle = '';
+  let currentShot = '';
   let svlOpen = false;
+  // Tabs (one engine page per tab in the window context). The closure
+  // navigation functions capture activeTabId and drop their UI updates when
+  // the active tab changes mid-flight.
+  let tabs = [];
+  let activeTabId = null;
+  let tabSeq = 0;
+  let tabGen = 0;
+  const MAX_TABS = 8;
+  const markTabStale = (id) => { const t = tabs.find((x) => x.id === id); if (t) t.stale = true; };
+  let navOps = 0;
+  const setNavBusy = (busy) => {
+    navOps += busy ? 1 : -1;
+    const b = navOps > 0;
+    if (goEl) goEl.disabled = b;
+    if (reloadEl) reloadEl.disabled = b;
+  };
   let refreshStar = () => {};
   let metaTimer = 0;
   let metaGen = 0;
@@ -4971,13 +5100,12 @@ function makeRealBrowserApp(opts = {}) {
   let zoomOutEl = null;
   let urlEl = null, statusEl = null, viewportEl = null, imgEl = null, loadingEl = null;
   let newEl = null, findEl = null, findGoEl = null, installBtn = null;
+  let tabstripEl = null;
+  let refreshTabLabels = () => {};
   let svlPanelEl = null, svlBtn = null, backEl = null, forwardEl = null, reloadEl = null, goEl = null, startEl = null;
   let resizeObserver = null;
   let resizeTimer = null;
-  const HIST_KEY = 'qminsky_browser_history_real_v1';
-  if (opts.scroll && Number.isFinite(opts.scroll.x) && Number.isFinite(opts.scroll.y)) {
-    pendingScroll = { x: opts.scroll.x, y: opts.scroll.y };
-  }
+  const historyStorageKey = () => 'qminsky_browser_history_real_' + (historyKey || 'legacy') + '_v1';
   const debugLog = [];
   const dbg = (m) => {
     debugLog.push(m + ' @' + Math.round(performance.now()));
@@ -5313,9 +5441,19 @@ function makeRealBrowserApp(opts = {}) {
 
   const update = (s, banner) => {
     if (!s) return;
+    if (s.screenshot) currentShot = s.screenshot;
     current = s.url || current;
     refreshStar();
     lastTitle = s.title || '';
+    // Keep the active tab record in step so the strip label reflects the
+    // page without waiting for the next switch/save.
+    const activeRec = tabs.find((t) => t.id === activeTabId);
+    if (activeRec) {
+      activeRec.lastTitle = lastTitle;
+      activeRec.lastUrl = lastUrl;
+      activeRec.screenshot = currentShot;
+    }
+    refreshTabLabels();
     lastHtml = s.html || '';
     lastUrl = s.url || current;
     // Any new page invalidates the transcript/media snapshot: the status line
@@ -5465,15 +5603,36 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const applyPendingScroll = (tokenId) => {
-    if (!pendingScroll || !session) return;
+    if (!pendingScroll) return;
     const p = pendingScroll;
-    pendingScroll = null;
-    const run = () => {
-      if (tokenId !== token) return;
-      session.page.evaluate(({ x, y }) => { window.scrollTo(x, y); }, p).catch(() => {});
-    };
-    setTimeout(run, 0);
-    setTimeout(run, 250);
+    const log = (m) => { try { (window.__scrollLog = window.__scrollLog || []).push(m); } catch (e) {} };
+    log({ event: 'apply', p, hasSession: !!session, token: tokenId, now: token });
+    if (!session) return;
+    let done = false;
+    const run = (delay) => setTimeout(() => {
+      if (done || tokenId !== token || !pendingScroll) return;
+      session.page.evaluate(({ x, y }) => {
+        window.scrollTo(x, y);
+        return { x: window.scrollX, y: window.scrollY };
+      }, p).then((res) => {
+        log({ event: 'result', delay, res, p });
+        if (res && Math.abs(res.y - p.y) < 2 && Math.abs(res.x - p.x) < 2) {
+          done = true;
+          // Keep the app's own scroll state in sync: the workspace snapshot
+          // reads this synchronously, and the 700 ms poll can be throttled
+          // while a restored window is backgrounded.
+          scrollX = res.x;
+          scrollY = res.y;
+          if (historyRestore && hindex >= 0 && hindex < scrolls.length) {
+            scrolls[hindex] = { x: res.x, y: res.y };
+          }
+          historyRestore = false;
+          if (updateStatus) updateStatus();
+          pendingScroll = null;
+        }
+      }).catch((err) => log({ event: 'error', delay, msg: String(err && err.message ? err.message : err) }));
+    }, delay);
+    [0, 250, 750, 1500, 3000].forEach((d) => run(d));
   };
 
   const startScrollPoll = () => {
@@ -5482,12 +5641,20 @@ function makeRealBrowserApp(opts = {}) {
       if (!session) return;
       try {
         const st = await session.page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
-        if (st && Number.isFinite(st.x) && Number.isFinite(st.y)) { scrollX = st.x; scrollY = st.y; }
+        if (st && Number.isFinite(st.x) && Number.isFinite(st.y)) {
+          scrollX = st.x;
+          scrollY = st.y;
+          // Keep the current history entry's scroll live, but not while a
+          // back/forward restore is in flight (the page may still be at 0).
+          if (!historyRestore && hindex >= 0 && hindex < scrolls.length) {
+            scrolls[hindex] = { x: scrollX, y: scrollY };
+          }
+        }
       } catch (e) {}
     }, 700);
   };
 
-  const go = async (raw, add = true) => {
+  const go = async (raw, add = true, restoreScroll = null) => {
     let input = String(raw || '');
     const trimmed = input.trim();
     // Multi-word input that is not an absolute URL or a local path is a web
@@ -5499,6 +5666,13 @@ function makeRealBrowserApp(opts = {}) {
     const parsed = normalizeBrowserUrl(input);
     if (parsed.error) { if (statusEl) statusEl.textContent = parsed.error; return; }
     let url = parsed.url;
+    if (restoreScroll && Number.isFinite(restoreScroll.x) && Number.isFinite(restoreScroll.y)) {
+      pendingScroll = { x: restoreScroll.x, y: restoreScroll.y };
+      historyRestore = true;
+    } else {
+      pendingScroll = null;
+      historyRestore = false;
+    }
     if (urlEl) urlEl.value = url;
     if (!navigator.onLine) {
       const cached = await bcGet(url).catch(() => null);
@@ -5523,20 +5697,21 @@ function makeRealBrowserApp(opts = {}) {
       }
     }
     const mine = ++token;
-    if (goEl) goEl.disabled = true;
-    if (backEl) backEl.disabled = true;
-    if (forwardEl) forwardEl.disabled = true;
-    if (reloadEl) reloadEl.disabled = true;
+    const myTabId = activeTabId;
+    setNavBusy(true);
     if (loadingEl) loadingEl.style.display = 'flex';
     if (statusEl) statusEl.textContent = `loading ${url} …`;
     try {
       dbg('ensure');
       let s = await ensure();
+      if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
       dbg('ensure done');
       s = await syncViewport(s);
+      if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
       dbg('sync call done');
       const st = await s.navigate(url);
       dbg('nav done ' + (st && st.url));
+      if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
       if (mine !== token) return;
       if (add) { pushHistory(url); saveHistory(); updateNavButtons(); }
       update(st, '');
@@ -5568,11 +5743,10 @@ function makeRealBrowserApp(opts = {}) {
       if (statusEl) statusEl.textContent = 'browser: ' + (err && err.message ? err.message : err);
       if (loadingEl) loadingEl.style.display = 'none';
     } finally {
-      if (mine === token) {
-        if (goEl) goEl.disabled = false;
-        if (reloadEl) reloadEl.disabled = false;
+      if (mine === token && activeTabId === myTabId) {
         if (loadingEl) loadingEl.style.display = 'none';
       }
+      setNavBusy(false);
     }
   };
 
@@ -5580,8 +5754,9 @@ function makeRealBrowserApp(opts = {}) {
     if (hindex <= 0) { if (statusEl) statusEl.textContent = 'no earlier page'; return; }
     hindex -= 1;
     const target = history[hindex];
+    const targetScroll = hindex >= 0 && hindex < scrolls.length ? scrolls[hindex] : null;
     try {
-      await go(target, false);
+      await go(target, false, targetScroll);
       updateNavButtons();
     } catch (err) {
       hindex += 1;
@@ -5593,8 +5768,9 @@ function makeRealBrowserApp(opts = {}) {
     if (hindex < 0 || hindex >= history.length - 1) { if (statusEl) statusEl.textContent = 'no later page'; return; }
     hindex += 1;
     const target = history[hindex];
+    const targetScroll = hindex >= 0 && hindex < scrolls.length ? scrolls[hindex] : null;
     try {
-      await go(target, false);
+      await go(target, false, targetScroll);
       updateNavButtons();
     } catch (err) {
       hindex -= 1;
@@ -5604,9 +5780,11 @@ function makeRealBrowserApp(opts = {}) {
 
   const reload = async () => {
     const s = await ensure();
+    const myTabId = activeTabId;
     const mt = ++token;
     try {
       const st = await s.reload();
+      if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
       if (st) {
         current = st.url || current;
         if (urlEl) urlEl.value = current;
@@ -5623,6 +5801,7 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const showStart = () => {
+    currentShot = '';
     if (startEl) startEl.style.display = 'flex';
     if (imgEl) imgEl.removeAttribute('src');
     if (loadingEl) loadingEl.style.display = 'none';
@@ -5631,9 +5810,17 @@ function makeRealBrowserApp(opts = {}) {
 
   const pushHistory = (url) => {
     if (!url) return;
-    if (hindex >= 0 && history[hindex] === url) { history[hindex] = url; return; }
+    if (hindex >= 0 && history[hindex] === url) {
+      history[hindex] = url;
+      if (hindex < scrolls.length) scrolls[hindex] = { x: scrollX, y: scrollY };
+      return;
+    }
     history = history.slice(0, hindex + 1);
+    scrolls = scrolls.slice(0, hindex + 1);
     history.push(url);
+    // A fresh navigation starts at the top of the new document; the poll
+    // records the loaded scroll position on the next tick.
+    scrolls.push({ x: 0, y: 0 });
     hindex = history.length - 1;
     if (backEl) backEl.disabled = hindex <= 0;
     if (forwardEl) forwardEl.disabled = hindex >= history.length - 1;
@@ -5641,9 +5828,11 @@ function makeRealBrowserApp(opts = {}) {
 
   const clickAt = async (x, y) => {
     const s = await ensure();
+    const myTabId = activeTabId;
     const before = current;
     const mt = ++token;
     const st = await s.click(x, y);
+    if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
     if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
     if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
@@ -5652,9 +5841,11 @@ function makeRealBrowserApp(opts = {}) {
 
   const typeAt = async (text) => {
     const s = await ensure();
+    const myTabId = activeTabId;
     const before = current;
     const mt = ++token;
     const st = await s.type(text);
+    if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
     if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
     if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
@@ -5663,9 +5854,11 @@ function makeRealBrowserApp(opts = {}) {
 
   const pressAt = async (key) => {
     const s = await ensure();
+    const myTabId = activeTabId;
     const before = current;
     const mt = ++token;
     const st = await s.press(key);
+    if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
     if (st && st.url && st.url !== before) { pushHistory(st.url); saveHistory(); updateNavButtons(); }
     if (st && st.html) scheduleMetaRefresh(st.html, st.url || current, mt);
     update(st, '');
@@ -5674,7 +5867,22 @@ function makeRealBrowserApp(opts = {}) {
 
   const scrollAt = async (dx, dy) => {
     const s = await ensure();
+    const myTabId = activeTabId;
     const st = await s.scroll(dx, dy);
+    if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
+    // s.scroll() returns the page transcript but not the scroll offset. Read
+    // it back so getCurrent()/workspace snapshots are correct immediately,
+    // even when the 700 ms poll is throttled while this window is not focused.
+    try {
+      const p = await s.page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }));
+      if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) {
+        scrollX = p.x;
+        scrollY = p.y;
+        if (!historyRestore && hindex >= 0 && hindex < scrolls.length) {
+          scrolls[hindex] = { x: p.x, y: p.y };
+        }
+      }
+    } catch (e) { /* page may be navigating; the poll/applyPendingScroll catches up */ }
     update(st, '');
   };
 
@@ -5696,7 +5904,310 @@ function makeRealBrowserApp(opts = {}) {
       if (++maxTries < 40) setTimeout(tryMax, 50);
     };
     setTimeout(tryMax, 0);
+    // ---- tabs -----------------------------------------------------------
+    // One engine page per tab inside the window's browser context: cookies,
+    // storage and the ad-block route are shared per origin like a real tab
+    // strip. The closure variables hold the ACTIVE tab; switching saves and
+    // restores them so the existing navigation/find/bookmark code is untouched.
+    const activeTab = () => tabs.find((t) => t.id === activeTabId) || null;
+    const blankTab = () => ({
+      id: 't' + (++tabSeq), sess: null, history: [], hindex: -1, scrolls: [],
+      lastSt: null, lastHtml: '', lastUrl: '', lastTitle: '', lastMedia: null,
+      screenshot: '', scrollX: 0, scrollY: 0, pendingScroll: null, historyRestore: false,
+      token: 0, metaGen: 0, metaDirty: false, metaBusy: false, metaTimer: 0,
+      metaRefreshTimer: 0, metaRefreshToken: 0, metaRefreshAt: 0, initialized: false, stale: false,
+    });
+
+    const saveTabState = (t) => {
+      if (!t) return;
+      if (metaTimer) { clearTimeout(metaTimer); metaTimer = 0; }
+      if (metaRefreshTimer) { clearTimeout(metaRefreshTimer); metaRefreshTimer = 0; }
+      t.sess = session;
+      t.history = history.slice();
+      t.hindex = hindex;
+      t.scrolls = scrolls.map((s) => ({ x: s.x, y: s.y }));
+      t.lastSt = lastSt;
+      t.lastHtml = lastHtml;
+      t.lastUrl = lastUrl;
+      t.lastTitle = lastTitle;
+      t.lastMedia = lastMedia;
+      t.screenshot = currentShot;
+      t.scrollX = scrollX;
+      t.scrollY = scrollY;
+      t.pendingScroll = pendingScroll;
+      t.historyRestore = historyRestore;
+      t.token = token;
+      t.metaGen = metaGen;
+      t.metaDirty = metaDirty;
+      t.metaBusy = metaBusy;
+      t.metaTimer = 0;
+      t.metaRefreshTimer = 0;
+      t.metaRefreshToken = 0;
+      t.metaRefreshAt = 0;
+      t.initialized = current !== '';
+    };
+
+    const restoreTabState = (t) => {
+      session = t.sess;
+      history = t.history.slice();
+      hindex = t.hindex;
+      scrolls = t.scrolls.map((s) => ({ x: s.x, y: s.y }));
+      lastSt = t.lastSt;
+      lastHtml = t.lastHtml;
+      lastUrl = t.lastUrl;
+      lastTitle = t.lastTitle;
+      lastMedia = t.lastMedia;
+      currentShot = t.screenshot || '';
+      scrollX = t.scrollX;
+      scrollY = t.scrollY;
+      pendingScroll = t.pendingScroll;
+      historyRestore = t.historyRestore;
+      token = t.token;
+      metaGen = t.metaGen;
+      metaDirty = t.metaDirty;
+      metaBusy = t.metaBusy;
+      metaTimer = 0;
+      metaRefreshTimer = 0;
+      metaRefreshToken = 0;
+      current = t.initialized ? (t.lastUrl || '') : '';
+    };
+
+    const paintActiveTab = (t) => {
+      if (!t) return;
+      if (urlEl) urlEl.value = current;
+      if (t.initialized) {
+        if (startEl) startEl.style.display = 'none';
+        if (imgEl) {
+          if (t.screenshot) imgEl.src = t.screenshot; else imgEl.removeAttribute('src');
+        }
+        if (loadingEl) loadingEl.style.display = 'none';
+        updateStatus();
+      } else {
+        if (imgEl) imgEl.removeAttribute('src');
+        if (loadingEl) loadingEl.style.display = 'none';
+        showStart();
+      }
+      // Panels belong to the window but their content is the active tab's.
+      if (svlOpen) renderSVL();
+      if (sideOpen) renderSide();
+    };
+
+    const renderTabs = () => {
+      if (!tabstripEl) return;
+      const frag = document.createDocumentFragment();
+      for (const t of tabs) {
+        const tab = document.createElement('div');
+        tab.className = 'qms-tab' + (t.id === activeTabId ? ' active' : '');
+        tab.dataset.tabId = t.id;
+        tab.title = (t.lastTitle || t.lastUrl || 'New tab') + ' — click to switch';
+        const lab = document.createElement('span');
+        lab.className = 'qms-tab-label';
+        lab.textContent = t.lastTitle || t.lastUrl || 'New tab';
+        tab.appendChild(lab);
+        if (tabs.length > 1) {
+          const x = document.createElement('button');
+          x.type = 'button';
+          x.className = 'qms-tab-close';
+          x.textContent = '×';
+          x.title = 'Close tab (Ctrl+W)';
+          x.dataset.closeTab = t.id;
+          tab.appendChild(x);
+        }
+        frag.appendChild(tab);
+      }
+      const plus = document.createElement('button');
+      plus.type = 'button';
+      plus.className = 'qms-tab-new';
+      plus.textContent = '+';
+      plus.title = 'New tab (Ctrl+T)';
+      plus.dataset.newTab = '1';
+      frag.appendChild(plus);
+      const winBtn = document.createElement('button');
+      winBtn.type = 'button';
+      winBtn.className = 'qms-tab-new';
+      winBtn.textContent = '⧉';
+      winBtn.title = 'New window (Ctrl+Shift+O)';
+      winBtn.dataset.newWindow = '1';
+      frag.appendChild(winBtn);
+      tabstripEl.innerHTML = '';
+      tabstripEl.appendChild(frag);
+    };
+    refreshTabLabels = renderTabs;
+
+    // Create a page in the window context (or a fresh context for the first
+    // tab). The ad-block route is installed on that context, so every tab in
+    // the window inherits it.
+    const ensureTabSession = async (t) => {
+      if (t.sess) return t.sess;
+      if (!window.TinyBrowserApp.openPage) throw new Error('tinybrowser page API unavailable');
+      let donor = tabs.find((x) => x.sess);
+      if (!donor) {
+        await ensure();
+        donor = activeTab();
+        if (donor && !donor.sess) donor.sess = session;
+      }
+      const pg0 = donor && donor.sess && donor.sess.page;
+      const ctx = pg0 && typeof pg0.context === 'function' ? pg0.context() : null;
+      if (!ctx) throw new Error('no browser context for a new tab');
+      const pg = await ctx.newPage();
+      const s = await window.TinyBrowserApp.openPage(ctx, pg);
+      if (pageW > 1 && pageH > 1) await s.setViewport(pageW, pageH);
+      t.sess = s;
+      return s;
+    };
+
+    // Reconcile a tab whose navigation was dropped by a tab switch: the
+    // engine page already moved, so fold the real URL/title/screenshot back
+    // into the tab record instead of showing a stale frame.
+    const healTab = async (t) => {
+      t.stale = false;
+      if (!t.sess) return;
+      try {
+        const st = await t.sess.state();
+        if (!st) return;
+        const url = st.url || t.lastUrl;
+        const idx = t.history.indexOf(url);
+        if (idx === -1) {
+          t.history = t.history.slice(0, t.hindex + 1);
+          t.scrolls = t.scrolls.slice(0, t.hindex + 1);
+          t.history.push(url);
+          t.scrolls.push({ x: 0, y: 0 });
+          t.hindex = t.history.length - 1;
+        } else {
+          t.hindex = idx;
+        }
+        t.lastUrl = url;
+        t.lastTitle = st.title || t.lastTitle;
+        t.lastHtml = st.html || t.lastHtml;
+        t.screenshot = st.screenshot || t.screenshot;
+      } catch (e) { t.stale = false; }
+    };
+
+    const switchTo = async (t) => {
+      if (!t) return;
+      if (activeTabId === t.id) { renderTabs(); return; }
+      const prev = activeTab();
+      if (prev) saveTabState(prev);
+      if (t.stale && t.sess) { try { await healTab(t); } catch (e) {} }
+      activeTabId = t.id;
+      tabGen += 1;
+      restoreTabState(t);
+      renderTabs();
+      paintActiveTab(t);
+      if (t.sess && typeof t.sess.setViewport === 'function') {
+        t.sess.setViewport(Math.max(1, pageW), Math.max(1, pageH)).catch(() => {});
+      }
+      if (metaDirty && lastHtml && !svlOpen && !metaBusy) {
+        metaDirty = true;
+        metaTimer = setTimeout(() => {
+          metaTimer = 0;
+          if (activeTabId === t.id && lastHtml && !svlOpen) extractMeta();
+        }, 120);
+      }
+    };
+
+    const activateTabById = (id) => {
+      const t = tabs.find((x) => x.id === id);
+      if (t) switchTo(t);
+    };
+
+    const newTab = async (opts = {}) => {
+      if (tabs.length >= MAX_TABS) {
+        if (statusEl) statusEl.textContent = 'tab limit reached (' + MAX_TABS + ')';
+        return null;
+      }
+      const t = blankTab();
+      tabs.push(t);
+      try { await ensureTabSession(t); }
+      catch (e) { if (statusEl) statusEl.textContent = 'new tab: ' + (e && e.message ? e.message : e); }
+      switchTo(t);
+      if (opts.url) go(opts.url, true);
+      return t;
+    };
+
+    const closeTab = async (id) => {
+      const i = tabs.findIndex((t) => t.id === id);
+      if (i < 0) return null;
+      const t = tabs[i];
+      if (tabs.length === 1) {
+        tabs.splice(i, 1);
+        if (t.sess && t.sess.destroy) { try { await t.sess.destroy(); } catch (e) {} }
+        session = null;
+        const nt = blankTab();
+        tabs.push(nt);
+        try { await ensureTabSession(nt); } catch (e) {}
+        activeTabId = nt.id;
+        tabGen += 1;
+        restoreTabState(nt);
+        renderTabs();
+        paintActiveTab(nt);
+        if (statusEl) statusEl.textContent = 'New Tab — enter a URL above and press Go';
+        return nt;
+      }
+      tabs.splice(i, 1);
+      if (t.sess && t.sess.destroy) { try { await t.sess.destroy(); } catch (e) {} }
+      const next = tabs[Math.min(i, tabs.length - 1)];
+      switchTo(next);
+      return next;
+    };
+
+    const openNewWindow = () => {
+      try { launch('browser-svl', { force: true }); }
+      catch (err) { if (statusEl) statusEl.textContent = 'new window: ' + (err && err.message ? err.message : err); }
+    };
+
+    const initTabs = () => {
+      tabstripEl = body.querySelector('[data-tabstrip]');
+      if (!tabstripEl) return;
+      tabstripEl.addEventListener('click', (e) => {
+        const close = e.target.closest('[data-close-tab]');
+        if (close) { closeTab(close.dataset.closeTab); return; }
+        if (e.target.closest('[data-new-tab]')) { newTab(); return; }
+        if (e.target.closest('[data-new-window]')) { openNewWindow(); return; }
+        const tab = e.target.closest('.qms-tab');
+        if (tab) activateTabById(tab.dataset.tabId);
+      });
+      const styleEl = document.createElement('style');
+      styleEl.textContent = `
+        .qms-tab{display:flex;align-items:center;gap:4px;min-width:0;max-width:190px;padding:0 6px;
+          font:600 11.5px system-ui;color:var(--fg-dim);background:transparent;border:1px solid transparent;
+          border-bottom:none;cursor:pointer;overflow:hidden}
+        .qms-tab.active{background:var(--bg);border-color:var(--line);color:var(--fg)}
+        .qms-tab-label{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+        .qms-tab-close{border:none;background:transparent;color:inherit;cursor:pointer;
+          font:600 13px/1 system-ui;padding:0 2px;border-radius:3px}
+        .qms-tab-close:hover{background:rgba(127,153,168,.22)}
+        .qms-tab-new{border:1px solid transparent;background:transparent;color:var(--fg-dim);
+          cursor:pointer;font:600 14px system-ui;padding:0 6px;border-radius:4px}
+        .qms-tab-new:hover{background:rgba(127,153,168,.18);color:var(--fg)}
+      `;
+      body.appendChild(styleEl);
+      // The first tab owns this window's restored/loaded history.
+      const first = blankTab();
+      first.history = history.slice();
+      first.hindex = hindex;
+      first.scrolls = scrolls.map((s) => ({ x: s.x, y: s.y }));
+      first.initialized = history.length > 0;
+      first.lastUrl = history[hindex] || '';
+      tabs = [first];
+      activeTabId = first.id;
+      tabGen += 1;
+      restoreTabState(first);
+      renderTabs();
+      paintActiveTab(first);
+      updateNavButtons();
+      startScrollPoll();
+      ensureTabSession(first).then(() => {
+        if (activeTabId !== first.id) return;
+        if (first.initialized) go(first.lastUrl, false, opts.scroll || null);
+        else go(DEFAULT_URL, true);
+      }).catch((e) => {
+        if (statusEl) statusEl.textContent = 'browser: ' + (e && e.message ? e.message : e);
+      });
+    };
+
     body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+      <div data-tabstrip style="display:flex;align-items:stretch;gap:2px;height:30px;padding:0 6px;border-bottom:1px solid var(--line);background:var(--bg-2);overflow:hidden;flex:0 0 auto"></div>
       <div style="display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--bg-2)">
         <button class="btn ghost" data-back title="Back">←</button>
         <button class="btn ghost" data-forward title="Forward">→</button>
@@ -5707,7 +6218,7 @@ function makeRealBrowserApp(opts = {}) {
         <span class="dim" data-zoom-label title="Click to reset zoom">100%</span>
         <button class="btn ghost" data-zoom-in title="Zoom in">+</button>
         <button class="btn ghost" data-svl title="SVL text/links/forms">SVL</button>
-        <button class="btn ghost" data-new title="New window (Ctrl+T)">+</button>
+        <button class="btn ghost" data-new title="New tab (Ctrl+T)">+</button>
         <input class="input" data-find placeholder="Find" style="width:130px" aria-label="Find in page" />
         <button class="btn ghost" data-findgo title="Find">Find</button>
       </div>
@@ -5717,7 +6228,7 @@ function makeRealBrowserApp(opts = {}) {
         <button class="btn ghost" data-history-title title="History (Ctrl+H)">🕘 History</button>
         <button class="btn ghost" data-adblock title="Block ad/tracker requests (Ctrl+Shift+A)">Ad block: on</button>
         <button class="btn ghost" data-install title="Install this site as an app">⤓ Install</button>
-        <span class="dim" style="flex:1 1 180px;font-size:11px">Ctrl+D bookmark · Ctrl+H history · Ctrl+T new window · Ctrl+F find · Ctrl+Shift+A ads</span>
+        <span class="dim" style="flex:1 1 240px;font-size:11px">Ctrl+T new tab · Ctrl+W close tab · Ctrl+Shift+O new window · Ctrl+D bookmark · Ctrl+H history · Ctrl+F find · Ctrl+Shift+A ads</span>
       </div>
       <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
       <div data-viewport style="flex:1;min-height:0;position:relative;overflow:hidden;background:#000;outline:none" tabindex="0" aria-label="Browser viewport">
@@ -5764,10 +6275,7 @@ function makeRealBrowserApp(opts = {}) {
     const sidePanelEl = body.querySelector('[data-side-panel]');
     updateAdblockUi();
 
-    const newWindow = () => {
-      try { launch('browser-svl', { force: true }); }
-      catch (err) { statusEl.textContent = 'new window: ' + (err && err.message ? err.message : err); }
-    };
+
     const focusFind = () => { if (findEl) { findEl.focus(); findEl.select(); } };
     const doFind = async (raw) => {
       const q = String(raw || '').trim();
@@ -5811,7 +6319,7 @@ function makeRealBrowserApp(opts = {}) {
         statusEl.textContent = 'Find failed: ' + (err && err.message ? err.message : err);
       }
     };
-    if (newEl) newEl.addEventListener('click', newWindow);
+    if (newEl) newEl.addEventListener('click', () => newTab());
     if (installBtn) installBtn.addEventListener('click', () => {
       const info = (win.app && typeof win.app.getCurrent === 'function')
         ? win.app.getCurrent()
@@ -5951,7 +6459,9 @@ function makeRealBrowserApp(opts = {}) {
       if (e.ctrlKey || e.metaKey) {
         const k = e.key.toLowerCase();
         if (e.shiftKey && k === 'a') { e.preventDefault(); toggleAdBlock(); return; }
-        if (k === 't') { e.preventDefault(); newWindow(); return; }
+        if (k === 't') { e.preventDefault(); newTab(); return; }
+        if (k === 'w') { e.preventDefault(); e.stopPropagation(); closeTab(activeTabId); return; }
+        if (k === 'o' && e.shiftKey) { e.preventDefault(); openNewWindow(); return; }
         if (k === 'f') { e.preventDefault(); focusFind(); return; }
         if (k === 'l') { e.preventDefault(); urlEl.select(); return; }
         if (k === 'r') { e.preventDefault(); reload(); return; }
@@ -5997,7 +6507,9 @@ function makeRealBrowserApp(opts = {}) {
       if (e.ctrlKey || e.metaKey) {
         const k = key.toLowerCase();
         if (e.shiftKey && k === 'a') { e.preventDefault(); toggleAdBlock(); return; }
-        if (k === 't') { e.preventDefault(); newWindow(); return; }
+        if (k === 't') { e.preventDefault(); newTab(); return; }
+        if (k === 'w') { e.preventDefault(); e.stopPropagation(); closeTab(activeTabId); return; }
+        if (k === 'o' && e.shiftKey) { e.preventDefault(); openNewWindow(); return; }
         if (k === 'f') { e.preventDefault(); focusFind(); return; }
         if (k === 'l') { urlEl.focus(); urlEl.select(); return; }
         if (k === 'r') { reload(); return; }
@@ -6019,23 +6531,38 @@ function makeRealBrowserApp(opts = {}) {
       }
     });
 
+    const applyViewport = async (w, h) => {
+      pageW = w;
+      pageH = h;
+      // Every tab is a page in the window context; a window resize must reach
+      // all of them or a background tab would keep the old layout and return
+      // a cropped/stretched frame when it is activated.
+      await Promise.all(tabs.map(async (t) => {
+        if (t.sess && typeof t.sess.setViewport === 'function') {
+          try { await t.sess.setViewport(w, h); } catch (e) {}
+        }
+      }));
+    };
     const onViewportResize = () => {
       if (!session) return;
       const w = Math.max(1, Math.floor(viewportEl.clientWidth));
       const h = Math.max(1, Math.floor(viewportEl.clientHeight));
       if (w < 2 || h < 2) return;
       if (pageW === w && pageH === h) return;
-      pageW = w;
-      pageH = h;
-      session.setViewport(w, h).then(async (st) => {
-        if (st && current === st.url) {
-          // Resizing is a viewport change, not a navigation: re-capture the
-          // new viewport so the visible image matches the window instead of
-          // being the old frame scaled up.
-          const shot = await session.screenshot();
-          if (shot) imgEl.src = shot;
-          updateStatus();
-        }
+      applyViewport(w, h).then(async () => {
+        const t = activeTab();
+        if (!t || !t.sess) return;
+        try {
+          const st = await t.sess.state();
+          if (st && st.url === current) {
+            // Resizing is a viewport change, not a navigation: re-capture the
+            // new viewport so the visible image matches the window instead of
+            // being the old frame scaled up.
+            if (st.screenshot) { currentShot = st.screenshot; if (imgEl) imgEl.src = st.screenshot; }
+            t.lastTitle = st.title || t.lastTitle;
+            updateStatus();
+          }
+        } catch (e) {}
       }).catch(() => {});
     };
     if (window.ResizeObserver) {
@@ -6077,22 +6604,38 @@ function makeRealBrowserApp(opts = {}) {
         history.push(initial);
         hindex = history.length - 1;
       }
+      if (Array.isArray(opts.historyScrolls)) {
+        scrolls = opts.historyScrolls
+          .filter((s) => s && Number.isFinite(s.x) && Number.isFinite(s.y))
+          .map((s) => ({ x: s.x, y: s.y }))
+          .slice(0, history.length);
+        while (scrolls.length < history.length) scrolls.push({ x: 0, y: 0 });
+      } else {
+        scrolls = history.map(() => ({ x: 0, y: 0 }));
+      }
+      if (opts.scroll && hindex >= 0 && hindex < scrolls.length) {
+        scrolls[hindex] = { x: opts.scroll.x, y: opts.scroll.y };
+      }
     } else {
       loadHistory();
+      scrolls = history.map(() => ({ x: 0, y: 0 }));
     }
-    updateNavButtons();
-    startScrollPoll();
-    // Restore the last page when reopening the app; otherwise start at the
-    // local test page (or example.com when not served over HTTP).
-    if (hasRestoredHistory && history.length) {
-      go(initial || history[hindex], false);
-    } else if (initial) {
-      go(initial, true);
-    } else if (history.length) {
-      go(history[hindex], true);
-    } else {
-      go(DEFAULT_URL, true);
+    alignScrolls();
+    // Each Browser window owns its history stack.  The window element's
+    // stable id (or a generated key) namespaces it so a new window cannot
+    // inherit another window's back/forward stack.
+    if (!historyKey) {
+      const stable = winEl && (winEl.dataset.qmsHistoryKey || winEl.dataset.win);
+      historyKey = stable ? String(stable) : 'bw-' + Math.random().toString(36).slice(2, 10);
+      if (winEl) winEl.dataset.qmsHistoryKey = historyKey;
     }
+    if (!history.length && initial) {
+      // No restored stack but a starting URL was supplied (deep link/load).
+      history = [initial];
+      hindex = 0;
+      scrolls = [{ x: 0, y: 0 }];
+    }
+    initTabs();
   }
 
   return {
@@ -6111,6 +6654,10 @@ function makeRealBrowserApp(opts = {}) {
         scrollY,
         history: history.slice(),
         index: hindex,
+        historyScrolls: scrolls.map((s) => ({ x: Math.round(s.x), y: Math.round(s.y) })),
+        historyKey,
+        tabs: tabs.length,
+        activeTabId,
       };
     },
     debug() {
@@ -6129,6 +6676,12 @@ function makeRealBrowserApp(opts = {}) {
       if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
       if (resizeTimer) { clearInterval(resizeTimer); resizeTimer = null; }
       if (scrollTimer) { clearInterval(scrollTimer); scrollTimer = null; }
+      tabGen += 1;
+      for (const t of tabs) {
+        if (t.sess && t.sess.destroy) { try { t.sess.destroy(); } catch (e) {} }
+      }
+      tabs = [];
+      activeTabId = null;
       const s = session;
       session = null;
       if (s && s.destroy) s.destroy();
@@ -6847,6 +7400,20 @@ function makeEditor(opts = {}) {
         }
       };
       this.load = load;
+      this.getState = () => ({ path: this.pathEl.value, text: this.ta.value });
+      this.setState = (st) => {
+        if (!st) return false;
+        const p = normalizePath(st.path || path, '/');
+        const text = typeof st.text === 'string' ? st.text : null;
+        if (text === null) return this.load(p);
+        path = p;
+        this.pathEl.value = p;
+        this.ta.value = text;
+        // Restore unsaved buffers as dirty; restored disk-backed content as clean.
+        dirty = readFile(p) !== text;
+        update();
+        return true;
+      };
       this.ta.addEventListener('input', () => { dirty = true; update(); });
       this.pathEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') load(normalizePath(this.pathEl.value, '/')); });
       body.querySelector('[data-save]').addEventListener('click', save);
@@ -9129,7 +9696,6 @@ async function boot() {
   bootMark('before-restore');
   window.addEventListener('beforeunload', saveWorkspace);
   restoreWorkspace();
-  saveWorkspace();
 
   OS.ready = true;
   OS.running = true;

@@ -259,12 +259,12 @@
 
   // One isolated context/page per caller, so multiple browser windows in the
   // OS never share a page.  `open()` remains the legacy shared session.
-  async function openSession() {
-    if (!(await init())) throw initError || new Error('tinybrowser unavailable');
-    const id = 'sess-' + (++sessionSeq);
-    const ctx = await playwright.newContext({ viewport: { width: 1200, height: 900 } });
-    const pg = await ctx.newPage();
-    const sess = {
+  // A page-in-a-context session: same methods as openSession(), but bound to
+  // an existing page (and therefore sharing the context's cookies/storage and
+  // request routes). The OS browser uses this for tabs; one context per window
+  // keeps tab origin state identical to a real tab strip.
+  function makePageSession(ctx, pg) {
+    return {
       navigate: (url) => gotoPage(pg, url),
       click: (x, y) => clickPage(pg, x, y),
       type: (text) => typePage(pg, text),
@@ -279,11 +279,22 @@
       route: (pattern, handler) => ctx.route(pattern, handler),
       unroute: (pattern) => ctx.unroute(pattern),
       destroy: async () => {
-        try { await ctx.close(); } catch (e) { /* ignore */ }
-        sessions.delete(id);
+        try { await pg.close(); } catch (e) { /* already gone */ }
       },
       get page() { return pg; },
     };
+  }
+
+  async function openPage(ctx, pg) {
+    return makePageSession(ctx, pg);
+  }
+
+  async function openSession() {
+    if (!(await init())) throw initError || new Error('tinybrowser unavailable');
+    const id = 'sess-' + (++sessionSeq);
+    const ctx = await playwright.newContext({ viewport: { width: 1200, height: 900 } });
+    const pg = await ctx.newPage();
+    const sess = makePageSession(ctx, pg);
     sessions.set(id, sess);
     return sess;
   }
@@ -311,6 +322,7 @@
     navigate,
     open,
     openSession,
+    openPage,
     get ready() { return !!browser; },
     get error() { return initError; },
     get session() { return session; },
