@@ -1905,6 +1905,7 @@ class Shell {
   execute(line) {
     const raw = String(line || '').trim();
     if (!raw) return [];
+    const t0 = performance.now();
     let cmdPart = raw;
     let redirectPath = null;
     let append = false;
@@ -1930,16 +1931,21 @@ class Shell {
     } catch (err) {
       return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
     }
-    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync || out.__pyAsync)) return [];
+    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync || out.__pyAsync)) {
+      qmsAuditAsync(raw, this, redirectPath, t0);
+      return [];
+    }
+    const text = out.map((l) => l.text).join('\n') + (out.length ? '\n' : '');
     if (redirectPath) {
-      const text = out.map((l) => l.text).join('\n') + (out.length ? '\n' : '');
       try {
         writeFile(redirectPath, text, append);
+        qmsAuditExec(raw, this, redirectPath, append, text, t0, true);
         return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }];
       } catch (err) {
         return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
       }
     }
+    qmsAuditExec(raw, this, null, append, text, t0, false);
     return Array.isArray(out) ? out : [{ text: String(out), cls: 'out' }];
   }
   run(line) {
@@ -1958,6 +1964,8 @@ const HELP = {
   ls: 'list a directory: ls [-l] [path]',
   cd: 'change directory: cd <path>',
   pwd: 'print working directory',
+  audit: 'audit ledger: audit | audit verify | audit verify-pinned | audit pin | audit drill <kind> | audit export | audit clear confirm',
+  circuit: 'circuit grover [n] [target] [shots] · or open Circuit Studio',
   cat: 'print a file: cat <path>',
   echo: 'write text: echo <text> > <path>  (>> appends)',
   mkdir: 'make a directory: mkdir <path>',
@@ -3824,6 +3832,126 @@ for d in sorted(md.distributions(), key=lambda d: (d.metadata['Name'] or '').low
   return [L(`pip: unknown '${sub}' (try pip help)`, 'err')];
 }
 
+function qmsAuditLines(v, pinned) {
+  const out = [L(`audit: ${v.count} receipt(s)` + (v.totalCount && v.totalCount !== v.count ? ` (pinned prefix; ${v.totalCount} total)` : ''), v.ok ? 'ok' : 'err')];
+  out.push(L(`  chain ${v.chainOk ? 'ok' : 'BROKEN'} · files ${v.fileOk ? 'ok' : 'PROBLEMS'} · errors ${v.errorCount}`, v.ok ? 'dim' : 'err'));
+  if (v.firstError) {
+    out.push(`  first: ${v.firstError.error}` + (v.firstError.seq != null ? ` at seq ${v.firstError.seq}` : '') + (v.firstError.path ? ` (${v.firstError.path})` : ''));
+  }
+  if (pinned) out.push('  anchor: pinned head/count', 'dim');
+  if (v.last) out.push(`  head: ${v.last.hash.slice(0, 24)}… · seq ${v.last.seq}`, 'dim');
+  return out;
+}
+
+function qmsAuditPin() {
+  const A = window.QMSAudit;
+  if (!A) return { ok: false, error: 'audit core not loaded' };
+  const v = A.verify(undefined, false);
+  if (!v.ok || !v.last) return { ok: false, error: 'chain not intact: ' + (v.firstError && v.firstError.error) };
+  const pin = { count: v.count, head: v.last.hash, ts: new Date().toISOString(), key: A.key };
+  try {
+    writeFile('/tmp/audit_head.json', JSON.stringify(pin, null, 2));
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+  const r = A.append('audit.head-pin', {
+    actor: 'terminal', process: 'audit', count: v.count, head: v.last.hash
+  }, [{ path: '/tmp/audit_head.json' }], [A.fileBinding('/tmp/audit_head.json')]);
+  if (!r.ok) return { ok: false, error: 'pin written but receipt failed: ' + r.error };
+  return { ok: true, pin: pin, count: v.count };
+}
+
+function qmsAuditCommand(tokens) {
+  const A = window.QMSAudit;
+  if (!A) return [L('qminsky: audit core not loaded (reload the OS)', 'err')];
+  const sub = tokens[1] || 'status';
+
+  if (sub === 'verify' || sub === 'verify-pinned') {
+    const pinned = sub === 'verify-pinned';
+    let pin = null;
+    if (pinned) {
+      const raw = readFile('/tmp/audit_head.json');
+      if (!raw) return [L('audit: no pin at /tmp/audit_head.json (run: audit pin)', 'warn')];
+      try { pin = JSON.parse(raw); } catch (e) { return [L('audit: pin file is not valid JSON', 'err')]; }
+    }
+    const v = A.verify(undefined, true, pin || undefined, pinned ? pin.count : undefined);
+    const summary = { pinned: pinned, count: v.count, totalCount: v.totalCount, ok: v.ok, chainOk: v.chainOk, fileOk: v.fileOk, errorCount: v.errorCount, firstError: v.firstError };
+    A.append('audit.verify' + (pinned ? '-pinned' : ''), {
+      actor: 'terminal', process: 'audit', pinned: pinned, count: v.count, totalCount: v.totalCount, ok: v.ok, errorCount: v.errorCount
+    }, [], [{ stream: 'summary', sha256: A.hashText(JSON.stringify(summary)), bytes: JSON.stringify(summary).length }]);
+    return qmsAuditLines(v, pinned);
+  }
+
+  if (sub === 'pin') {
+    const r = qmsAuditPin();
+    if (!r.ok) return [L(`audit pin failed: ${r.error}`, 'err')];
+    return [
+      L(`audit: pinned count ${r.count} head ${r.pin.head.slice(0, 24)}…`, 'ok'),
+      L('  wrote /tmp/audit_head.json and bound it with audit.head-pin', 'dim')
+    ];
+  }
+
+  if (sub === 'drill') {
+    const kind = tokens[2] || 'edit-output';
+    const d = A.drill(kind);
+    if (d && d.error) return [L(`audit drill ${kind} failed: ${d.error}`, 'err')];
+    const summary = { kind: kind, detected: !!(d && d.detected), breakAt: d && d.breakAt, detail: d && d.detail };
+    A.append('audit.drill', {
+      actor: 'terminal', process: 'audit', kind: kind,
+      detected: !!(d && d.detected), breakError: d && d.breakAt && d.breakAt.error,
+      breakSeq: d && d.breakAt && d.breakAt.seq
+    }, [], [{ stream: 'summary', sha256: A.hashText(JSON.stringify(summary)), bytes: JSON.stringify(summary).length }]);
+    return [
+      L(`audit drill ${kind}: ${d && d.detected ? 'DETECTED' : 'NOT DETECTED'}`, d && d.detected ? 'ok' : 'err'),
+      L(`  ${d && d.detail || ''}`, 'dim'),
+      d && d.breakAt ? L(`  break: seq ${d.breakAt.seq} · ${d.breakAt.error}`, 'warn') : null
+    ].filter(Boolean);
+  }
+
+  if (sub === 'export') {
+    const json = A.exportJson();
+    if (!json) return [L('audit export failed: log is corrupt', 'err')];
+    try { writeFile('/tmp/audit_export.json', json); }
+    catch (e) { return [L(`audit export failed: ${e.message}`, 'err')]; }
+    return [L(`audit: exported ${A.status().count} receipts to /tmp/audit_export.json`, 'ok')];
+  }
+
+  if (sub === 'clear') {
+    if (!tokens.includes('confirm')) return [L('audit clear: erases all receipts. run: audit clear confirm', 'warn')];
+    A.clear();
+    A.append('audit.clear', { actor: 'terminal', process: 'audit', note: 'log cleared by operator' }, [], []);
+    return [L('audit: receipt log cleared (a fresh audit.clear receipt starts the new log)', 'ok')];
+  }
+
+  const v = A.verify(undefined, true);
+  return qmsAuditLines(v, false);
+}
+
+function qmsAuditExec(raw, sh, redirectPath, append, text, t0, wrote) {
+  if (!window.QMSAudit) return;
+  try {
+    const inputs = [{ command: raw, cwd: sh.cwd }];
+    const outputs = (redirectPath && wrote)
+      ? [window.QMSAudit.fileBinding(redirectPath)]
+      : [{ stream: 'stdout', sha256: window.QMSAudit.hashText(text), bytes: new TextEncoder().encode(text).length }];
+    window.QMSAudit.append('terminal.exec', {
+      command: raw, cwd: sh.cwd, redirect: redirectPath, append: !!append,
+      ms: Math.round(performance.now() - t0)
+    }, inputs, outputs);
+  } catch (e) { /* the shell must not fail because the ledger is unavailable */ }
+}
+
+function qmsAuditAsync(raw, sh, redirectPath, t0) {
+  if (!window.QMSAudit) return;
+  try {
+    window.QMSAudit.append('terminal.async', {
+      command: raw, cwd: sh.cwd, redirect: redirectPath, async: true,
+      ms: Math.round(performance.now() - t0),
+      note: 'output emitted asynchronously; not hashed here'
+    }, [{ command: raw, cwd: sh.cwd }], []);
+  } catch (e) { /* ignore */ }
+}
+
 Object.assign(OS.commands, {
   qnn: (tokens, sh, redirectPath, append) => qnnCommand(tokens, sh, redirectPath, append),
   llm: (tokens, sh, redirectPath, append) => llmCommand(tokens, sh, redirectPath, append),
@@ -3840,8 +3968,55 @@ Object.assign(OS.commands, {
     launch('vault', { demo: tokens.includes('demo') });
     return [];
   },
+  audit: (tokens) => qmsAuditCommand(tokens),
+  circuit: (tokens) => qmsCircuitCommand(tokens),
+  mission: (tokens) => {
+    launch('mission', { clean: !tokens.includes('keep') });
+    return [];
+  },
 });
 
+function qmsCircuitCommand(tokens) {
+  const C = window.QMSCircuit;
+  if (!C) return [L('circuit: core not loaded (reload the OS)', 'err')];
+  const sub = tokens[1] || 'grover';
+  if (sub !== 'grover') return [L('circuit: use circuit grover [n] [target] [shots] (or open Circuit Studio)', 'dim')];
+  const n = Math.max(2, Math.min(8, parseInt(tokens[2] || '4', 10)));
+  const target = tokens[3] || '5';
+  const shots = Math.max(0, Math.min(100000, parseInt(tokens[4] || '1024', 10)));
+  const spec = C.groverSpec(n, target);
+  const t0 = Date.now();
+  const r = C.run(spec, shots, 1234);
+  const ms = Date.now() - t0;
+  const st = C.simulate(spec);
+  const bloch = [];
+  for (let q = 0; q < spec.n; q++) bloch.push(C.bloch(st, spec.n, q));
+  let rc = null;
+  if (window.QMSAudit && window.QMSAudit.append) {
+    try {
+      rc = window.QMSAudit.append('circuit.run', {
+        actor: 'terminal', process: 'circuit',
+        n: spec.n, gateCount: spec.gates.length, shots: r.shots, seed: r.seed,
+        target: r.target, targetCount: r.targetCount, targetProb: r.targetProb,
+        iterations: spec.meta && spec.meta.iterations, grover: !!(spec.meta && spec.meta.grover),
+        top: r.top.slice(0, 8), counts: r.counts, bloch, ms,
+        circuit: spec.gates
+      }, [], []);
+    } catch (e) { rc = { error: e.message }; }
+  }
+  const receipt = rc && rc.ok ? rc.receipt : null;
+  const receiptError = rc && !rc.ok ? rc.error : null;
+  const out = [
+    L(`grover ${spec.n} target ${spec.meta.target} · ${spec.meta.iterations} iterations · ${spec.gates.length} gates`, 'ok'),
+    L(`  target ${r.target}: ${r.targetCount}/${r.shots} (${r.targetProb ? (r.targetProb * 100).toFixed(2) + '%' : '—'})`, 'dim'),
+    L(`  top: ${r.top.slice(0, 4).map(e => e.bits + ' ' + e.count).join('  ')}`, 'dim'),
+    L(`  simulated in ${ms} ms · seed ${r.seed}`, 'dim')
+  ];
+  if (receipt && receipt.hash) out.push(L(`  receipt seq ${receipt.seq} · ${receipt.hash.slice(0, 24)}…`, 'dim'));
+  else if (receiptError) out.push(L('  receipt failed: ' + receiptError, 'warn'));
+  else out.push(L('  no receipt (audit core unavailable)', 'warn'));
+  return out;
+}
 
 /* ============================================================= scheduler */
 function runnableProcesses() {
@@ -8657,6 +8832,9 @@ const DESKTOP_APPS = [
   { name: 'qnn', label: 'QNN Lab', icon: '◈' },
   { name: 'seed', label: 'Seed', icon: '✦' },
   { name: 'vault', label: 'Vault', icon: '▣' },
+  { name: 'audit', label: 'Audit Ledger', icon: '◈' },
+  { name: 'circuits', label: 'Circuit Studio', icon: '⌁' },
+  { name: 'mission', label: 'Mission Runner', icon: '▦' },
   { name: 'vnc', label: 'VNC', icon: '🖥' },
   { name: 'nmap', label: 'Nmap', icon: '📡' },
 ];
@@ -8737,9 +8915,24 @@ appRegistry.set('seed', {
   create: (opts) => makeSeedApp(opts),
 });
 appRegistry.set('vault', {
-  name: 'vault', label: 'Vault', icon: '▣', kind: 'app', priority: 1, baseMem: 4096,
-  desc: 'self-healing erasure-coded storage · h86v2 certificates · BB84/QKD keys',
-  create: (opts) => (window.makeVault ? makeVault(opts) : null),
+    name: 'vault', label: 'Vault', icon: '▣', kind: 'app', priority: 1, baseMem: 4096,
+    desc: 'self-healing erasure-coded storage · h86v2 certificates · BB84/QKD keys',
+    create: (opts) => (window.makeVault ? makeVault(opts) : null)
+});
+appRegistry.set('audit', {
+  name: 'audit', label: 'Audit Ledger', icon: '◈', kind: 'app', priority: 1, baseMem: 2048,
+  desc: 'hash-chained receipts · independent verifier · tamper drills · file bindings',
+  create: (opts) => (window.makeAuditApp ? makeAuditApp(opts) : null)
+});
+appRegistry.set('circuits', {
+  name: 'circuits', label: 'Circuit Studio', icon: '⌁', kind: 'app', priority: 1, baseMem: 3072,
+  desc: 'classical statevector · Grover search · Bloch spheres · receipts',
+  create: (opts) => (window.makeCircuitApp ? window.makeCircuitApp(opts) : null)
+});
+appRegistry.set('mission', {
+  name: 'mission', label: 'Mission Runner', icon: '▦', kind: 'app', priority: 1, baseMem: 4096,
+  desc: 'audit → circuit → vault → independent verification',
+  create: (opts) => (window.makeMissionApp ? window.makeMissionApp(opts) : null)
 });
 
 /* ================================================================ boot UI */
