@@ -78,6 +78,21 @@ const OS = {
   groverMem: null,
 };
 
+/* ------------------------------------------------- pip-installed programs */
+// micropip installs distributions, not shell commands. Keep a registry of
+// console_scripts entry points so `pip install cowsay` also makes `cowsay`
+// a terminal command. The registry survives reloads in localStorage; the
+// handler lazily restores the Pyodide package tree on first use.
+var QMS_consoleScripts = (function () {
+  try { return JSON.parse(localStorage.getItem('qminsky_console_scripts_v1') || '{}') || {}; }
+  catch (e) { return {}; }
+})();
+var QMS_consoleOwned = {};
+
+function qmsWriteConsoleRegistry() {
+  try { localStorage.setItem('qminsky_console_scripts_v1', JSON.stringify(QMS_consoleScripts)); } catch (e) {}
+}
+
 const QMIN = {
   ctr: [0, 0, 5, 0],
   ctl: [0, 0, 2, 0],
@@ -1902,7 +1917,12 @@ class Shell {
     }
     const tokens = tokenize(cmdPart);
     const cmd = tokens[0] || '';
-    const handler = OS.commands[cmd];
+    let handler = OS.commands[cmd];
+    if (!handler && QMS_consoleScripts[cmd]) {
+      handler = qmsMakeConsoleHandler(QMS_consoleScripts[cmd]);
+      OS.commands[cmd] = handler;
+      QMS_consoleOwned[cmd] = true;
+    }
     if (!handler) return [{ text: `qminsky: ${cmd}: command not found (try help)`, cls: 'err' }];
     let out;
     try {
@@ -3584,12 +3604,92 @@ function pythonCommand(tokens, sh, redirectPath, append) {
   }, redirectPath, append);
 }
 
+/* --------------------------------------------- pip console-script commands */
+// Read every installed distribution's console_scripts entry points. The
+// result is printed with a marker and parsed here so the command registry
+// can be updated without changing pyRun's return shape.
+async function qmsRefreshConsoleScripts(py) {
+  const code = `
+import json, importlib.metadata as md
+rows = []
+for dist in md.distributions():
+    for ep in dist.entry_points:
+        if ep.group == "console_scripts":
+            rows.append({"name": ep.name, "value": ep.value})
+print("@@QMS_EPS@@" + json.dumps(rows))
+`;
+  const res = await pyRun(py, code);
+  const line = (res.out || '').split('\n').filter((l) => l.indexOf('@@QMS_EPS@@') === 0).pop();
+  if (!line) return [];
+  try { return JSON.parse(line.slice('@@QMS_EPS@@'.length)); } catch (e) { return []; }
+}
+
+// Build a terminal handler for one console script: set sys.argv the way a
+// generated launcher would, call the entry point, and capture its output.
+// SystemExit from the entry point is treated as normal termination.
+function qmsMakeConsoleHandler(ep) {
+  return (tokens, sh, redirectPath, append) => {
+    const payload = JSON.stringify({ name: ep.name, value: ep.value, args: tokens.slice(1) });
+    return pyAsync(sh, async (emit) => {
+      if (!PY_STATE.py) emit('loading Pyodide…', 'dim');
+      const py = await ensurePython();
+      emitPythonResult(emit, await pyRun(py, `
+import json, sys, importlib, importlib.metadata as md
+payload = ${payload}
+name, value, args = payload["name"], payload["value"], payload["args"]
+eps = [ep for ep in md.entry_points(group="console_scripts") if ep.name == name]
+if not eps:
+    print(f"qminsky: {name}: console script not found", file=sys.stderr)
+else:
+    sys.argv = [name] + args
+    mod, sep, attr = value.partition(":")
+    if not sep:
+        mod, sep, attr = value.partition(".")
+    if not sep:
+        print(f"qminsky: {name}: bad entry point {value}", file=sys.stderr)
+    else:
+        fn = getattr(importlib.import_module(mod), attr)
+        try:
+            fn()
+        except SystemExit:
+            pass
+`));
+    }, redirectPath, append);
+  };
+}
+
+// Reconcile OS.commands with the installed console scripts. Built-in names
+// are never overwritten; removed scripts lose their command.
+async function qmsSyncConsoleScripts(py) {
+  const eps = await qmsRefreshConsoleScripts(py);
+  const next = {};
+  const skipped = [];
+  for (const ep of eps) {
+    if (OS.commands[ep.name] && !QMS_consoleOwned[ep.name]) { skipped.push(ep.name); continue; }
+    next[ep.name] = ep;
+  }
+  const prev = QMS_consoleScripts;
+  const added = Object.keys(next).filter((n) => !prev[n]);
+  const removed = Object.keys(prev).filter((n) => !next[n]);
+  QMS_consoleScripts = next;
+  qmsWriteConsoleRegistry();
+  for (const name of Object.keys(next)) {
+    OS.commands[name] = qmsMakeConsoleHandler(next[name]);
+    QMS_consoleOwned[name] = true;
+  }
+  for (const name of removed) {
+    if (QMS_consoleOwned[name]) { delete OS.commands[name]; delete QMS_consoleOwned[name]; }
+  }
+  return { added, removed, skipped };
+}
+
 function pipCommand(tokens, sh, redirectPath, append) {
   const sub = tokens[1] || 'help';
   if (sub === 'help' || sub === '--help') {
     return [
       L('pip — package installer for the in-browser Python (Pyodide/micropip)', 'ok'),
       L('  pip install <package> [...]        install from PyPI', 'dim'),
+      L('  console scripts become terminal commands (pip install cowsay → cowsay)', 'dim'),
       L('  pip install -r <requirements.txt>  install from a requirements file', 'dim'),
       L('  pip list                           installed distributions', 'dim'),
       L('  pip show <package>                 metadata', 'dim'),
@@ -3653,6 +3753,10 @@ async def main():
 await main()`;
       emitPythonResult(emit, await pyRun(py, code));
       await persistPython(py);
+      const sync = await qmsSyncConsoleScripts(py);
+      if (sync.added.length) emit(`registered command(s): ${sync.added.join(', ')}`, 'ok');
+      if (sync.removed.length) emit(`removed command(s): ${sync.removed.join(', ')}`, 'dim');
+      if (sync.skipped.length) emit(`skipped built-in command(s): ${sync.skipped.join(', ')}`, 'dim');
     }, redirectPath, append);
   }
   if (sub === 'list' || sub === 'ls') {
@@ -3699,6 +3803,10 @@ for p in pkgs:
 `;
       emitPythonResult(emit, await pyRun(py, code));
       await persistPython(py);
+      const sync = await qmsSyncConsoleScripts(py);
+      if (sync.added.length) emit(`registered command(s): ${sync.added.join(', ')}`, 'ok');
+      if (sync.removed.length) emit(`removed command(s): ${sync.removed.join(', ')}`, 'dim');
+      if (sync.skipped.length) emit(`skipped built-in command(s): ${sync.skipped.join(', ')}`, 'dim');
     }, redirectPath, append);
   }
   if (sub === 'freeze') {
