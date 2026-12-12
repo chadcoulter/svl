@@ -2215,8 +2215,12 @@ Object.assign(OS.commands, {
     const p = normalizePath(tokens[1], sh.cwd);
     const meta = OS.fs.files[p];
     if (meta) {
+      const oldUpdated = meta.updated;
       meta.updated = Date.now();
-      saveFS();
+      if (!saveFS()) {
+        meta.updated = oldUpdated;
+        return [L('touch: filesystem save failed: quota exceeded or storage unavailable', 'err')];
+      }
       notifyFSListeners();
       return [L(`touch: ${p}`, 'ok')];
     }
@@ -2436,7 +2440,7 @@ Object.assign(OS.commands, {
     return [L(`restored ${dst} from ${src}`, 'ok')];
   },
   reboot: (tokens, sh) => {
-    saveFS();
+    if (!saveFS()) return [L('reboot: filesystem save failed: quota exceeded or storage unavailable', 'err')];
     setTimeout(() => location.reload(), 500);
     return [L('rebooting QMinSky OS…', 'warn')];
   },
