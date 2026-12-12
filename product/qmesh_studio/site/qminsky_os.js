@@ -584,7 +584,7 @@ reboot / shutdown    power the VM
 resetfs              clear the filesystem and reboot
 whoami / date / uptime
 calc / editor <path> / snake / files / tasks / qminsky / terminal
-  chaos / vc / qkd / groverlab / snapshot   open the new labs (chaos, vault cluster, QKD, Grover race, snapshot)
+  chaos / vc / qkd / groverlab / snapshot / sched / selfheal / collab / qkdlink   open the labs (chaos, vault cluster, QKD, Grover race, snapshot, scheduler, self-healing, collaboration, QKD link)
 `,
   },
 };
@@ -3978,8 +3978,12 @@ Object.assign(OS.commands, {
   chaos: () => { launch('chaos'); return []; },
   vc: () => { launch('vault-cluster'); return []; },
   qkd: () => { launch('qkd'); return []; },
+  qkdlink: () => { launch('qkdlink'); return []; },
   groverlab: () => { launch('grover'); return []; },
   snapshot: () => { launch('snapshot'); return []; },
+  sched: () => { launch('scheduler'); return []; },
+  selfheal: () => { launch('selfheal'); return []; },
+  collab: () => { launch('collab'); return []; },
 });
 
 function qmsCircuitCommand(tokens) {
@@ -8844,8 +8848,12 @@ const DESKTOP_APPS = [
   { name: 'chaos', label: 'Chaos Mode', icon: '✹' },
   { name: 'vault-cluster', label: 'Vault Cluster', icon: '⛓' },
   { name: 'qkd', label: 'QKD Chat', icon: '⚔' },
+  { name: 'qkdlink', label: 'QKD Link', icon: '⚡' },
   { name: 'grover', label: 'Grover Race', icon: '⊕' },
   { name: 'snapshot', label: 'Snapshot Lab', icon: '☂' },
+  { name: 'scheduler', label: 'Scheduler Lab', icon: '▦' },
+  { name: 'selfheal', label: 'Self-Healing Console', icon: '🛠' },
+  { name: 'collab', label: 'Collaborative Editor', icon: '🤝' },
   { name: 'vnc', label: 'VNC', icon: '🖥' },
   { name: 'nmap', label: 'Nmap', icon: '📡' },
 ];
@@ -8960,6 +8968,11 @@ appRegistry.set('qkd', {
   desc: 'simulated BB84 · real AES-256-GCM · Eve toggle · key rotation · old-key rejection',
   create: (opts) => (window.makeQkdApp ? window.makeQkdApp(opts) : null)
 });
+appRegistry.set('qkdlink', {
+  name: 'qkdlink', label: 'QKD Link', icon: '⚡', kind: 'app', priority: 1, baseMem: 3072,
+  desc: 'two-window BB84 · Eve intercept · sifting sample · locally derived AES-256-GCM key · encrypted messages',
+  create: (opts) => (window.makeQkdLinkApp ? window.makeQkdLinkApp(opts) : null)
+});
 appRegistry.set('grover', {
   name: 'grover', label: 'Grover Race', icon: '⊕', kind: 'app', priority: 1, baseMem: 2048,
   desc: 'exact statevector amplitude amplification · step/run vs linear search',
@@ -8969,6 +8982,21 @@ appRegistry.set('snapshot', {
   name: 'snapshot', label: 'Snapshot Lab', icon: '☂', kind: 'app', priority: 1, baseMem: 3072,
   desc: 'filesystem + audit export · manifest hash · per-file SHA-256 · isolated restore · install',
   create: (opts) => (window.makeSnapshotApp ? window.makeSnapshotApp(opts) : null)
+});
+appRegistry.set('scheduler', {
+  name: 'scheduler', label: 'Scheduler Lab', icon: '▦', kind: 'app', priority: 1, baseMem: 2048,
+  desc: 'FCFS · SJF · priority · round-robin · Gantt · metrics · same-workload comparison',
+  create: (opts) => (window.makeSchedulerLabApp ? window.makeSchedulerLabApp(opts) : null)
+});
+appRegistry.set('selfheal', {
+  name: 'selfheal', label: 'Self-Healing Console', icon: '🛠', kind: 'app', priority: 1, baseMem: 3072,
+  desc: 'watchdog · protected files · fault injection · baseline restore · independent re-hash · audit receipt',
+  create: (opts) => (window.makeSelfHealApp ? window.makeSelfHealApp(opts) : null)
+});
+appRegistry.set('collab', {
+  name: 'collab', label: 'Collaborative Editor', icon: '🤝', kind: 'app', priority: 1, baseMem: 2048,
+  desc: 'two windows · same-origin BroadcastChannel · live presence · shared text · SHA-256 convergence',
+  create: (opts) => (window.makeCollabApp ? window.makeCollabApp(opts) : null)
 });
 
 /* ================================================================ boot UI */
