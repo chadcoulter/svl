@@ -1,0 +1,109 @@
+/* QMinSky lab UI shared by the demo apps (Chaos, Vault Cluster, QKD, Grover, Snapshot).
+ * This is styling only — each app keeps its own window lifecycle and logic. */
+.lab-app { display: flex; flex-direction: column; gap: 10px; min-height: 100%; }
+.lab-head { display: flex; justify-content: space-between; gap: 12px; align-items: flex-start; flex-wrap: wrap; }
+.lab-title { font-size: 15px; font-weight: 680; color: var(--text); letter-spacing: 0.01em; }
+.lab-sub { color: var(--muted); font-size: 11.5px; line-height: 1.45; margin-top: 2px; }
+.lab-actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+.lab-btn {
+  border: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 6px 9px;
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+.lab-btn:hover { border-color: rgba(77, 208, 225, 0.5); }
+.lab-btn.primary { background: rgba(77, 208, 225, 0.14); border-color: rgba(77, 208, 225, 0.45); color: #d8fbff; }
+.lab-btn.danger { background: rgba(255, 107, 138, 0.12); border-color: rgba(255, 107, 138, 0.4); color: #ffd0da; }
+.lab-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.lab-status {
+  border: 1px solid var(--line);
+  background: var(--panel);
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.lab-status.ok { border-color: rgba(99, 230, 162, 0.35); background: rgba(14, 40, 32, 0.55); color: #c9f5dd; }
+.lab-status.bad { border-color: rgba(255, 107, 138, 0.42); background: rgba(45, 16, 24, 0.62); color: #ffd0da; }
+.lab-status.warn { border-color: rgba(255, 184, 107, 0.42); background: rgba(40, 30, 16, 0.62); color: #ffe0b8; }
+.lab-grid { display: grid; grid-template-columns: 1.25fr 1fr; gap: 10px; align-items: start; }
+.lab-grid.three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 980px) { .lab-grid, .lab-grid.three { grid-template-columns: 1fr; } }
+.lab-panel { border: 1px solid var(--line); background: var(--panel); border-radius: 9px; padding: 10px; min-width: 0; }
+.lab-panel-head { display: flex; justify-content: space-between; gap: 8px; align-items: baseline; margin-bottom: 7px; }
+.lab-panel-title { font-size: 11.5px; font-weight: 650; color: var(--text); }
+.lab-muted { color: var(--muted); font-size: 11px; line-height: 1.45; }
+.lab-dim { color: var(--dim); }
+.lab-mono { font-family: var(--mono); font-size: 10.5px; }
+.lab-kv { display: grid; grid-template-columns: 130px 1fr; gap: 4px 10px; font-size: 11px; }
+.lab-kv dt { color: var(--muted); }
+.lab-kv dd { margin: 0; color: var(--text); font-family: var(--mono); font-size: 10.5px; overflow-wrap: anywhere; }
+.lab-log {
+  margin: 0;
+  padding: 9px 10px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  max-height: 330px;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+.lab-log .ok { color: #9df0bd; }
+.lab-log .bad { color: #ffb3c1; }
+.lab-log .warn { color: #ffd39a; }
+.lab-log .dim { color: var(--dim); }
+.lab-bars { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.lab-bar-row { display: grid; grid-template-columns: 92px 1fr 54px; gap: 7px; align-items: center; font-size: 10px; color: var(--muted); }
+.lab-bar-track { height: 9px; border-radius: 5px; background: var(--bg-2); border: 1px solid var(--line); overflow: hidden; }
+.lab-bar-fill { height: 100%; background: linear-gradient(90deg, #2f8f9d, #5fd6c8); border-radius: 4px; }
+.lab-bar-fill.hot { background: linear-gradient(90deg, #a25a2f, #ffb86b); }
+.lab-node-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+.lab-node {
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  border-radius: 7px;
+  padding: 7px 8px;
+  min-width: 0;
+}
+.lab-node.dead { opacity: 0.48; filter: grayscale(0.8); }
+.lab-node .n-name { font-size: 11px; font-weight: 650; color: var(--text); }
+.lab-node .n-state { font-size: 10px; color: var(--muted); margin-top: 2px; }
+.lab-node .n-shards { font-family: var(--mono); font-size: 9.5px; color: var(--dim); margin-top: 4px; overflow-wrap: anywhere; }
+.lab-chat { display: flex; flex-direction: column; gap: 6px; min-height: 220px; max-height: 340px; overflow: auto; padding-right: 2px; }
+.lab-msg { border: 1px solid var(--line); border-radius: 7px; padding: 6px 8px; font-size: 11px; line-height: 1.4; background: var(--bg-2); }
+.lab-msg.from-alice { border-left: 3px solid #5fd6c8; }
+.lab-msg.from-bob { border-left: 3px solid #8a9df0; text-align: right; }
+.lab-msg .m-meta { font-family: var(--mono); font-size: 9px; color: var(--dim); margin-top: 3px; overflow-wrap: anywhere; }
+.lab-inputrow { display: flex; gap: 6px; }
+.lab-inputrow input {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 7px 9px;
+  font: inherit;
+  font-size: 11.5px;
+}
+.lab-inputrow input:focus { outline: none; border-color: rgba(77, 208, 225, 0.55); }
+.lab-filelist { display: flex; flex-direction: column; gap: 4px; max-height: 250px; overflow: auto; font-family: var(--mono); font-size: 10px; }
+.lab-file { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid rgba(27, 51, 64, 0.55); padding: 4px 0; }
+.lab-file .p { color: var(--text); overflow-wrap: anywhere; }
+.lab-file .h { color: var(--dim); text-align: right; }
+.lab-actions-row { display: flex; gap: 6px; flex-wrap: wrap; }
+.lab-checks { display: flex; flex-direction: column; gap: 4px; font-size: 11px; }
+.lab-check { display: flex; justify-content: space-between; gap: 8px; }
+.lab-check .ck { color: var(--muted); }
+.lab-check .cv { font-family: var(--mono); font-size: 10px; }
+.lab-check .cv.ok { color: #9df0bd; }
+.lab-check .cv.bad { color: #ffb3c1; }

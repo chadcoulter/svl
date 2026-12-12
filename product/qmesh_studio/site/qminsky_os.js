@@ -584,6 +584,7 @@ reboot / shutdown    power the VM
 resetfs              clear the filesystem and reboot
 whoami / date / uptime
 calc / editor <path> / snake / files / tasks / qminsky / terminal
+  chaos / vc / qkd / groverlab / snapshot   open the new labs (chaos, vault cluster, QKD, Grover race, snapshot)
 `,
   },
 };
@@ -3974,6 +3975,11 @@ Object.assign(OS.commands, {
     launch('mission', { clean: !tokens.includes('keep') });
     return [];
   },
+  chaos: () => { launch('chaos'); return []; },
+  vc: () => { launch('vault-cluster'); return []; },
+  qkd: () => { launch('qkd'); return []; },
+  groverlab: () => { launch('grover'); return []; },
+  snapshot: () => { launch('snapshot'); return []; },
 });
 
 function qmsCircuitCommand(tokens) {
@@ -8835,6 +8841,11 @@ const DESKTOP_APPS = [
   { name: 'audit', label: 'Audit Ledger', icon: '◈' },
   { name: 'circuits', label: 'Circuit Studio', icon: '⌁' },
   { name: 'mission', label: 'Mission Runner', icon: '▦' },
+  { name: 'chaos', label: 'Chaos Mode', icon: '✹' },
+  { name: 'vault-cluster', label: 'Vault Cluster', icon: '⛓' },
+  { name: 'qkd', label: 'QKD Chat', icon: '⚔' },
+  { name: 'grover', label: 'Grover Race', icon: '⊕' },
+  { name: 'snapshot', label: 'Snapshot Lab', icon: '☂' },
   { name: 'vnc', label: 'VNC', icon: '🖥' },
   { name: 'nmap', label: 'Nmap', icon: '📡' },
 ];
@@ -8933,6 +8944,31 @@ appRegistry.set('mission', {
   name: 'mission', label: 'Mission Runner', icon: '▦', kind: 'app', priority: 1, baseMem: 4096,
   desc: 'audit → circuit → vault → independent verification',
   create: (opts) => (window.makeMissionApp ? window.makeMissionApp(opts) : null)
+});
+appRegistry.set('chaos', {
+  name: 'chaos', label: 'Chaos Mode', icon: '✹', kind: 'app', priority: 1, baseMem: 3072,
+  desc: 'real vault faults · ledger drills · repair/reconstruct/rotate · independent verify',
+  create: (opts) => (window.makeChaosApp ? window.makeChaosApp(opts) : null)
+});
+appRegistry.set('vault-cluster', {
+  name: 'vault-cluster', label: 'Vault Cluster', icon: '⛓', kind: 'app', priority: 1, baseMem: 4096,
+  desc: 'four nodes · AES-256-GCM · Reed-Solomon 2+2 · kill/recover · key rotation',
+  create: (opts) => (window.makeVaultClusterApp ? window.makeVaultClusterApp(opts) : null)
+});
+appRegistry.set('qkd', {
+  name: 'qkd', label: 'QKD Chat', icon: '⚔', kind: 'app', priority: 1, baseMem: 3072,
+  desc: 'simulated BB84 · real AES-256-GCM · Eve toggle · key rotation · old-key rejection',
+  create: (opts) => (window.makeQkdApp ? window.makeQkdApp(opts) : null)
+});
+appRegistry.set('grover', {
+  name: 'grover', label: 'Grover Race', icon: '⊕', kind: 'app', priority: 1, baseMem: 2048,
+  desc: 'exact statevector amplitude amplification · step/run vs linear search',
+  create: (opts) => (window.makeGroverLabApp ? window.makeGroverLabApp(opts) : null)
+});
+appRegistry.set('snapshot', {
+  name: 'snapshot', label: 'Snapshot Lab', icon: '☂', kind: 'app', priority: 1, baseMem: 3072,
+  desc: 'filesystem + audit export · manifest hash · per-file SHA-256 · isolated restore · install',
+  create: (opts) => (window.makeSnapshotApp ? window.makeSnapshotApp(opts) : null)
 });
 
 /* ================================================================ boot UI */
