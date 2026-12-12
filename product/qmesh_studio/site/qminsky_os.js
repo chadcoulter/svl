@@ -3301,9 +3301,8 @@ function isBinaryBytes(bytes) {
   catch (e) { return true; }
 }
 
-async function syncPythonToOS(py, baseline) {
+async function syncPythonToOS(py, baseline, refusals) {
   const seen = new Set();
-  const refusals = [];
   for (const p of pyWalkFiles(py, PY_BRIDGE_ROOT)) {
     seen.add(p);
     let bytes;
@@ -3335,14 +3334,15 @@ async function syncPythonToOS(py, baseline) {
       catch (e) { throw new Error(`bridge: cannot remove ${osPath}: ${e.message || e}`); }
     }
   }
-  if (refusals.length) throw new Error(refusals.join('\n'));
 }
 
 async function pyRunBridged(py, code) {
   await syncOSToPython(py);
   const baseline = pythonBaseline(py);
   const result = await pyRun(py, code);
-  await syncPythonToOS(py, baseline);
+  const refusals = [];
+  await syncPythonToOS(py, baseline, refusals);
+  if (refusals.length) result.refusals = refusals;
   return result;
 }
 
@@ -3356,6 +3356,7 @@ function emitPythonResult(emit, r) {
   if (r.out) emitLines(emit, r.out, 'out');
   if (r.err) emitLines(emit, r.err, 'err');
   if (r.error) emitLines(emit, r.error, 'err');
+  if (r.refusals && r.refusals.length) r.refusals.forEach((m) => emitLines(emit, m, 'err'));
   if ((!r.out || !r.out.trim()) && (!r.err || !r.err.trim()) && !r.error) emit('[no output]', 'dim');
 }
 
