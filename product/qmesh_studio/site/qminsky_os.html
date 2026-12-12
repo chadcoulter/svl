@@ -152,13 +152,37 @@
     </div>
   </div>
 
+  <div id="siteInstallModal" class="site-modal" role="dialog" aria-modal="true" aria-labelledby="siteInstallTitle" hidden>
+    <div class="site-card">
+      <div class="site-head">
+        <div id="siteInstallTitle" class="site-title">Install site as app</div>
+        <button id="siteInstallClose" class="site-close" type="button" aria-label="Close">×</button>
+      </div>
+      <div class="site-sub">Adds a desktop icon, Start menu entry, and command-palette result. It opens in its own browser window.</div>
+      <label class="site-field"><span>Name</span>
+        <input id="siteInstallName" class="site-input" type="text" maxlength="80" autocomplete="off" />
+      </label>
+      <label class="site-field"><span>URL</span>
+        <input id="siteInstallUrl" class="site-input" type="url" maxlength="2048" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="site-field short"><span>Icon</span>
+        <input id="siteInstallIcon" class="site-input icon-input" type="text" maxlength="8" value="🌐" autocomplete="off" />
+      </label>
+      <div id="siteInstallError" class="site-error" role="alert" hidden></div>
+      <div class="site-actions">
+        <button id="siteInstallCancel" class="btn ghost" type="button">Cancel</button>
+        <button id="siteInstallConfirm" class="btn primary" type="button">Install app</button>
+      </div>
+    </div>
+  </div>
+
   <script src="qnn_core.js?v=5" defer></script>
   <script src="qnn_text.js?v=5" defer></script>
   <script src="llm_core.js?v=7" defer></script>
   <script src="svl_fetch.js?v=2" defer></script>
   <script src="svl_browser.js?v=8" defer></script>
-  <script src="tinybrowser/client.js?v=13" defer></script>
-  <script src="qminsky_os.js?v=120" defer></script>
+  <script src="tinybrowser/client.js?v=14" defer></script>
+  <script src="qminsky_os.js?v=128" defer></script>
   <script src="cluster_app.js?v=4" defer></script>
   <script src="raft_app.js?v=6" defer></script>
   <!-- agent_brain.js disabled per request (re-enable by restoring the script tag) -->

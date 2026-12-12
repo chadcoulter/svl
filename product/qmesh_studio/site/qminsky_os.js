@@ -1211,8 +1211,20 @@ const WORKSPACE_KEY = 'qminsky_workspace_v1';
 function snapshotWorkspace() {
   return OS.windows.map((w) => {
     const r = w.el.getBoundingClientRect();
+    let url = null;
+    // The address bar is the authoritative current URL: it is updated when a
+    // navigation is started, before the async page load finishes.  Reading
+    // getCurrent() first could snapshot the pre-navigation/default URL and
+    // persist the wrong target after a restore.
+    const urlInput = w.el && w.el.querySelector('[data-url]');
+    if (urlInput && /^https?:\/\/.+/i.test(urlInput.value)) url = urlInput.value;
+    if (!url) {
+      try { url = w.app && w.app.getCurrent ? w.app.getCurrent().url : null; } catch (e) { url = null; }
+    }
+    if (!url && w.app && w.app.siteUrl) url = w.app.siteUrl;
     return {
       name: w.app.name,
+      url,
       left: Math.round(r.left),
       top: Math.round(r.top),
       width: Math.round(r.width),
@@ -1249,7 +1261,14 @@ function restoreWorkspace() {
     if (ws.name === 'shell') continue;
     if (OS.windows.some((w) => w.app && w.app.name === ws.name && !w.minimized)) continue;
     try {
-      const win = launch(ws.name, { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true });
+      let url = ws.url;
+      if (!url && ws.name && ws.name.indexOf('site:') === 0) {
+        const def = appRegistry.get(ws.name);
+        if (def && def.siteUrl) url = def.siteUrl;
+      }
+      const opts = { left: ws.left, top: ws.top, width: ws.width, height: ws.height, force: true };
+      if (url) opts.url = url;
+      const win = launch(ws.name, opts);
       if (win && ws.maximized) win.toggleMaximize();
     } catch (e) {
       console.warn('qminsky: workspace restore failed for', ws.name, e);
@@ -1563,7 +1582,7 @@ setInterval(layoutViewport, 500);
 function launch(name, opts = {}) {
   const def = appRegistry.get(name);
   if (!def) return null;
-  if (OS.processes.some((p) => p.name === def.label && p.state !== 'terminated' && !opts.force)) {
+  if (OS.processes.some((p) => p.app && p.app.name === name && p.state !== 'terminated' && !opts.force)) {
     const existing = OS.windows.find((w) => w.app && w.app.name === name && !w.minimized);
     if (existing) { focusWindow(existing); return existing; }
   }
@@ -3791,6 +3810,7 @@ function makeBrowserApp(opts = {}) {
   let hindex = -1;
   let token = 0;
   let current = '';
+  let lastTitle = '';
   let urlEl = null;
   let statusEl = null;
   let bodyEl = null;
@@ -4583,6 +4603,7 @@ function makeBrowserApp(opts = {}) {
     }
     const st = parseTranscript(res.output);
     const media = parseDom(res.dom || '');
+    lastTitle = st.title || '';
     window.__lastMedia = { domLen: (res.dom || '').length, images: media.images.length, forms: media.forms.length };
     window.__lastDebug = { rc: res.rc, rcDom: res.rcDom, output: res.output, dom: res.dom };
     if (add) {
@@ -4781,6 +4802,7 @@ function makeBrowserApp(opts = {}) {
           <input class="input grow" data-url placeholder="https://example.com" spellcheck="false" aria-label="URL" />
           <button class="btn primary" data-go>Go</button>
           <button class="btn ghost" data-reload title="Reload">⟳</button>
+          <button class="btn ghost" data-install title="Install this site as an app">⤓ Install</button>
           <button class="btn ghost" data-js title="Choose JavaScript execution mode (auto/on/off)">JS: auto</button>
           <span class="dim" style="font-size:11px" title="SVL/WASM browser engine">SVL</span>
         </div>
@@ -4795,6 +4817,7 @@ function makeBrowserApp(opts = {}) {
       forwardEl = body.querySelector('[data-forward]');
       reloadEl = body.querySelector('[data-reload]');
       jsEl = body.querySelector('[data-js]');
+      const installBtn = body.querySelector('[data-install]');
       if (jsEl) {
         const paintJs = () => {
           jsEl.textContent = jsMode === 'auto' ? 'JS: auto' : jsMode === 'on' ? 'JS: on' : 'JS: off';
@@ -4816,6 +4839,12 @@ function makeBrowserApp(opts = {}) {
               : 'JavaScript forced off (static HTML only)';
         });
       }
+      if (installBtn) installBtn.addEventListener('click', () => {
+        const info = (win.app && typeof win.app.getCurrent === 'function')
+          ? win.app.getCurrent()
+          : { url: current, title: lastTitle };
+        openSiteInstall(info, win.app, win);
+      });
       goEl.addEventListener('click', () => navigate(urlEl.value, true));
       reloadEl.addEventListener('click', () => navigate(current || urlEl.value, false));
       backEl.addEventListener('click', () => {
@@ -4835,6 +4864,7 @@ function makeBrowserApp(opts = {}) {
       else showStart();
     },
     load(url) { if (urlEl) navigate(url, true); },
+    getCurrent() { return { url: current, title: lastTitle || '' }; },
     destroy() {
       token += 1;
       if (keyHandler) { window.removeEventListener('keydown', keyHandler); keyHandler = null; }
@@ -4922,7 +4952,7 @@ function makeRealBrowserApp(opts = {}) {
   let zoomInEl = null;
   let zoomOutEl = null;
   let urlEl = null, statusEl = null, viewportEl = null, imgEl = null, loadingEl = null;
-  let newEl = null, findEl = null, findGoEl = null;
+  let newEl = null, findEl = null, findGoEl = null, installBtn = null;
   let svlPanelEl = null, svlBtn = null, backEl = null, forwardEl = null, reloadEl = null, goEl = null, startEl = null;
   let resizeObserver = null;
   let resizeTimer = null;
@@ -5180,7 +5210,8 @@ function makeRealBrowserApp(opts = {}) {
 
   const ensure = async () => {
     if (!window.TinyBrowserApp) throw new Error('tinybrowser client not loaded');
-    if (!session) session = await window.TinyBrowserApp.open();
+    const openSession = window.TinyBrowserApp.openSession || window.TinyBrowserApp.open;
+    if (!session) session = await openSession();
     if (!session) throw new Error('tinybrowser unavailable');
     window.__tinyBrowserSession = session;
     installAdBlock(session);
@@ -5640,6 +5671,7 @@ function makeRealBrowserApp(opts = {}) {
         <button class="btn ghost" data-bookmarks title="Bookmarks">★ Bookmarks</button>
         <button class="btn ghost" data-history-title title="History (Ctrl+H)">🕘 History</button>
         <button class="btn ghost" data-adblock title="Block ad/tracker requests (Ctrl+Shift+A)">Ad block: on</button>
+        <button class="btn ghost" data-install title="Install this site as an app">⤓ Install</button>
         <span class="dim" style="flex:1 1 180px;font-size:11px">Ctrl+D bookmark · Ctrl+H history · Ctrl+T new window · Ctrl+F find · Ctrl+Shift+A ads</span>
       </div>
       <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
@@ -5683,6 +5715,7 @@ function makeRealBrowserApp(opts = {}) {
     const bookmarksBtn = body.querySelector('[data-bookmarks]');
     const historyBtn = body.querySelector('[data-history-title]');
     adblockBtn = body.querySelector('[data-adblock]');
+    installBtn = body.querySelector('[data-install]');
     const sidePanelEl = body.querySelector('[data-side-panel]');
     updateAdblockUi();
 
@@ -5734,6 +5767,12 @@ function makeRealBrowserApp(opts = {}) {
       }
     };
     if (newEl) newEl.addEventListener('click', newWindow);
+    if (installBtn) installBtn.addEventListener('click', () => {
+      const info = (win.app && typeof win.app.getCurrent === 'function')
+        ? win.app.getCurrent()
+        : { url: current, title: lastTitle };
+      openSiteInstall(info, win.app, win);
+    });
     if (findEl && findGoEl) {
       const runFind = () => doFind(findEl.value);
       findGoEl.addEventListener('click', runFind);
@@ -5999,6 +6038,7 @@ function makeRealBrowserApp(opts = {}) {
     baseMem: 4096,
     mount,
     load(url) { if (urlEl) go(url, true); },
+    getCurrent() { return { url: current, title: lastTitle || '' }; },
     debug() {
       const w = viewportEl && viewportEl.closest('.window');
       return {
@@ -6014,7 +6054,9 @@ function makeRealBrowserApp(opts = {}) {
       svlPanelEl = null; svlBtn = null; backEl = null; forwardEl = null; reloadEl = null; goEl = null; startEl = null;
       if (resizeObserver) { resizeObserver.disconnect(); resizeObserver = null; }
       if (resizeTimer) { clearInterval(resizeTimer); resizeTimer = null; }
+      const s = session;
       session = null;
+      if (s && s.destroy) s.destroy();
     },
   };
 }
@@ -8498,6 +8540,7 @@ function qlActions() {
     { id: 'new-browser', label: 'New browser', desc: 'Open a new browser window', icon: '🌐', keywords: 'browser web url', action: () => launch('browser', { force: true }) },
     { id: 'open-files', label: 'Open files', desc: 'Open the filesystem manager', icon: '📁', keywords: 'files folder fs', action: () => launch('filemanager') },
     { id: 'open-shell', label: 'Open shell', desc: 'Open the shell panel', icon: '⌁', keywords: 'shell search panel', action: () => openShellPanel('search') },
+    { id: 'install-site', label: 'Install site as app', desc: 'Turn the current browser page into a dedicated app', icon: '⬍', keywords: 'install site app pin add', action: installFocusedSite },
     { id: 'close-focused', label: 'Close focused window', desc: 'Close the current window', icon: '✕', keywords: 'close window quit', action: () => { if (focusedWin) closeWindow(focusedWin); else toast('No window to close'); } },
     { id: 'minimize-focused', label: 'Minimize focused window', desc: 'Minimize the current window', icon: '–', keywords: 'minimize hide reduce', action: () => { if (focusedWin) minimizeWindow(focusedWin); else toast('No window to minimize'); } },
     { id: 'maximize-focused', label: 'Maximize / restore focused window', desc: 'Toggle full screen for the current window', icon: '⛶', keywords: 'maximize fullscreen restore zoom window', action: () => { if (focusedWin && focusedWin.toggleMaximize) focusedWin.toggleMaximize(); else toast('No window to maximize'); } },
@@ -8655,6 +8698,151 @@ function closeQuickLaunch() {
     if (visible(startBtn)) startBtn.focus();
   }
 }
+/* ---------- installed sites as OS apps ---------- */
+const SITE_KEY = 'qminsky_installed_sites_v1';
+let siteInstallReturnFocus = null;
+let siteInstallApp = null;
+let siteInstallWin = null;
+
+function loadInstalledSites() {
+  try {
+    const raw = localStorage.getItem(SITE_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    if (!Array.isArray(arr)) return [];
+    return arr.filter((s) => s && typeof s.id === 'string' && typeof s.name === 'string' && s.name.trim() &&
+      typeof s.url === 'string' && /^https?:\/\/.+/i.test(s.url));
+  } catch (e) { return []; }
+}
+function saveInstalledSites(sites) {
+  try { localStorage.setItem(SITE_KEY, JSON.stringify(sites.slice(0, 100))); } catch (e) { /* ignore */ }
+}
+function siteIdFor(name) {
+  const base = String(name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'site';
+  return `${base}-${Math.random().toString(36).slice(2, 8)}`;
+}
+function registerSiteApp(site) {
+  const key = 'site:' + site.id;
+  if (appRegistry.has(key)) return;
+  appRegistry.set(key, {
+    name: key,
+    label: site.name,
+    icon: site.icon || '🌐',
+    kind: 'app',
+    priority: 1,
+    baseMem: 4096,
+    desc: `installed site · ${site.url}`,
+    siteUrl: site.url,
+    create: (opts) => makeRealBrowserApp({ ...opts, url: (opts && opts.url) || site.url }),
+  });
+}
+function registerInstalledSites() {
+  let changed = false;
+  for (const s of loadInstalledSites()) {
+    const key = 'site:' + s.id;
+    if (!appRegistry.has(key)) { registerSiteApp(s); changed = true; }
+    if (!DESKTOP_APPS.some((a) => a.name === key)) {
+      DESKTOP_APPS.push({ name: key, label: s.name, icon: s.icon || '🌐' });
+      changed = true;
+    }
+  }
+  if (changed) buildDesktopIcons();
+  return changed;
+}
+function openSiteInstall(info, app, win) {
+  if (!info || !/^https?:\/\/.+/i.test(String(info.url || ''))) {
+    toast('Open a web page first', 'warn');
+    return;
+  }
+  siteInstallReturnFocus = document.activeElement;
+  siteInstallApp = app || null;
+  siteInstallWin = win || null;
+  const name = $('#siteInstallName');
+  const url = $('#siteInstallUrl');
+  const icon = $('#siteInstallIcon');
+  const title = String(info.title || qlPageLabel(info.url) || 'Site').trim().slice(0, 120);
+  if (name) name.value = title;
+  if (url) url.value = info.url;
+  if (icon) icon.value = '🌐';
+  const err = $('#siteInstallError');
+  if (err) { err.hidden = true; err.textContent = ''; }
+  const modal = $('#siteInstallModal');
+  if (modal) modal.hidden = false;
+  if (name) { name.focus(); name.select(); }
+}
+function closeSiteInstall() {
+  const modal = $('#siteInstallModal');
+  if (modal) modal.hidden = true;
+  const win = siteInstallWin;
+  siteInstallWin = null;
+  const target = siteInstallReturnFocus;
+  const visible = (el) => !!el && typeof el.getClientRects === 'function' && el.getClientRects().length > 0;
+  if (win && OS.windows.includes(win) && !win.minimized) {
+    focusWindow(win);
+  } else if (visible(target) && typeof target.focus === 'function') {
+    target.focus();
+  }
+  siteInstallApp = null;
+}
+function confirmSiteInstall() {
+  const nameEl = $('#siteInstallName');
+  const urlEl = $('#siteInstallUrl');
+  const iconEl = $('#siteInstallIcon');
+  const err = $('#siteInstallError');
+  const name = String((nameEl && nameEl.value) || '').trim().slice(0, 80);
+  const url = String((urlEl && urlEl.value) || '').trim();
+  const icon = String((iconEl && iconEl.value) || '🌐').trim().slice(0, 8) || '🌐';
+  const showErr = (msg) => { if (err) { err.textContent = msg; err.hidden = false; } };
+  if (!name) { showErr('Enter a name for the app.'); if (nameEl) nameEl.focus(); return; }
+  if (!/^https?:\/\/.+/i.test(url)) { showErr('Enter a valid http(s) URL.'); if (urlEl) urlEl.focus(); return; }
+  const sites = loadInstalledSites();
+  if (sites.some((s) => s.url === url)) { showErr('That site is already installed.'); return; }
+  const site = { id: siteIdFor(name), name, url, icon, created: Date.now() };
+  sites.push(site);
+  saveInstalledSites(sites);
+  registerSiteApp(site);
+  const key = 'site:' + site.id;
+  if (!DESKTOP_APPS.some((a) => a.name === key)) DESKTOP_APPS.push({ name: key, label: site.name, icon: site.icon });
+  buildDesktopIcons();
+  if (typeof buildStartMenu === 'function') buildStartMenu();
+  closeSiteInstall();
+  toast(`Installed ${site.name} as an app`, 'ok');
+}
+function installFocusedSite() {
+  const w = focusedWin;
+  const app = w && w.app;
+  const info = app && typeof app.getCurrent === 'function' ? app.getCurrent() : null;
+  if (!info || !/^https?:\/\/.+/i.test(String(info.url || ''))) {
+    toast('Open a web page first', 'warn');
+    return;
+  }
+  openSiteInstall(info, app, w);
+}
+function wireSiteInstall() {
+  const modal = $('#siteInstallModal');
+  if (!modal) return;
+  const closeBtn = $('#siteInstallClose');
+  const cancelBtn = $('#siteInstallCancel');
+  const confirmBtn = $('#siteInstallConfirm');
+  if (closeBtn) closeBtn.addEventListener('click', closeSiteInstall);
+  if (cancelBtn) cancelBtn.addEventListener('click', closeSiteInstall);
+  if (confirmBtn) confirmBtn.addEventListener('click', confirmSiteInstall);
+  modal.addEventListener('click', (e) => { if (e.target === modal) closeSiteInstall(); });
+  ['#siteInstallName', '#siteInstallUrl', '#siteInstallIcon'].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.addEventListener('input', () => { const err = $('#siteInstallError'); if (err) err.hidden = true; });
+  });
+  document.addEventListener('keydown', (e) => {
+    if (modal.hidden) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeSiteInstall();
+    } else if (e.key === 'Enter' && e.target !== confirmBtn) {
+      e.preventDefault();
+      confirmSiteInstall();
+    }
+  });
+}
+
 function wireQuickLaunch() {
   const palette = $('#cmdPalette');
   if (!palette) return;
@@ -8835,11 +9023,13 @@ async function boot() {
   bootMark('fs');
   bootMark('desktop-before');
   setBoot(0.86, 'starting scheduler and control plane…', '4 registers · 6 steps · 8-way batched');
+  registerInstalledSites();
   buildDesktopIcons();
   buildStartMenu();
   wireChrome();
   wireShellPanel();
   wireQuickLaunch();
+  wireSiteInstall();
   applyTheme(currentTheme);
   applyLanguage(currentLang, { notify: false });
   startClock();

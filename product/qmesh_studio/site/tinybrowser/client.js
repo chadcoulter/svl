@@ -30,6 +30,8 @@
   let page = null;
   let session = null;
   let initError = null;
+  const sessions = new Map();
+  let sessionSeq = 0;
 
   function bytesToBase64(bytes) {
     let bin = '';
@@ -244,11 +246,46 @@
       setViewport: (w, h) => setViewportPage(page, w, h),
       screenshot: () => screenshotOf(page),
       state: () => stateOf(page),
+      // Expose request routing so the OS app can install an ad/tracker
+      // blocker. The browser context route applies to the page(s) in it.
+      route: (pattern, handler) => pctx.route(pattern, handler),
+      unroute: (pattern, handler) => pctx.unroute(pattern, handler),
       // Test/debug handle; the app uses the methods above in normal operation.
       get page() { return page; },
     };
     window.__tinyBrowserSession = session;
     return session;
+  }
+
+  // One isolated context/page per caller, so multiple browser windows in the
+  // OS never share a page.  `open()` remains the legacy shared session.
+  async function openSession() {
+    if (!(await init())) throw initError || new Error('tinybrowser unavailable');
+    const id = 'sess-' + (++sessionSeq);
+    const ctx = await playwright.newContext({ viewport: { width: 1200, height: 900 } });
+    const pg = await ctx.newPage();
+    const sess = {
+      navigate: (url) => gotoPage(pg, url),
+      click: (x, y) => clickPage(pg, x, y),
+      type: (text) => typePage(pg, text),
+      press: (key) => pressPage(pg, key),
+      scroll: (dx, dy) => scrollPage(pg, dx, dy),
+      back: () => backPage(pg),
+      forward: () => forwardPage(pg),
+      reload: () => reloadPage(pg),
+      setViewport: (w, h) => setViewportPage(pg, w, h),
+      screenshot: () => screenshotOf(pg),
+      state: () => stateOf(pg),
+      route: (pattern, handler) => ctx.route(pattern, handler),
+      unroute: (pattern) => ctx.unroute(pattern),
+      destroy: async () => {
+        try { await ctx.close(); } catch (e) { /* ignore */ }
+        sessions.delete(id);
+      },
+      get page() { return pg; },
+    };
+    sessions.set(id, sess);
+    return sess;
   }
 
   async function navigate(url) {
@@ -273,6 +310,7 @@
     init,
     navigate,
     open,
+    openSession,
     get ready() { return !!browser; },
     get error() { return initError; },
     get session() { return session; },

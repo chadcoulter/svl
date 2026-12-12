@@ -1364,3 +1364,62 @@ html[data-theme="light"] .shell-notify { background: rgba(255, 255, 255, 0.7); }
   .cmd-card { max-height: calc(100vh - 16px); }
   .cmd-foot span:nth-child(n+4) { display: none; }
 }
+
+/* ---------- install site as app ---------- */
+.site-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 40000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(3, 8, 12, 0.7);
+  backdrop-filter: blur(8px);
+}
+.site-modal[hidden] { display: none; }
+.site-card {
+  width: min(520px, calc(100vw - 48px));
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border: 1px solid var(--line-2);
+  border-radius: 16px;
+  background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  box-shadow: var(--shadow);
+}
+.site-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.site-title { color: var(--text); font-size: 17px; font-weight: 700; }
+.site-close {
+  width: 28px;
+  height: 28px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+}
+.site-close:hover { background: var(--panel-3); color: var(--text); }
+.site-sub { color: var(--muted); font-size: 12px; line-height: 1.35; }
+.site-field { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 11px; }
+.site-field.short { flex-direction: row; align-items: center; gap: 10px; }
+.site-field.short span { flex: 0 0 60px; }
+.site-input {
+  width: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 14px;
+  outline: none;
+}
+.site-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 3px rgba(77, 208, 225, 0.14); }
+.icon-input { width: 80px; text-align: center; font-size: 20px; }
+.site-error { color: var(--red); font-size: 12px; }
+.site-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+@media (max-width: 640px) {
+  .site-modal { padding: 8px; }
+  .site-card { width: calc(100vw - 16px); padding: 14px; }
+}
