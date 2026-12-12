@@ -3785,6 +3785,17 @@ function normalizeBrowserUrl(raw) {
   try { return {url: new URL(s, location.href).href}; } catch (e) { return {error: 'bad URL'}; }
 }
 
+// A typed query with whitespace is a search, not a host. Keeps the
+// address bar useful without a separate search box.
+function searchOrUrl(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return s;
+  if (/\s/.test(s) && !/^https?:\/\//i.test(s)) {
+    return 'https://duckduckgo.com/?q=' + encodeURIComponent(s);
+  }
+  return s;
+}
+
 function makeBrowserApp(opts = {}) {
   let initial = opts.url || '';
   let history = [];
@@ -4733,7 +4744,7 @@ function makeBrowserApp(opts = {}) {
               : 'JavaScript forced off (static HTML only)';
         });
       }
-      goEl.addEventListener('click', () => navigate(urlEl.value, true));
+      goEl.addEventListener('click', () => navigate(searchOrUrl(urlEl.value), true));
       reloadEl.addEventListener('click', () => navigate(current || urlEl.value, false));
       backEl.addEventListener('click', () => {
         if (hindex > 0) { hindex -= 1; navigate(history[hindex], false); }
@@ -4743,7 +4754,7 @@ function makeBrowserApp(opts = {}) {
         if (hindex >= 0 && hindex < history.length - 1) { hindex += 1; navigate(history[hindex], false); }
         else statusEl.textContent = 'no later page';
       });
-      urlEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') navigate(urlEl.value, true); });
+      urlEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') navigate(searchOrUrl(urlEl.value), true); });
       loadHistory();
       updateNavButtons();
       keyHandler = onKey;
@@ -5420,7 +5431,7 @@ function makeRealBrowserApp(opts = {}) {
     goEl = body.querySelector('[data-go]');
     startEl = body.querySelector('[data-start]');
 
-    goEl.addEventListener('click', () => go(urlEl.value, true));
+    goEl.addEventListener('click', () => go(searchOrUrl(urlEl.value), true));
     reloadEl.addEventListener('click', () => reload());
     if (zoomOutEl) zoomOutEl.addEventListener('click', () => setZoom(zoom / 1.1));
     if (zoomInEl) zoomInEl.addEventListener('click', () => setZoom(zoom * 1.1));
@@ -5429,7 +5440,7 @@ function makeRealBrowserApp(opts = {}) {
     forwardEl.addEventListener('click', () => forward());
     svlBtn.addEventListener('click', toggleSVL);
     urlEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); go(urlEl.value, true); return; }
+      if (e.key === 'Enter') { e.preventDefault(); go(searchOrUrl(urlEl.value), true); return; }
       if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); back(); return; }
       if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); forward(); return; }
       if (e.ctrlKey || e.metaKey) {
