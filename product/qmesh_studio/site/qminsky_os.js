@@ -5078,6 +5078,7 @@ function makeRealBrowserApp(opts = {}) {
   let activeTabId = null;
   let tabSeq = 0;
   let tabGen = 0;
+  let lastActiveTabId = null;
   const MAX_TABS = 8;
   const markTabStale = (id) => { const t = tabs.find((x) => x.id === id); if (t) t.stale = true; };
   let navOps = 0;
@@ -6088,6 +6089,7 @@ function makeRealBrowserApp(opts = {}) {
       if (activeTabId === t.id) { renderTabs(); return; }
       const prev = activeTab();
       if (prev) saveTabState(prev);
+      if (prev) lastActiveTabId = prev.id;
       if (t.stale && t.sess) { try { await healTab(t); } catch (e) {} }
       activeTabId = t.id;
       tabGen += 1;
@@ -6144,9 +6146,14 @@ function makeRealBrowserApp(opts = {}) {
         if (statusEl) statusEl.textContent = 'New Tab — enter a URL above and press Go';
         return nt;
       }
+      const closingActive = activeTabId === id;
+      const revive = lastActiveTabId && tabs.some((x) => x.id === lastActiveTabId)
+        ? tabs.find((x) => x.id === lastActiveTabId)
+        : null;
       tabs.splice(i, 1);
       if (t.sess && t.sess.destroy) { try { await t.sess.destroy(); } catch (e) {} }
-      const next = tabs[Math.min(i, tabs.length - 1)];
+      if (!closingActive) { renderTabs(); return t; }
+      const next = revive || tabs[Math.min(i - 1, tabs.length - 1)] || tabs[0];
       switchTo(next);
       return next;
     };
