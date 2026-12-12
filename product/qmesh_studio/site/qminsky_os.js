@@ -7547,8 +7547,9 @@ function makeSeedApp(opts = {}) {
 }
 
 function makeDefaultBrowserApp(opts = {}) {
-  // The SVL browser is the interactive TinyBrowser shell with an SVL
-  // transcript drawer.  The WASM-only transcript mode is browser-svl-static.
+  // The default Browser follows the settings: the interactive TinyBrowser SVL
+  // shell, or the WASM-only transcript app when "SVL static" is selected.
+  if (currentDefaultBrowser === 'static') return makeBrowserApp(opts);
   if (window.TinyBrowserApp) return makeRealBrowserApp(opts);
   return makeBrowserApp(opts);
 }
@@ -7785,8 +7786,8 @@ const I18N = {
     'settings.theme': 'Theme',
     'settings.language': 'Language',
     'settings.defaultBrowser': 'Default browser',
-    'settings.browserSvl': 'SVL (text/links/forms)',
-    'settings.browserReal': 'Real (rendered)',
+    'settings.browserSvl': 'Browser (SVL) · interactive',
+    'settings.browserStatic': 'Browser (SVL static) · WASM only',
     'settings.dark': 'Dark',
     'settings.light': 'Light',
     'settings.english': 'English',
@@ -7823,8 +7824,8 @@ const I18N = {
     'settings.theme': 'Tema',
     'settings.language': 'Idioma',
     'settings.defaultBrowser': 'Navegador predeterminado',
-    'settings.browserSvl': 'SVL (texto/enlaces/formularios)',
-    'settings.browserReal': 'Real (renderizado)',
+    'settings.browserSvl': 'Navegador (SVL) · interactivo',
+    'settings.browserStatic': 'Navegador (SVL estático) · solo WASM',
     'settings.dark': 'Oscuro',
     'settings.light': 'Claro',
     'settings.english': 'Inglés',
@@ -7858,7 +7859,7 @@ try {
   const savedLang = localStorage.getItem(LANG_KEY);
   currentLang = savedLang && I18N[savedLang] ? savedLang : 'en';
   const savedBrowser = localStorage.getItem(BROWSER_KEY);
-  currentDefaultBrowser = savedBrowser === 'svl' ? 'svl' : 'real';
+  currentDefaultBrowser = savedBrowser === 'static' ? 'static' : 'svl';
 } catch (e) { /* private mode */ }
 document.documentElement.dataset.theme = currentTheme;
 document.documentElement.lang = currentLang;
@@ -7907,9 +7908,9 @@ function renderSettingsControls() {
   if (browser) {
     browser.value = currentDefaultBrowser;
     const svl = browser.querySelector('option[value="svl"]');
-    const real = browser.querySelector('option[value="real"]');
+    const staticOpt = browser.querySelector('option[value="static"]');
     if (svl) svl.textContent = t('settings.browserSvl');
-    if (real) real.textContent = t('settings.browserReal');
+    if (staticOpt) staticOpt.textContent = t('settings.browserStatic');
   }
 }
 
@@ -7962,11 +7963,11 @@ function applyLanguage(lang, opts = {}) {
 }
 
 function applyDefaultBrowser(browser, opts = {}) {
-  currentDefaultBrowser = browser === 'real' ? 'real' : 'svl';
+  currentDefaultBrowser = browser === 'static' ? 'static' : 'svl';
   try { localStorage.setItem(BROWSER_KEY, currentDefaultBrowser); } catch (e) { /* private mode */ }
   const sel = $('#shellBrowserSelect');
   if (sel) sel.value = currentDefaultBrowser;
-  if (opts.notify) notify(t('notify.browser'), currentDefaultBrowser === 'real' ? t('settings.browserReal') : t('settings.browserSvl'), 'ok');
+  if (opts.notify) notify(t('notify.browser'), currentDefaultBrowser === 'static' ? t('settings.browserStatic') : t('settings.browserSvl'), 'ok');
 }
 
 function loadNotifications() {
