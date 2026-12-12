@@ -4905,6 +4905,7 @@ function makeRealBrowserApp(opts = {}) {
   let lastUrl = '';
   let lastTitle = '';
   let svlOpen = false;
+  let refreshStar = () => {};
   let metaTimer = 0;
   let metaGen = 0;
   let metaBusy = false;
@@ -5114,6 +5115,7 @@ function makeRealBrowserApp(opts = {}) {
   const update = (s, banner) => {
     if (!s) return;
     current = s.url || current;
+    refreshStar();
     lastTitle = s.title || '';
     lastHtml = s.html || '';
     lastUrl = s.url || current;
@@ -5264,7 +5266,15 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const go = async (raw, add = true) => {
-    const parsed = normalizeBrowserUrl(raw);
+    let input = String(raw || '');
+    const trimmed = input.trim();
+    // Multi-word input that is not an absolute URL or a local path is a web
+    // search, like a browser address bar. Single tokens keep the existing
+    // host/path resolution so local pages such as testpage.html still work.
+    if (/\s/.test(trimmed) && !/^https?:\/\//i.test(trimmed) && !trimmed.startsWith('/')) {
+      input = 'https://duckduckgo.com/?q=' + encodeURIComponent(trimmed);
+    }
+    const parsed = normalizeBrowserUrl(input);
     if (parsed.error) { if (statusEl) statusEl.textContent = parsed.error; return; }
     let url = parsed.url;
     if (urlEl) urlEl.value = url;
@@ -5462,7 +5472,7 @@ function makeRealBrowserApp(opts = {}) {
       <div style="display:flex;gap:6px;align-items:center;padding:6px 8px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--bg-2)">
         <button class="btn ghost" data-back title="Back">←</button>
         <button class="btn ghost" data-forward title="Forward">→</button>
-        <input class="input grow" data-url placeholder="https://example.com" spellcheck="false" aria-label="URL" />
+        <input class="input grow" data-url placeholder="Search or enter address" spellcheck="false" aria-label="URL" />
         <button class="btn primary" data-go>Go</button>
         <button class="btn ghost" data-reload title="Reload">⟳</button>
         <button class="btn ghost" data-zoom-out title="Zoom out">−</button>
@@ -5473,11 +5483,18 @@ function makeRealBrowserApp(opts = {}) {
         <input class="input" data-find placeholder="Find" style="width:130px" aria-label="Find in page" />
         <button class="btn ghost" data-findgo title="Find">Find</button>
       </div>
+      <div style="display:flex;gap:6px;align-items:center;padding:4px 8px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--bg-2);flex-wrap:wrap">
+        <button class="btn ghost" data-star title="Bookmark this page (Ctrl+D)">☆</button>
+        <button class="btn ghost" data-bookmarks title="Bookmarks">★ Bookmarks</button>
+        <button class="btn ghost" data-history-title title="History (Ctrl+H)">🕘 History</button>
+        <span class="dim" style="flex:1 1 180px;font-size:11px">Ctrl+D bookmark · Ctrl+H history · Ctrl+T new window · Ctrl+F find</span>
+      </div>
       <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
       <div data-viewport style="flex:1;min-height:0;position:relative;overflow:hidden;background:#000;outline:none" tabindex="0" aria-label="Browser viewport">
         <img data-img style="width:100%;height:100%;display:block;background:#fff" alt="Rendered page">
         <div data-loading style="position:absolute;inset:0;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.45);color:#fff;font:600 14px system-ui;pointer-events:none">Loading…</div>
         <div data-svl-panel style="position:absolute;top:0;right:0;bottom:0;width:min(440px,92%);background:var(--bg);border-left:1px solid var(--line);overflow:auto;padding:12px;display:none;font-size:12px;z-index:4"></div>
+        <div data-side-panel style="position:absolute;top:0;left:0;bottom:0;width:min(380px,92%);background:var(--bg);border-right:1px solid var(--line);overflow:auto;padding:10px;display:none;font-size:12px;z-index:4"></div>
         <div data-start style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;background:var(--bg);z-index:3">
           <div style="max-width:520px;padding:24px;text-align:center">
             <div style="font-size:24px;font-weight:700;margin:0 0 6px">◧ New Tab</div>
@@ -5509,6 +5526,10 @@ function makeRealBrowserApp(opts = {}) {
     newEl = body.querySelector('[data-new]');
     findEl = body.querySelector('[data-find]');
     findGoEl = body.querySelector('[data-findgo]');
+    const starEl = body.querySelector('[data-star]');
+    const bookmarksBtn = body.querySelector('[data-bookmarks]');
+    const historyBtn = body.querySelector('[data-history-title]');
+    const sidePanelEl = body.querySelector('[data-side-panel]');
 
     const newWindow = () => {
       try { launch('browser-svl', { force: true }); }
@@ -5564,6 +5585,117 @@ function makeRealBrowserApp(opts = {}) {
       findEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); runFind(); } });
     }
 
+    // Bookmarks and history side panels (real browser engine).
+    let bookmarks = [];
+    let sideOpen = false;
+    let sideMode = '';
+    const BOOKMARKS_KEY = 'qminsky_browser_bookmarks_real_v1';
+    const loadBookmarks = () => {
+      try {
+        const raw = localStorage.getItem(BOOKMARKS_KEY);
+        const arr = raw ? JSON.parse(raw) : [];
+        bookmarks = Array.isArray(arr) ? arr.filter((b) => b && typeof b.url === 'string' && /^https?:/i.test(b.url)) : [];
+      } catch (e) { bookmarks = []; }
+    };
+    const saveBookmarks = () => {
+      try { localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(bookmarks.slice(0, 200))); } catch (e) {}
+    };
+    const isBookmarked = (url) => bookmarks.some((b) => b.url === url);
+    const refreshStarLocal = () => {
+      if (!starEl) return;
+      const on = isBookmarked(current);
+      starEl.textContent = on ? '★' : '☆';
+      starEl.title = (on ? 'Remove bookmark' : 'Bookmark this page') + ' (Ctrl+D)';
+    };
+    refreshStar = refreshStarLocal;
+    const closeSide = () => {
+      sideOpen = false;
+      if (sidePanelEl) sidePanelEl.style.display = 'none';
+      if (bookmarksBtn) bookmarksBtn.classList.remove('active');
+      if (historyBtn) historyBtn.classList.remove('active');
+    };
+    const renderSide = () => {
+      if (!sidePanelEl) return;
+      if (sideMode === 'bookmarks') {
+        if (!bookmarks.length) {
+          sidePanelEl.innerHTML = '<div style="font:600 14px/1.3 inherit;margin:0 0 8px">Bookmarks</div><div class="dim">No bookmarks yet. Visit a page and click ☆.</div><button class="btn ghost" data-side-close>Close</button>';
+          return;
+        }
+        let html = '<div style="display:flex;justify-content:space-between;align-items:center;margin:0 0 8px"><b>Bookmarks</b><button class="btn ghost" data-side-close>Close</button></div>';
+        html += bookmarks.slice().reverse().map((b) => `<div style="display:flex;gap:6px;align-items:center;padding:5px 0;border-bottom:1px solid rgba(127,153,168,.16)"><a href="#" data-book-url="${esc(b.url)}" style="flex:1;color:var(--link);text-decoration:none">${esc(b.title || b.url)}</a><button class="btn ghost" data-book-remove="${esc(b.url)}" title="Remove">×</button></div>`).join('');
+        sidePanelEl.innerHTML = html;
+        return;
+      }
+      const items = history.slice().reverse();
+      let html = '<div style="display:flex;justify-content:space-between;align-items:center;margin:0 0 8px"><b>History</b><button class="btn ghost" data-side-close>Close</button></div>';
+      if (!items.length) {
+        html += '<div class="dim">No history yet.</div>';
+      } else {
+        html += items.slice(0, 200).map((u) => `<div style="padding:4px 0;border-bottom:1px solid rgba(127,153,168,.16);word-break:break-all"><a href="#" data-history-url="${esc(u)}" style="color:var(--link);text-decoration:none">${esc(u)}</a></div>`).join('');
+        html += '<div style="margin-top:8px"><button class="btn ghost" data-clear-history>Clear history</button></div>';
+      }
+      sidePanelEl.innerHTML = html;
+    };
+    const openSide = (mode) => {
+      if (svlOpen) toggleSVL();
+      sideMode = mode;
+      sideOpen = true;
+      if (sidePanelEl) sidePanelEl.style.display = 'block';
+      if (bookmarksBtn) bookmarksBtn.classList.toggle('active', mode === 'bookmarks');
+      if (historyBtn) historyBtn.classList.toggle('active', mode === 'history');
+      renderSide();
+    };
+    const bookmarkCurrent = () => {
+      if (!current || current === 'about:blank') { statusEl.textContent = 'Bookmark: navigate to a page first'; return; }
+      if (isBookmarked(current)) {
+        bookmarks = bookmarks.filter((b) => b.url !== current);
+        saveBookmarks();
+        refreshStarLocal();
+        if (sideOpen && sideMode === 'bookmarks') renderSide();
+        statusEl.textContent = 'Bookmark removed';
+      } else {
+        bookmarks.push({url: current, title: lastTitle || current});
+        saveBookmarks();
+        refreshStarLocal();
+        if (sideOpen && sideMode === 'bookmarks') renderSide();
+        statusEl.textContent = 'Bookmarked ' + (lastTitle || current);
+      }
+    };
+    loadBookmarks();
+    refreshStarLocal();
+    if (starEl) starEl.addEventListener('click', bookmarkCurrent);
+    if (bookmarksBtn) bookmarksBtn.addEventListener('click', () => {
+      if (sideOpen && sideMode === 'bookmarks') closeSide();
+      else openSide('bookmarks');
+    });
+    if (historyBtn) historyBtn.addEventListener('click', () => {
+      if (sideOpen && sideMode === 'history') closeSide();
+      else openSide('history');
+    });
+    if (sidePanelEl) sidePanelEl.addEventListener('click', (e) => {
+      if (e.target.closest('[data-side-close]')) { closeSide(); return; }
+      const book = e.target.closest('[data-book-url]');
+      if (book) { e.preventDefault(); go(book.getAttribute('data-book-url'), true); closeSide(); return; }
+      const rem = e.target.closest('[data-book-remove]');
+      if (rem) {
+        bookmarks = bookmarks.filter((b) => b.url !== rem.getAttribute('data-book-remove'));
+        saveBookmarks();
+        refreshStarLocal();
+        renderSide();
+        return;
+      }
+      const hist = e.target.closest('[data-history-url]');
+      if (hist) { e.preventDefault(); go(hist.getAttribute('data-history-url'), true); closeSide(); return; }
+      if (e.target.closest('[data-clear-history]')) {
+        history = [];
+        hindex = -1;
+        saveHistory();
+        updateNavButtons();
+        renderSide();
+        statusEl.textContent = 'History cleared';
+      }
+    });
+
     goEl.addEventListener('click', () => go(urlEl.value, true));
     reloadEl.addEventListener('click', () => reload());
     if (zoomOutEl) zoomOutEl.addEventListener('click', () => setZoom(zoom / 1.1));
@@ -5582,6 +5714,8 @@ function makeRealBrowserApp(opts = {}) {
         if (k === 'f') { e.preventDefault(); focusFind(); return; }
         if (k === 'l') { e.preventDefault(); urlEl.select(); return; }
         if (k === 'r') { e.preventDefault(); reload(); return; }
+        if (k === 'd') { e.preventDefault(); bookmarkCurrent(); return; }
+        if (k === 'h') { e.preventDefault(); openSide('history'); return; }
         if (k === '+' || k === '=') { e.preventDefault(); setZoom(zoom * 1.1); return; }
         if (k === '-') { e.preventDefault(); setZoom(zoom / 1.1); return; }
         if (k === '0') { e.preventDefault(); setZoom(1); return; }
@@ -5589,9 +5723,10 @@ function makeRealBrowserApp(opts = {}) {
     });
 
     viewportEl.addEventListener('click', (e) => {
-      if (e.target.closest('[data-svl-panel]') || e.target.closest('[data-start]')) return;
+      if (e.target.closest('[data-svl-panel]') || e.target.closest('[data-start]') || e.target.closest('[data-side-panel]')) return;
       viewportEl.focus();
       if (svlOpen) toggleSVL();
+      if (sideOpen) closeSide();
       // Map through the rendered layout box, not clientWidth: the window can
       // be fractional-scaled, so rect.width and clientWidth differ by a few
       // pixels. Using clientWidth as both the origin size and the click scale
