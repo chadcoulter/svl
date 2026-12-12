@@ -804,18 +804,20 @@
 
   function charTokenizer(corpus) {
     if (typeof corpus !== 'string' || corpus.length === 0) throw new Error('corpus must be a non-empty string');
-    const vocab = Array.from(new Set(corpus)).sort();
+    // Reserved control character: unseen input maps here instead of aborting inference.
+    const UNK = '\u0001';
+    const vocab = Array.from(new Set(corpus + UNK)).sort();
     const index = new Map(vocab.map((ch, i) => [ch, i]));
+    const unk = index.get(UNK);
     return {
       vocab,
       index,
       size: vocab.length,
       encode: (s) => Array.from(s, (ch) => {
         const i = index.get(ch);
-        if (i === undefined) throw new Error('character not in vocabulary: ' + JSON.stringify(ch));
-        return i;
+        return i === undefined ? unk : i;
       }),
-      decode: (indices) => indices.map((i) => vocab[i]).join(''),
+      decode: (indices) => indices.map((i) => (vocab[i] === UNK ? '' : vocab[i])).join(''),
     };
   }
 
