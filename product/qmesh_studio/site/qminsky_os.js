@@ -6224,7 +6224,10 @@ function makeEditor(opts = {}) {
           toast(`saved ${p}`, 'ok');
           return true;
         } catch (e) {
-          this.statusEl.textContent = `save failed: ${e.message}`;
+          const msg = String((e && e.message) || e);
+          // The filesystem layer already says "filesystem save failed: ...";
+          // don't stack a second prefix in the status line.
+          this.statusEl.textContent = /save failed/i.test(msg) ? msg : `save failed: ${msg}`;
           return false;
         }
       };
