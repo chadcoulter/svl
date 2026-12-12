@@ -35,7 +35,7 @@ import threading
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 try:
     import websockets
@@ -586,12 +586,42 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         finally:
             conn.close()
 
+    def _fetch_follow(self, target, method="GET", body=None, extra_headers=None,
+                     timeout=15, max_body=None, max_hops=5):
+        """Fetch target, following redirects up to max_hops.
+
+        Returns the final (status, reason, headers, body). Without this the
+        engine sees a bare 301/302 and the browser shows the redirect page
+        instead of the destination (google.com is the common case).
+        """
+        url = target
+        status = reason = None
+        headers = resp_body = None
+        for hop in range(max_hops + 1):
+            status, reason, headers, resp_body = self._fetch(
+                url, method, body, extra_headers, timeout=timeout, max_body=max_body)
+            if status not in (301, 302, 303, 307, 308):
+                return status, reason, headers, resp_body
+            location = next((v for k, v in headers if k.lower() == "location"), None)
+            if not location or hop >= max_hops:
+                return status, reason, headers, resp_body
+            next_url = urljoin(url, location)
+            if status == 303 or (status in (301, 302) and method == "POST"):
+                method = "GET"
+                body = None
+                if extra_headers:
+                    extra_headers = {k: v for k, v in extra_headers.items()
+                                     if k.lower() not in ("content-type", "content-length")}
+            # 307/308 and GET redirects keep the method and body.
+            url = next_url
+        return status, reason, headers, resp_body
+
     def _proxy(self, method="GET", body=None, extra_headers=None, head_only: bool = False) -> None:
         target = self._target()
         if target is None:
             return
         try:
-            status, reason, headers, resp_body = self._fetch(target, method, body, extra_headers)
+            status, reason, headers, resp_body = self._fetch_follow(target, method, body, extra_headers)
         except Exception as exc:  # DNS, refused, TLS, timeout
             self._fail(502, f"proxy error: {exc}")
             return
@@ -665,7 +695,7 @@ class ProxyHandler(SimpleHTTPRequestHandler):
                 continue
             hdrs[k] = v
         try:
-            status, _reason, upstream_headers, resp_body = self._fetch(
+            status, _reason, upstream_headers, resp_body = self._fetch_follow(
                 url, method, body, hdrs,
                 timeout=max(1.0, min(30.0, timeout_ms / 1000.0)),
                 max_body=max_body,
@@ -707,7 +737,7 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         if target is None:
             return
         try:
-            status, reason, headers, resp_body = self._fetch(target)
+            status, reason, headers, resp_body = self._fetch_follow(target)
         except Exception as exc:
             self._fail(502, f"proxy error: {exc}")
             return
