@@ -3791,7 +3791,7 @@ function searchOrUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return s;
   if (/\s/.test(s) && !/^https?:\/\//i.test(s)) {
-    return 'https://search.brave.com/search?q=' + encodeURIComponent(s);
+    return 'https://duckduckgo.com/?q=' + encodeURIComponent(s);
   }
   return s;
 }
