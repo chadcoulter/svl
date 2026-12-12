@@ -3303,6 +3303,7 @@ function isBinaryBytes(bytes) {
 
 async function syncPythonToOS(py, baseline) {
   const seen = new Set();
+  const refusals = [];
   for (const p of pyWalkFiles(py, PY_BRIDGE_ROOT)) {
     seen.add(p);
     let bytes;
@@ -3313,7 +3314,11 @@ async function syncPythonToOS(py, baseline) {
       const osPath = pyPathToOS(p);
       // The OS VFS is a text store. Writing a binary file through the utf8
       // path silently truncated it to 0 bytes, so refuse before touching it.
-      throw new Error(`bridge: refusing to ${OS.fs.files[osPath] ? 'update' : 'create'} binary file ${osPath}: the OS filesystem is text-backed; no write performed`);
+      // Drop the in-memory copy so it cannot block later text syncs, but
+      // still report it and keep syncing the rest of the tree.
+      try { py.FS.unlink(p); } catch (e) { /* already gone */ }
+      refusals.push(`bridge: refusing to ${OS.fs.files[osPath] ? 'update' : 'create'} binary file ${osPath}: the OS filesystem is text-backed; no write performed`);
+      continue;
     }
     const content = new TextDecoder('utf-8').decode(bytes);
     const osPath = pyPathToOS(p);
@@ -3330,6 +3335,7 @@ async function syncPythonToOS(py, baseline) {
       catch (e) { throw new Error(`bridge: cannot remove ${osPath}: ${e.message || e}`); }
     }
   }
+  if (refusals.length) throw new Error(refusals.join('\n'));
 }
 
 async function pyRunBridged(py, code) {
