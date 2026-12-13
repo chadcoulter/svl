@@ -347,6 +347,34 @@ async function main() {
       assert(errs.length === 0, 'boot errors: ' + JSON.stringify(errs));
     });
 
+    await scenario('a crashing app is isolated to its window', async () => {
+      await closeAllWindows();
+      const res = await cdp.evaluate(`(() => {
+        appRegistry.set('__crashy', { label: 'Crashy', icon: 'X', kind: 'app',
+          create: () => ({ name: '__crashy', label: 'Crashy', mount() { throw new Error('boom from test'); } }) });
+        const w = launch('__crashy');
+        const card = document.querySelector('.win-crash');
+        return {
+          win: !!w,
+          title: card ? card.querySelector('.win-crash-title').textContent : null,
+          msg: card ? card.querySelector('.win-crash-msg').textContent : null,
+          icons: document.querySelectorAll('.desktop-icon').length
+        };
+      })()`);
+      assert(res.win === true, 'crash app window missing: ' + JSON.stringify(res));
+      assert(/failed to start/.test(res.title || '') && /boom from test/.test(res.msg || ''),
+        'crash card content: ' + JSON.stringify(res));
+      assert(res.icons === 24, 'desktop icons survived: ' + res.icons);
+      const opened = await cdp.evaluate(`__e2e.open('terminal', 'Terminal')`);
+      assert(opened === true, 'terminal still opens after the crash: ' + opened);
+      await waitFor(cdp, `document.querySelectorAll('.window').length >= 2`, 5000, 'terminal beside crash window');
+      const closed = await cdp.evaluate(`(() => { const b = document.querySelector('.win-crash button'); if (!b) return false; b.click(); return true; })()`);
+      assert(closed === true, 'crash card has a close button');
+      await waitFor(cdp, `!document.querySelector('.win-crash')`, 5000, 'crash window closed');
+      await closeAllWindows();
+      await cdp.evaluate(`appRegistry.delete('__crashy')`);
+    });
+
     await scenario('seed derives SHA-256 branches', async () => {
       await openApp('seed');
       await waitText('4 branches ·', 15000); // initial mount derive must finish first

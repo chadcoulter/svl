@@ -98,6 +98,7 @@ COLLAB_MAX_SUBS = 16        # per room
 COLLAB_MAX_EVENT = 96 * 1024
 COLLAB_MAX_TEXT = 256 * 1024
 COLLAB_STREAM_SECONDS = 600  # then the client's EventSource reconnects
+COLLAB_DIR = os.environ.get("QMS_COLLAB_DIR", os.path.expanduser("~/.qms/collab"))
 
 
 def token_sha256(tok: str) -> str:
@@ -213,6 +214,7 @@ def _collab_room(name: str) -> dict:
                 COLLAB_ROOMS.pop(oldest, None)
             rm = {"seq": 0, "events": collections.deque(maxlen=COLLAB_EVENTS_KEPT),
                   "subs": [], "doc": None, "last": now}
+            _collab_load(name, rm)
             COLLAB_ROOMS[name] = rm
         rm["last"] = now
         return rm
@@ -228,6 +230,76 @@ def _collab_broadcast(rm: dict, frame: bytes) -> None:
             sub["q"].put_nowait(frame)
         except queue.Full:
             sub["drop"] = True
+
+
+def _collab_path(name: str) -> str:
+    return os.path.join(COLLAB_DIR, name + ".jsonl")
+
+
+def _collab_load(name: str, rm: dict) -> None:
+    """Rehydrate a room (events + document snapshot) after a server restart."""
+    try:
+        with open(_collab_path(name), encoding="utf-8") as f:
+            lines = f.readlines()[-COLLAB_EVENTS_KEPT * 3:]
+    except OSError:
+        return
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(rec.get("snapshot"), dict):
+            rm["doc"] = rec["snapshot"]
+            continue
+        if isinstance(rec.get("seq"), int) and isinstance(rec.get("event"), dict):
+            rm["events"].append(rec)
+            rm["seq"] = max(rm["seq"], rec["seq"])
+            ev = rec["event"]
+            if isinstance(ev.get("text"), str) and ev.get("type") in ("state", "sync", "hello"):
+                rm["doc"] = {"text": ev["text"], "version": ev.get("version") or 0,
+                             "ts": ev.get("ts") or rec.get("ts"), "by": rec.get("by"),
+                             "sid": ev.get("sid")}
+
+
+def _collab_append(name: str, rec: dict) -> None:
+    path = _collab_path(name)
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        fresh = not os.path.exists(path)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        if fresh:
+            os.chmod(path, 0o600)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _collab_compact(name: str, rm: dict) -> None:
+    """Keep the room file bounded: last N events plus one snapshot record."""
+    path = _collab_path(name)
+    tmp = path + ".tmp"
+    try:
+        d = os.path.dirname(path)
+        if d:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            for rec in list(rm["events"])[-COLLAB_EVENTS_KEPT:]:
+                f.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            if rm.get("doc"):
+                f.write(json.dumps({"snapshot": rm["doc"]}, separators=(",", ":")) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 
 
 
@@ -1127,6 +1199,9 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             if isinstance(event.get("text"), str) and etype in ("state", "sync", "hello"):
                 rm["doc"] = {"text": event["text"], "version": event.get("version") or 0,
                              "ts": event.get("ts") or ts, "by": author, "sid": sid}
+            _collab_append(room, rec)
+            if rm["seq"] % 200 == 0:
+                _collab_compact(room, rm)
             _collab_broadcast(rm, _collab_frame(rec))
             seq, peers = rm["seq"], len(rm["subs"])
         self._json(200, json.dumps({"ok": True, "seq": seq, "peers": peers}).encode())
@@ -1551,13 +1626,17 @@ def main() -> int:
     ap.add_argument("--usage-file",
                     default=os.environ.get("QMS_USAGE_FILE", os.path.expanduser("~/.qms/usage.jsonl")),
                     help="append-only usage log used to rebuild quotas after restart")
+    ap.add_argument("--collab-dir",
+                    default=os.environ.get("QMS_COLLAB_DIR", os.path.expanduser("~/.qms/collab")),
+                    help="directory for durable collaboration room logs")
     args = ap.parse_args()
-    global PROXY_TOKEN, ALLOW_PRIVATE, ANCHOR_FILE, TOKENS, ACCOUNTS_FILE, USAGE_FILE
+    global PROXY_TOKEN, ALLOW_PRIVATE, ANCHOR_FILE, TOKENS, ACCOUNTS_FILE, USAGE_FILE, COLLAB_DIR
     PROXY_TOKEN = (args.token or "").strip()
     ALLOW_PRIVATE = bool(args.allow_private)
     ANCHOR_FILE = os.path.abspath(os.path.expanduser(args.anchor_file))
     ACCOUNTS_FILE = os.path.abspath(os.path.expanduser(args.accounts_file)) if args.accounts_file else ""
     USAGE_FILE = os.path.abspath(os.path.expanduser(args.usage_file))
+    COLLAB_DIR = os.path.abspath(os.path.expanduser(args.collab_dir))
     if args.tokens_file:
         try:
             with open(args.tokens_file, encoding="utf-8") as f:

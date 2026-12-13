@@ -1563,3 +1563,27 @@ html[data-theme="light"] .shell-notify { background: rgba(255, 255, 255, 0.7); }
   .site-modal { padding: 8px; }
   .site-card { width: calc(100vw - 16px); padding: 14px; }
 }
+
+/* App mount crash card: the desktop stays usable when one app fails. */
+.win-crash {
+  display: flex;
+  gap: 14px;
+  align-items: flex-start;
+  height: 100%;
+  padding: 22px;
+  background: var(--bg-2);
+  color: var(--fg);
+}
+.win-crash-icon { font-size: 26px; line-height: 1; color: #ffb454; }
+.win-crash-title { font-weight: 600; margin-bottom: 6px; }
+.win-crash-msg { margin: 0 0 10px; color: var(--muted); }
+.win-crash-stack {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  font: 11px/1.45 ui-monospace, SFMono-Regular, monospace;
+  white-space: pre-wrap;
+  max-height: 180px;
+  overflow: auto;
+}

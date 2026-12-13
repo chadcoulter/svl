@@ -632,13 +632,27 @@ and can replay what it missed; EventSource reconnects replay through
 `Last-Event-ID`. Guardrails: room names `[A-Za-z0-9._-]{1,64}`, 16 clients per
 room, 64 rooms (LRU), 96 KB per event, 256 KB per document, and
 `collab_per_min` (default 900) counted per account and rebuilt from the usage
-log after a restart. The Collaborative Editor joins room `meeting-notes` (room
+log after a restart. Rooms are durable: every published event is appended to
+`--collab-dir/<room>.jsonl` and fsynced (default `~/.qms/collab`), and the log
+is compacted every 200 events to the last 300 events plus one snapshot record.
+A server restart rehydrates the room's sequence and document, so a late joiner
+still converges and `seq` continues to increase. Room files are created 0600
+inside a 0700 directory — the document text is plaintext at rest, so treat the
+collab directory like the rest of the host state. The Collaborative Editor joins
+room `meeting-notes` (room
 field in its header) and QKD Link joins `qkd-link`; both keep BroadcastChannel
 for same-profile tabs and dedupe the same message arriving over both
 transports by `msgId`. Cluster and Raft remain single-profile protocol
 simulations — they model nodes inside one browser, so relaying them would
 misrepresent what is being tested. Access logs redact `token=` so the
 bootstrap credential never lands in a log line.
+
+App failures are contained: if an app's `mount()` throws, that window renders
+an error card (label, message, short stack, Close button), a toast fires, an
+`os.app-crash` receipt is appended to the audit ledger, and the rest of the
+desktop keeps working. The e2e suite covers it by registering a deliberately
+crashing app, asserting the card, opening Terminal beside it, and closing the
+failed window.
 
 
 How the apps authenticate: the bootstrap response sets an HttpOnly,

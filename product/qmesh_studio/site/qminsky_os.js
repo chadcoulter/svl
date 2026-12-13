@@ -1650,12 +1650,66 @@ class Window {
     if (!OS.windows.includes(this)) OS.windows.push(this);
     windowsLayer.appendChild(this.el);
     this.place(opts);
-    if (typeof this.app.mount === 'function') this.app.mount(this.body, this);
+    if (typeof this.app.mount === 'function') {
+      // One app's mount must not take down the desktop: contain the throw,
+      // keep the window closable, and tell the user which app failed.
+      try {
+        this.app.mount(this.body, this);
+      } catch (err) {
+        this.mountError = err;
+        this.renderCrash(err);
+      }
+    }
     this.onFocus = this.app.onFocus || null;
     focusWindow(this);
     renderTaskbar();
     updateWindowLabels();
     return this;
+  }
+
+  renderCrash(err) {
+    const label = this.app.label || this.app.name || 'App';
+    const msg = (err && (err.message || String(err))) || 'unknown error';
+    this.body.innerHTML = '';
+    const card = document.createElement('div');
+    card.className = 'win-crash';
+    const icon = document.createElement('div');
+    icon.className = 'win-crash-icon';
+    icon.textContent = '⚠';
+    const body = document.createElement('div');
+    body.className = 'win-crash-body';
+    const title = document.createElement('div');
+    title.className = 'win-crash-title';
+    title.textContent = label + ' failed to start';
+    const p = document.createElement('p');
+    p.className = 'win-crash-msg';
+    p.textContent = msg;
+    body.appendChild(title);
+    body.appendChild(p);
+    const stack = err && err.stack ? String(err.stack).split('\n').slice(0, 5).join('\n') : '';
+    if (stack) {
+      const pre = document.createElement('pre');
+      pre.className = 'win-crash-stack';
+      pre.textContent = stack;
+      body.appendChild(pre);
+    }
+    const btn = document.createElement('button');
+    btn.className = 'btn';
+    btn.textContent = 'Close window';
+    btn.addEventListener('click', () => closeWindow(this));
+    body.appendChild(btn);
+    card.appendChild(icon);
+    card.appendChild(body);
+    this.body.appendChild(card);
+    console.error('app mount failed:', this.app && this.app.name, err);
+    try {
+      if (typeof notify === 'function') notify('App failed to start', label + ': ' + msg, 'bad');
+    } catch (e) { /* notification is best-effort */ }
+    try {
+      if (window.QMSAudit && typeof window.QMSAudit.append === 'function') {
+        window.QMSAudit.append('os.app-crash', { actor: 'os', process: this.app && this.app.name, error: msg }, [], []);
+      }
+    } catch (e) { /* audit is best-effort */ }
   }
 }
 
@@ -1722,6 +1776,10 @@ function launch(name, opts = {}) {
     if (existing) { focusWindow(existing); return existing; }
   }
   const app = def.create(opts);
+  if (!app || typeof app !== 'object') {
+    console.error('app create failed:', name);
+    return null;
+  }
   const proc = makeProcess({
     name: def.label,
     kind: def.kind || name,

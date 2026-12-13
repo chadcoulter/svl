@@ -139,6 +139,7 @@ def main():
         accounts = Path(td) / "accounts.json"
         usage = Path(td) / "usage.jsonl"
         anchors = Path(td) / "anchors.jsonl"
+        collab = Path(td) / "collab"
         cli("--file", str(accounts), "init")
         alice = account_token(accounts, "alice")
         bob = account_token(accounts, "bob")
@@ -147,7 +148,8 @@ def main():
         port = free_port()
         proc = subprocess.Popen(
             [PY, "proxy_server.py", "--port", str(port), "--accounts-file", str(accounts),
-             "--usage-file", str(usage), "--anchor-file", str(anchors)],
+             "--usage-file", str(usage), "--anchor-file", str(anchors),
+             "--collab-dir", str(collab)],
             cwd=str(PRODUCT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
         base = f"http://127.0.0.1:{port}"
@@ -237,6 +239,49 @@ def main():
             check("collab_per_min quota fires", codes[:2] == [200, 200] and codes[2] == 429, codes)
             st, body = publish(op_s, base, "quota", "S1", {"type": "presence"})
             check("quota error names the scope", st == 429 and body.get("scope") == "collab_per_min", body)
+
+            # Durability: room log and snapshot must survive a restart.
+            for s in streams:
+                s.close()
+            streams = []
+            proc.terminate()
+            proc.wait(timeout=5)
+            proc = subprocess.Popen(
+                [PY, "proxy_server.py", "--port", str(port), "--accounts-file", str(accounts),
+                 "--usage-file", str(usage), "--anchor-file", str(anchors),
+                 "--collab-dir", str(collab)],
+                cwd=str(PRODUCT), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            for _ in range(160):
+                try:
+                    with urllib.request.urlopen(base + "/whoami", timeout=1):
+                        break
+                except Exception:
+                    time.sleep(0.05)
+            check("room log exists on disk", (collab / "ops.jsonl").exists(),
+                  [p.name for p in collab.glob("*.jsonl")])
+            mode = (collab / "ops.jsonl").stat().st_mode & 0o777 if (collab / "ops.jsonl").exists() else 0
+            check("room log is not group/world readable", mode & 0o077 == 0, oct(mode))
+
+            op_a2 = opener_for(base, alice)
+            s3 = Stream(op_a2, base + "/collab/stream?room=ops&sid=A3&since=0")
+            streams.append(s3)
+            s3.start()
+            hello2 = s3.next_event()
+            texts = []
+            while True:
+                rec = s3.next_event(timeout=1.0)
+                if not rec:
+                    break
+                if "text" in rec.get("event", {}):
+                    texts.append(rec["event"]["text"])
+            check("restart keeps the room snapshot",
+                  hello2 and hello2.get("event", {}).get("doc", {}).get("text") == "hello from B", hello2)
+            check("restart replays the room history",
+                  texts == ["hello from A", "hello from B"], texts)
+            st, res = publish(op_a2, base, "ops", "A3",
+                              {"type": "state", "text": "after restart", "version": 3, "ts": 3})
+            check("seq continues after a restart", st == 200 and res.get("seq") == 3, (st, res))
         finally:
             for s in streams:
                 s.close()
