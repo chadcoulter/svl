@@ -23,6 +23,7 @@
   // policy weights — a fork changes these so the same state decides differently
   const POLICY_KEY = 'qminsky.policy.v1';
   let dither = false;
+  let temp = 1;
   const policy = { prio: 1, mem: 1, wait: 1 };
   // the scheduler remembers the weights it learned, across reloads
   try {
@@ -298,6 +299,32 @@
       }
       if (tot > 0) {
         const u = mix32(seed ^ 0x9e3779b9) / 4294967296;
+        let cum = 0, idx = -1;
+        for (let i = 1; i < n; i++) {
+          if (!w[i]) continue;
+          cum += w[i] / tot;
+          if (u <= cum) { idx = i; break; }
+        }
+        if (idx < 0) { for (let i = n - 1; i > 0; i--) if (w[i]) { idx = i; break; } }
+        for (let q = 0; q < bp; q++) bits.push((idx >> q) & 1);
+      }
+    }
+    if (!bits.length && allowed && sampler === 'joint' && temp !== 1) {
+      // tempered joint sampling: w_i = (|a_i|^2)^(1/T) over feasible states.
+      // T = 1 is the plain Born rule; T -> infinity is uniform over the mask.
+      const n = 1 << bp;
+      const w = new Float64Array(n);
+      let tot = 0;
+      for (let i = 1; i < n; i++) {
+        if (!allowed(i)) continue;
+        const a2 = call1.amps[i] * call1.amps[i];
+        if (a2 <= 0) continue;
+        const wi = Math.pow(a2, 1 / temp);
+        w[i] = wi;
+        tot += wi;
+      }
+      if (tot > 0) {
+        const u = mix32(seed ^ 0x85ebca6b) / 4294967296;
         let cum = 0, idx = -1;
         for (let i = 1; i < n; i++) {
           if (!w[i]) continue;
@@ -1084,6 +1111,8 @@
     policy: () => ({ prio: policy.prio, mem: policy.mem, wait: policy.wait }),
     setDither: (on) => { dither = !!on; },
     dither: () => dither,
+    setTemp: (t) => { const v = Number(t); if (Number.isFinite(v) && v > 0) temp = Math.min(64, v); },
+    temp: () => temp,
     setPolicy: (t) => {
       if (!t) return;
       for (const k of ['prio', 'mem', 'wait']) {

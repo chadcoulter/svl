@@ -163,14 +163,16 @@
   }
 
   // ---- fairness: persistent processes, fixed budget, who gets dispatched?
-  function fairness(n, ticks, seedsArr, sampler, useDither) {
+  function fairness(n, ticks, seedsArr, sampler, useDither, temperature) {
     const N = Math.max(2, Math.min(12, n || 11));
     const specs = jobSpecs(N);
     const freq = new Array(N).fill(0);
     let dispatchTicks = 0;
     const budget = Number(global.OS && OS.cpuBudget) || 4;
     const prevDither = global.QMany && QMany.dither ? QMany.dither() : false;
+    const prevTemp = global.QMany && QMany.temp ? QMany.temp() : 1;
     if (global.QMany && QMany.setDither) QMany.setDither(!!useDither);
+    if (global.QMany && QMany.setTemp) QMany.setTemp(temperature == null ? 1 : temperature);
     const allowed = (idx) => {
       if (idx === 0) return false;
       let cpu = 0;
@@ -196,11 +198,12 @@
       }
     }
     if (global.QMany && QMany.setDither) QMany.setDither(prevDither);
+    if (global.QMany && QMany.setTemp) QMany.setTemp(prevTemp);
     const vals = freq.map((f) => (dispatchTicks ? f / dispatchTicks : 0));
     const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
     const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / vals.length);
     return {
-      n: N, ticks, seeds: seedsArr, sampler, dither: !!useDither, dispatchTicks,
+      n: N, ticks, seeds: seedsArr, sampler, dither: !!useDither, temp: temperature == null ? 1 : temperature, dispatchTicks,
       shares: vals, min: Math.min(...vals), max: Math.max(...vals), mean,
       cv: mean > 0 ? sd / mean : 0,
       starved: vals.filter((v) => v === 0).length,
@@ -216,5 +219,11 @@
     };
   }
 
-  global.QBench = { run, compare, jobs, fairness, fairAll, jobSpecs };
+  // sweep the joint sampler's temperature; T=1 is the Born rule, large T -> uniform
+  function tempSweep(n, ticks, seedsArr, temps) {
+    const list = temps || [1, 1.5, 2, 3, 5, 10, 100];
+    return list.map((t) => ({ temp: t, ...fairness(n, ticks, seedsArr || [1, 2, 3], 'joint', false, t) }));
+  }
+
+  global.QBench = { run, compare, jobs, fairness, fairAll, jobSpecs, tempSweep };
 })(window);

@@ -3048,6 +3048,12 @@ Object.assign(OS.commands, {
           OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0; OS.ftNaiveSet = 0; OS.ftEncSet = 0;
           return [L(`decision fault rate ${OS.schedFault} · stats reset`, 'ok')];
         }
+        if (arg === 'temp') {
+          const t = parseFloat(tokens[3] || '1');
+          if (!(t > 0)) return [L('usage: qsim many temp <T>  (1 = Born rule, larger = flatter)', 'warn')];
+          if (QMany.setTemp) QMany.setTemp(t);
+          return [L(`joint temperature T ${t}${t === 1 ? ' · plain Born sampling' : ''}`, 'ok')];
+        }
         if (arg === 'dither') {
           const on = (tokens[3] || 'on').toLowerCase() !== 'off';
           if (QMany.setDither) QMany.setDither(on);
@@ -3250,6 +3256,25 @@ Object.assign(OS.commands, {
   },
   bench: (tokens, sh) => {
     if (typeof QBench === 'undefined') return [L('bench: qm_bench.js failed to load', 'err')];
+    if ((tokens[1] || '').toLowerCase() === 'temp') {
+      const n = Math.max(6, Math.min(12, parseInt(tokens[2] || '11', 10) || 11));
+      const seeds = Math.max(1, Math.min(6, parseInt(tokens[3] || '3', 10) || 3));
+      const seedArr = Array.from({ length: seeds }, (_, i) => 1 + i * 17);
+      const rows = QBench.tempSweep(n, 120, seedArr);
+      const out = [L(`temperature sweep · ${n} processes · ${seeds} seeds × 120 ticks · budget ${OS.cpuBudget}`, 'cyan'),
+        L('  T     min    max    cv     pass', 'dim')];
+      let firstPass = null;
+      for (const r of rows) {
+        const ok = r.starved === 0 && r.min >= 0.05 && r.cv <= 0.5;
+        if (ok && firstPass == null) firstPass = r.temp;
+        out.push(L(`  ${String(r.temp).padEnd(5)} ${(r.min * 100).toFixed(0).padStart(3)}%  ${(r.max * 100).toFixed(0).padStart(3)}%  ${r.cv.toFixed(2).padStart(5)}  ${ok ? 'yes' : 'no'}`,
+          ok ? 'ok' : 'out'));
+      }
+      out.push(L(firstPass
+        ? `  first passing T = ${firstPass}${firstPass >= 10 ? ' (near-uniform: the joint structure is gone)' : ''}`
+        : '  no T passes the bar — the concentration is structural', firstPass ? 'ok' : 'warn'));
+      return out;
+    }
     if ((tokens[1] || '').toLowerCase() === 'fair') {
       const n = Math.max(6, Math.min(12, parseInt(tokens[2] || '11', 10) || 11));
       const seeds = Math.max(1, Math.min(6, parseInt(tokens[3] || '3', 10) || 3));

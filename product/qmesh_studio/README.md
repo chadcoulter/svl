@@ -844,6 +844,19 @@ product sampler held cv 0.36 with min 13% / max 47%. Verdict: dither removes
 hard starvation at 12 processes but does not meet the 5% / cv 0.5 bar, so
 `sampler product` remains the only mode that passes the test and the joint
 sampler stays the documented default.
+Tempering was the next try: `qsim many temp <T>` samples the feasible set
+from |a|^(2/T) instead of the Born rule, and `bench temp [n] [seeds]` sweeps T.
+At 11 processes the sweep reads cv 1.21 (T=1), 0.86 (1.5), 0.76 (2), 0.55 (3),
+0.44 (5, first pass), 0.35 (10), 0.32 (100); at 12 processes T=1 starves one
+process (cv 1.38) and T=5 gives cv 0.39. So a passing temperature exists. The
+uncomfortable part is why it has to: the per-process marginals are flat
+(0.39–0.56 across 11 processes), so the register carries almost no preference
+between processes, and T=5 is already close to uniform over the feasible set.
+Correlation between a process's share and its mean marginal measured -0.57 at
+T=1, 0.14 at T=5, 0.25 at T=100 — no consistent preference signal survives at
+any temperature. Fairness and priority are not in tension here because there
+is barely a priority signal to lose; the joint sampler's unfairness is an
+entanglement artifact, and flattening it is the whole fix.
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.
