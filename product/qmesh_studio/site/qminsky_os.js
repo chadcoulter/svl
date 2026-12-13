@@ -2484,7 +2484,7 @@ const HELP = {
   qsim: 'scheduler: qsim | qsim many on|off | qsim many encoded on|off | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
-  qec: 'encoded control qubit: qec [shots] · qec phase (Z-noise control) · qec shor [shots] ([[9,1,3]]) · qec fault',
+  qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec phase · qec shor [shots] · qec fault',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -3083,6 +3083,27 @@ Object.assign(OS.commands, {
     if (typeof QGates === 'undefined') return [L('qec: qm_gates.js failed to load', 'err')];
     const sub = (tokens[1] || '').toLowerCase();
     const done = (async () => {
+      if (sub === 'noisy') {
+        const shots = Math.max(100, Math.min(20000, parseInt(tokens[2] || '6000', 10) || 6000));
+        sh.printLine(`repeated noisy syndrome · ${shots} shots · majority vote over rounds`, 'dim');
+        const exact = { 0.01: [1.9800, 0.0882, 0.0317], 0.1: [18.0000, 7.2173, 4.1637] };
+        for (const p of [0.01, 0.1]) {
+          sh.printLine(`  p=q=${p.toFixed(2)}`, 'dim');
+          let i = 0;
+          for (const R of [1, 3, 5]) {
+            const r = QGates.qecNoisyPoint(p, p, R, shots, (Date.now() ^ (p * 1e7) ^ (R * 31)) | 0);
+            const want = exact[p][i++] / 100;
+            const z = Math.abs(r.rate - want) / Math.max(r.sigma, Math.sqrt(want * (1 - want) / shots));
+            sh.printLine(`    R=${R}  logical ${(r.rate * 100).toFixed(3)}%  exact ${(want * 100).toFixed(3)}%  σ ${(r.sigma * 100).toFixed(3)}%  |z| ${z.toFixed(1)}`,
+              z < 4 ? 'ok' : 'warn');
+            await new Promise((r2) => setTimeout(r2, 16));
+          }
+          const floor = 3 * p * p - 2 * p * p * p;
+          sh.printLine(`    floor 3p²−2p³ = ${(floor * 100).toFixed(3)}%`, 'dim');
+        }
+        sh.printLine('  more rounds suppress the measurement part but not the data floor', 'dim');
+        return;
+      }
       if (sub === 'shor' || sub === 'phase') {
         const shots = Math.max(100, Math.min(20000, parseInt(tokens[2] || '4000', 10) || 4000));
         if (sub === 'shor') {

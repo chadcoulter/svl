@@ -416,7 +416,15 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   0.296%, p=0.05 5.675% vs 6.184% (|z| 0.4/0.6/1.3); the 28-check oracle is
   examples/qec_shor_harness.py (`make verify-shor`). `qec phase` shows the
   bit-flip code failing under Z noise (24.6% vs theory 24.4% at p=0.1),
-  which is exactly what the Shor code fixes.
+  which is exactly what the Shor code fixes. Measurement error is now modelled:
+  `qec noisy [shots]` runs R repeated syndrome measurements per bit (error
+  probability q), takes the per-bit majority vote and applies one correction.
+  At p=q=0.01 the exact model gives 1.98% / 0.088% / 0.032% for R=1/3/5 while
+  the browser measured 1.83% / 0.150% / 0.033% (|z| 0.8/1.2/0.1); at p=q=0.10
+  it is 18.0% / 7.22% / 4.16% exact vs 18.5% / 7.37% / 4.53% measured.  The
+  residual floor is the data law 3p^2-2p^3 (0.030% and 2.800%), so rounds
+  suppress the measurement part but not the floor.  Exact model:
+  examples/qec_noisy_harness.py (`make verify-noisy`).
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

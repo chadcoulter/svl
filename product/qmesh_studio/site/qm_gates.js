@@ -598,6 +598,44 @@
     return { p: pflip, rate: bad / shots, shots };
   }
 
+
+  // ------------------------------------------- noisy syndrome, R rounds
+  // Repetition code with measurement error: one data-error event per shot,
+  // R independent noisy syndrome measurements, per-bit majority vote, then a
+  // single correction.  Isolates the measurement channel: the residual floor
+  // is the data law 3p^2-2p^3, and R rounds suppress the measurement part.
+  function qecNoisyPoint(pflip, qmeas, rounds, shots, seed) {
+    let s = seed | 0;
+    let bad = 0;
+    const half = rounds >> 1;
+    for (let n = 0; n < shots; n++) {
+      let e = 0;
+      for (let q = 0; q < 3; q++) {
+        s = xs31(s);
+        if ((s >>> 0) / 2147483648 < pflip) e |= 1 << q;
+      }
+      const s0 = ((e >> 0) & 1) ^ ((e >> 1) & 1);
+      const s1 = ((e >> 1) & 1) ^ ((e >> 2) & 1);
+      let v0 = 0, v1 = 0;
+      for (let r = 0; r < rounds; r++) {
+        s = xs31(s);
+        if ((s >>> 0) / 2147483648 < qmeas) v0++;
+        s = xs31(s);
+        if ((s >>> 0) / 2147483648 < qmeas) v1++;
+      }
+      const m0 = s0 ^ (v0 > half ? 1 : 0);
+      const m1 = s1 ^ (v1 > half ? 1 : 0);
+      const syn = m0 | (m1 << 1);
+      const corr = syn === 1 ? 0 : syn === 3 ? 1 : syn === 2 ? 2 : -1;
+      const e2 = corr >= 0 ? (e ^ (1 << corr)) : e;
+      const par = ((e2 >> 0) & 1) ^ ((e2 >> 1) & 1) ^ ((e2 >> 2) & 1);
+      if (par) bad++;
+    }
+    const rate = bad / shots;
+    return { p: pflip, q: qmeas, rounds, rate, shots,
+      sigma: Math.sqrt(Math.max(1e-12, rate * (1 - rate) / shots)) };
+  }
+
   function sigma(p, n) { return Math.sqrt(Math.max(1e-12, p * (1 - p) / n)); }
 
   function qecPoint(pflip, shots, seed, bits) {
@@ -637,7 +675,7 @@
     localDemo, shareDemo, listen,
     teleport, payloadFromRegister,
     qecShot, qecCurve, qecPoint, qecFault, qecReadout,
-    qecChannel, qecReadoutMixed, qecShorPoint, qecPhasePoint, shorSyndrome, shorTable, inSpan,
+    qecChannel, qecReadoutMixed, qecShorPoint, qecPhasePoint, qecNoisyPoint, shorSyndrome, shorTable, inSpan,
     _c: { makeCircuit, apply, measure, ampsOf, setAmps },
     hashOf, digest, fidelity,
     status: () => ({ tabId, lastDone: state.lastDone }),
