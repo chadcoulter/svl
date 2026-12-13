@@ -4,20 +4,24 @@
  * changes. The installer purges older caches, and clients.claim() makes the
  * new worker take over without a second tab being open.
  */
-const CACHE = 'qminsky-os-v337';
+const CACHE = 'qminsky-os-v339';
 
 const CORE = [
   './qminsky_os.html',
-  './qminsky_os.css?v=8',
+  './qminsky_os.css?v=10',
   './mission.css',
   './labs.css',
   './cluster_app.css',
   './cluster_app.js?v=4',
   './raft_app.css',
   './raft_app.js?v=6',
-  './qminsky_os.js?v=262',
+  './qminsky_os.js?v=266',
   './attest_core.js?v=6',
   './audit_core.js?v=3',
+  './field_core.js?v=8',
+  './nebula_app.js?v=10',
+  './desktop3d.js?v=4',
+  './retro_app.js?v=2',
   './audit_app.js?v=7',
   './sandbox_app.js?v=3',
   './qnn_core.js?v=5',
@@ -93,6 +97,12 @@ self.addEventListener('fetch', (event) => {
   // Session proofs must never come from the app-shell cache: a stale
   // /manifest would pin assets this page is not running.
   if (url.pathname === '/manifest' || url.pathname === '/attest') return;
+  // Live APIs must never be served from the app-shell cache: a cached
+  // /qdz/status would freeze node telemetry at whatever it was on first load.
+  if (url.pathname.startsWith('/qdz/') || url.pathname === '/proxy' ||
+      url.pathname === '/api/hop' || url.pathname === '/scan' ||
+      url.pathname === '/whoami' || url.pathname.startsWith('/collab/') ||
+      url.pathname === '/img') return;
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);

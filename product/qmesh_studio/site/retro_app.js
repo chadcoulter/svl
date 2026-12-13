@@ -93,6 +93,11 @@
 
       api(path, opts) {
         var self = this;
+        // GET status is polled: a service worker or HTTP cache must never
+        // freeze node telemetry, so every GET carries a unique marker.
+        if (!opts || !opts.method || opts.method === 'GET') {
+          path += (path.indexOf('?') >= 0 ? '&' : '?') + '_=' + Date.now();
+        }
         var bases = BASE ? [BASE] : ['/qdz', 'http://127.0.0.1:8791'];
         function tryAt(i) {
           var url = bases[i] + path;
