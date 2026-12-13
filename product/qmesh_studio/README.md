@@ -898,6 +898,22 @@ it is both the fastest here and the one the receipts describe, while `score`
 buys priority ordering and a protected tail at a ~24% completion cost without
 clearing the fairness bar. Choosing between them is a policy decision, so it
 stays opt-in via `qsim many sampler score`.
+The one unexplained infeasible dispatch from the trainer runs was tracked
+down to duplicate processes: every `train` launched another trainer window,
+the old one kept running, and two processes ended up sharing a pid, so the
+mask counted one of them while the dispatch carried both (`cpu 8/4`). `train`
+now closes previous trainer windows and the cost/mask helpers count each pid
+once. A second, still-unexplained case reproduced cleanly: `cpu 4/4 clash
+job2 + train` under projection, where both hold the gpu claim and the mask
+should have rejected the set. Rather than leave the dispatcher trusting its
+sampler, the selected set is now re-validated against the constraint
+predicate before it is applied; a failing set is replaced by the
+highest-priority feasible single process and counted as a guard firing
+(`qsim many viol` prints the count and the last offending sets). Verified: 23
+guard firings and 0 violations over 150 ticks with projection off, 0 firings
+and 0 violations over 206 ticks with projection on. The guard makes infeasible
+dispatch impossible, but it also hides the underlying mask bug, which is still
+open.
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.

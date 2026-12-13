@@ -83,6 +83,7 @@ const OS = {
   schedShare: {},
   schedTicks: 0,
   schedHist: [],
+  schedViolLog: [],
   schedViolations: 0,
   schedMisses: 0,
   schedEncoded: false,
@@ -3048,6 +3049,15 @@ Object.assign(OS.commands, {
           OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0; OS.ftNaiveSet = 0; OS.ftEncSet = 0;
           return [L(`decision fault rate ${OS.schedFault} · stats reset`, 'ok')];
         }
+        if (arg === 'viol') {
+          const log = OS.schedViolLog || [];
+          const g = OS.schedGuarded || 0;
+          if (!log.length) {
+            return [L(`no infeasible dispatches in the last ${OS.schedTicks || 0} ticks · guard fired ${g}× (fell back to a feasible singleton)`, g ? 'warn' : 'ok')];
+          }
+          return [L(`infeasible dispatches · ${OS.schedViolations} total, last ${log.length}:`, 'warn'),
+            ...log.slice(-4).map((v) => L(`  t${v.tick} ${v.sampler} cpu ${v.cpu}/${v.budget}${v.clash ? ' clash' : ''} ${v.names.join(' + ')}`, 'err'))];
+        }
         if (arg === 'angles') {
           const m = (tokens[3] || '').toLowerCase();
           if (m !== 'priority' && m !== 'phase') return [L('usage: qsim many angles priority|phase', 'warn')];
@@ -3201,7 +3211,15 @@ Object.assign(OS.commands, {
     }
     const budget = Math.max(10, Math.min(2000, parseInt(tokens[1] || '160', 10) || 160));
     const layers = Math.max(1, Math.min(6, parseInt(tokens[2] || '3', 10) || 3));
-    for (const q of OS.processes) if (q && q.train) { q.state = 'terminated'; q.train = null; q.work = null; }
+    // one trainer at a time: close old trainer windows so their processes do
+    // not share pids with the new one (that made the mask count one process
+    // while the dispatch carried several, which is what "cpu 8/4" was).
+    for (const w of [...OS.windows]) {
+      if (w.app && w.app.name === 'trainer') closeWindow(w);
+    }
+    for (const q of OS.processes) {
+      if (q && (q.train || q.name === 'train' || q.name === 'Trainer')) { q.state = 'terminated'; q.train = null; q.work = null; }
+    }
     const win = launch('trainer', { force: true, persist: false });
     if (!win) return [L('train: could not launch the trainer', 'err')];
     const p = win.app.proc;
@@ -3238,6 +3256,7 @@ Object.assign(OS.commands, {
     OS.schedShare = {};
     OS.schedTicks = 0;
     OS.schedHist = [];
+    OS.schedViolLog = [];
     const base = OS.tickId;
     let made = 0;
     for (let i = 0; i < n; i++) {
@@ -5150,8 +5169,11 @@ function liveAllowed(runnable) {
     if (idx === 0) return false;
     let cpu = 0;
     const claims = new Set();
+    const seen = new Set();
     for (let q = 0; q < runnable.length; q++) {
       if (!((idx >> q) & 1)) continue;
+      if (seen.has(runnable[q].pid)) continue;   // duplicate pid: one process
+      seen.add(runnable[q].pid);
       const w = liveWork(runnable[q]);
       cpu += Number(w.cpu) || 1;
       if (w.claim) {
@@ -5167,8 +5189,11 @@ function liveSetCost(runnable, selected) {
   let cpu = 0;
   let clash = false;
   const claims = new Set();
+  const seen = new Set();
   for (const p of runnable) {
     if (!selected.has(p.pid)) continue;
+    if (seen.has(p.pid)) continue;   // duplicate pid: count the process once
+    seen.add(p.pid);
     const w = liveWork(p);
     cpu += Number(w.cpu) || 1;
     if (w.claim) {
@@ -5278,9 +5303,37 @@ function schedulerTick(tickId, force = false) {
   if (!Array.isArray(OS.schedHist)) OS.schedHist = [];
   OS.schedHist.push(Array.from(selected.keys()));
   if (OS.schedHist.length > 64) OS.schedHist.shift();
-  const cost = liveSetCost(runnable, selected);
-  const overcommit = cost.clash || cost.cpu > (Number(OS.cpuBudget) || 4);
-  if (overcommit) OS.schedViolations++;
+  let cost = liveSetCost(runnable, selected);
+  let overcommit = cost.clash || cost.cpu > (Number(OS.cpuBudget) || 4);
+  if (overcommit) {
+    // The measured set failed the constraint predicate.  Rather than apply it
+    // (or merely count it), fall back to the highest-priority feasible single
+    // process and record the guard firing: the dispatcher is the last line of
+    // defence, whatever produced the bits.
+    const rank = runnable.slice().sort((a, b) => (Number(b.priority) || 0) - (Number(a.priority) || 0));
+    const pick = rank.find((p) => {
+      const w = liveWork(p);
+      return (Number(w.cpu) || 1) <= (Number(OS.cpuBudget) || 4);
+    });
+    if (pick) {
+      selected.clear();
+      selected.set(pick.pid, { rec: null, d: { pid: pick.pid, q: -1, p: 1 } });
+      cost = liveSetCost(runnable, selected);
+      overcommit = false;
+      OS.schedGuarded = (OS.schedGuarded || 0) + 1;
+    } else {
+      OS.schedViolations++;
+    }
+  }
+  if (overcommit) {
+    const names = [...selected.keys()].map((pid) => {
+      const q = runnable.find((x) => x.pid === pid);
+      return q ? q.name : String(pid);
+    });
+    OS.schedViolLog.push({ tick: tickId, mode: OS.schedMode, sampler: OS.schedSampler || 'joint',
+      names, cpu: cost.cpu, clash: cost.clash, budget: Number(OS.cpuBudget) || 4 });
+    if (OS.schedViolLog.length > 8) OS.schedViolLog.shift();
+  }
   for (const p of runnable) {
     if (p.work && p.work.left > 0 && tickId > p.work.deadline && !p.work.missed) {
       p.work.missed = true;
