@@ -247,6 +247,32 @@ The proof covers receipts 1..N at signing time; the `attest.created` receipt is
 N+1. It states what this browser ledger and the served code were at signing
 time — it is not a trusted timestamp authority and not a hardware attestation.
 
+### App Sandbox (`sandbox`)
+
+Third-party apps run in a sandboxed iframe (opaque origin: no DOM, no storage,
+no filesystem) and can only act through one broker in the host page. Each app
+ships a manifest that is the capability ceiling (`fs.read`, `fs.write`,
+`fs.list`, `net.fetch`); the broker also enforces a per-app path jail at
+`/home/apps/<id>/`, asks the operator on first use in a session, and writes
+**every** decision — allow and deny — to the audit ledger:
+
+```
+cap.deny  app=key-thief capability=fs.read  reason=path outside the app sandbox
+cap.deny  app=key-thief capability=fs.write reason=capability not declared by the manifest
+```
+
+Two things make it a demo rather than a screenshot: policy runs before consent
+(an operator is never asked to approve a path the jail already refuses), and a
+denial is a receipt, so `attest` afterwards produces a signed proof that the
+app was blocked. The bundled "Totally Normal App" tries its own folder, the
+private keys, the parent DOM (`SecurityError`, cross-origin) and parent
+`localStorage` (also blocked), so the isolation is observable in one click.
+
+Scope: isolation is the browser's iframe origin boundary, not a kernel; the
+broker is the only intended path to the VFS and denials are local policy, not
+a claim about a compromised browser. Apps are in-file manifests today; there is
+no signing, store or update path yet.
+
 ### pip and installed programs
 
 `pip install <package>` installs into the in-browser Pyodide Python
@@ -847,6 +873,8 @@ claims timing or energy measurements on real hardware.
 - `site/qmesh_studio.wasm`, `site/presets.json` — generated artifacts.
 - `site/attest_core.js` — builds the signed session-proof bundle in the page;
   `tools/verify_session.py` — the standalone verifier (no project imports).
+- `site/sandbox_app.js` — the App Sandbox: iframe jail, capability broker,
+  operator consent, receipted allow/deny.
 
 ## Limits
 

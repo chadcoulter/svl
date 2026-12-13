@@ -2455,6 +2455,7 @@ const HELP = {
   pwd: 'print working directory',
   audit: 'audit ledger: audit | audit verify | audit verify-pinned | audit pin | audit bind <path> | audit drill <kind> | audit export | audit clear confirm',
   attest: 'download a signed, offline-verifiable session proof (.qmp): attest',
+  sandbox: 'open the App Sandbox: third-party apps in an iframe jail, every capability decision receipted',
   circuit: 'circuit grover [n] [target] [shots] · or open Circuit Studio',
   cat: 'print a file: cat <path>',
   echo: 'write text: echo <text> > <path>  (>> appends)',
@@ -5123,6 +5124,7 @@ Object.assign(OS.commands, {
   snapshot: () => { launch('snapshot'); return []; },
   sched: () => { launch('scheduler'); return []; },
   selfheal: () => { launch('selfheal'); return []; },
+  sandbox: () => { launch('sandbox'); return []; },
   collab: () => { launch('collab'); return []; },
 });
 
@@ -10194,7 +10196,7 @@ const START_GROUPS = [
   { id: 'demos', label: 'Demos', icon: '✹', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
   { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
   { id: 'network', label: 'Network', icon: '📡', appIds: ['ssh', 'nmap', 'vnc'] },
-  { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'snake'] },
+  { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'sandbox', 'snake'] },
   { id: 'all', label: 'All apps', icon: '▤', appIds: [] },
 ];
 
@@ -10393,6 +10395,11 @@ appRegistry.set('audit', {
   name: 'audit', label: 'Audit Ledger', icon: '◈', kind: 'app', priority: 1, baseMem: 2048,
   desc: 'hash-chained receipts · independent verifier · tamper drills · file bindings',
   create: (opts) => (window.makeAuditApp ? makeAuditApp(opts) : null)
+});
+appRegistry.set('sandbox', {
+  name: 'sandbox', label: 'App Sandbox', icon: '⬢', kind: 'app', priority: 1, baseMem: 4096,
+  desc: 'third-party apps in an iframe jail · manifest capabilities · operator consent · receipted denials',
+  create: (opts) => (window.makeSandboxApp ? window.makeSandboxApp(opts) : null)
 });
 appRegistry.set('circuits', {
   name: 'circuits', label: 'Circuit Studio', icon: '⌁', kind: 'app', priority: 1, baseMem: 3072,
