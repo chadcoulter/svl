@@ -310,6 +310,7 @@
       { text: `  epoch ${rec.epoch.start} · step ${rec.epoch.step}/${EPOCH} · H ${rec.H.toFixed(4)} bits · I ${rec.corr.toFixed(4)} bits`, cls: 'dim' },
       { text: `  measured |${bits}> · dispatch ${rec.dispatch.map((d) => d.name).join(', ')}`, cls: 'ok' },
       { text: `  state ${rec.hash.slice(0, 24)}… · calls ${state.calls} · ${state.totalMs.toFixed(1)} ms total`, cls: 'dim' },
+      ...(share.on ? [{ text: `  shared · ${share.role} · ${peersCount()} window(s) · ${share.verified === false ? 'DIVERGENT' : (share.verified ? 'verified' : 'waiting')}`, cls: share.verified === false ? 'err' : 'dim' }] : []),
     ];
   }
 
@@ -351,6 +352,198 @@
     ];
   }
 
+
+  // ------------------------------------------------------------- shared
+  // One leader tab owns the register; every other window replays the tick
+  // from its angle history and checks the hash before it dispatches.  The
+  // leader only coordinates; followers verify it, so a lying or tampered
+  // broadcast is refused instead of executed.
+  const CHAN = 'qminsky_qmany_v1';
+  const tabId = (global.crypto && crypto.getRandomValues)
+    ? Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('')
+    : String(Math.random()).slice(2, 10);
+  const share = {
+    on: false, ch: null, role: 'solo', leaderId: null, lockRelease: null,
+    peers: new Map(), timer: 0, multi: null, verified: null, at: 0,
+    tamperNext: false, lastBroadcast: null, log: [],
+  };
+
+  function peersCount() {
+    const now = Date.now();
+    for (const [id, v] of share.peers) if (now - v.at > 3500) share.peers.delete(id);
+    return share.peers.size + 1;
+  }
+
+  function post(msg) {
+    try { if (share.ch) share.ch.postMessage(msg); } catch (e) { /* channel closed */ }
+  }
+
+  function beLeader() {
+    if (!share.on) return;
+    share.role = 'leader';
+    share.leaderId = tabId;
+    if (state.epoch && state.epoch.step >= EPOCH) state.epoch = null;
+    post({ t: 'role', from: tabId, role: 'leader' });
+    if (share.lastBroadcast && share.multi) broadcastMulti(share.multi);
+  }
+
+  function adoptTick(m) {
+    if (share.role === 'leader') return;         // split brain: keep our own state
+    share.leaderId = m.from;
+    share.role = 'follower';
+    const recs = [];
+    let allOk = true;
+    for (const r of (m.recs || [])) {
+      const angles = (r.epoch && r.epoch.angles) || [];
+      if (!angles.length) { allOk = false; continue; }
+      let last = null;
+      let dt = 0;
+      for (let s = 0; s < angles.length; s++) {
+        const c = call(angles[s], angles[s].length, s === 0);
+        last = c;
+        dt += c.dt;
+      }
+      const hash = hashAmps(last.amps);
+      const ok = hash === r.hash;
+      allOk = allOk && ok;
+      // pids are per-tab; map the leader's dispatch onto local processes by name
+      const localPid = new Map();
+      try {
+        for (const p of ((typeof OS !== 'undefined' && OS.processes) || [])) localPid.set(p.name, p.pid);
+      } catch (e) { /* OS not ready */ }
+      const dispatch = (r.dispatch || []).map((d) => ({
+        pid: localPid.has(d.name) ? localPid.get(d.name) : d.pid,
+        name: d.name, q: d.q, p: d.p,
+      }));
+      const p = last.p;
+      const total = p.reduce((a, b) => a + b, 0) || 1;
+      let acc = 0;
+      const cum = Array.from(p, (q) => (acc += q / total));
+      const rec = {
+        tick: r.tick, pass: r.pass, bp: r.bp, n: r.n, hash, verified: ok,
+        bits: r.bits, dispatch: ok ? dispatch : [],
+        selected: ok ? r.selected : 'divergent (refused)',
+        selectedPid: ok && dispatch.length ? dispatch[0].pid : null,
+        sel: 0, ones: r.ones, H: r.H, corr: r.corr, dt,
+        amps: last.amps, p, epoch: { start: r.epoch.start, step: angles.length,
+          angles: angles.map((a) => a.slice()) },
+        step: r.tick, pc: 0, reg: 0, ctr: 0, ctl: 0, draw: 0,
+        thrs: Array.from(p, () => 0), cum, qminsky: null, calls: state.calls,
+      };
+      recs.push(rec);
+      if (ok) {
+        state.epoch = rec.epoch;
+        state.last = rec;
+        state.calls += angles.length;
+        state.totalMs += dt;
+      }
+    }
+    share.verified = allOk;
+    share.at = Date.now();
+    share.log.unshift({ tick: m.tickId, ok: allOk, at: share.at,
+      want: (m.recs[0] || {}).hash || '', got: (recs[0] || {}).hash || '' });
+    if (share.log.length > 12) share.log.pop();
+    share.multi = {
+      tickId: m.tickId, passes: (m.recs || []).length, recs, passLists: [], mode: 'qmany',
+      selectedPids: allOk ? (m.selectedPids || []) : [],
+      coveredPids: m.coveredPids || [], dispatches: recs.reduce((a, r) => a + r.dispatch.length, 0),
+    };
+  }
+
+  function onMsg(ev) {
+    const m = ev.data;
+    if (!m || m.from === tabId) return;
+    if (m.t === 'hello' || m.t === 'ping' || m.t === 'role' || m.t === 'bye') {
+      if (m.t === 'bye') { share.peers.delete(m.from); return; }
+      share.peers.set(m.from, { at: Date.now(), role: m.role || 'peer' });
+      if (m.t === 'hello') {
+        post({ t: 'ping', from: tabId, role: share.role });
+        if (share.role === 'leader' && share.lastBroadcast) post(share.lastBroadcast);
+      }
+      if (m.t === 'role' && m.role === 'leader' && share.role !== 'leader') share.leaderId = m.from;
+      return;
+    }
+    if (m.t === 'tick' && share.on) adoptTick(m);
+  }
+
+  function broadcastMulti(m) {
+    if (!share.on || share.role !== 'leader') return;
+    const recs = m.recs.map((r) => {
+      const angles = r.epoch.angles.map((a) => a.slice());
+      if (share.tamperNext) angles[0] = angles[0].map((v, i) => (i === 0 ? (v + 1) % 131072 : v));
+      return {
+        tick: r.tick, pass: r.pass, bp: r.bp, n: r.n, hash: r.hash, bits: r.bits,
+        dispatch: r.dispatch, H: r.H, corr: r.corr, ones: r.ones, selected: r.selected,
+        epoch: { start: r.epoch.start, step: r.epoch.step, angles },
+      };
+    });
+    share.tamperNext = false;
+    const msg = { t: 'tick', from: tabId, ts: Date.now(), tickId: m.tickId, recs,
+      passes: m.passes, selectedPids: m.selectedPids, coveredPids: m.coveredPids,
+      dispatches: m.dispatches };
+    share.lastBroadcast = msg;
+    post(msg);
+  }
+
+  async function shareOn(on) {
+    if (on === share.on) return share.role;
+    if (!on) {
+      post({ t: 'bye', from: tabId });
+      if (share.ch) { try { share.ch.close(); } catch (e) { /* closed */ } }
+      share.ch = null;
+      share.on = false;
+      share.role = 'solo';
+      share.leaderId = null;
+      share.multi = null;
+      share.verified = null;
+      share.lastBroadcast = null;
+      share.log = [];
+      share.peers.clear();
+      if (share.timer) clearInterval(share.timer);
+      share.timer = 0;
+      if (share.lockRelease) { const rel = share.lockRelease; share.lockRelease = null; rel(); }
+      return 'solo';
+    }
+    share.on = true;
+    share.ch = new BroadcastChannel(CHAN);
+    share.ch.onmessage = onMsg;
+    post({ t: 'hello', from: tabId, role: 'peer' });
+    share.timer = setInterval(() => {
+      post({ t: 'ping', from: tabId, role: share.role });
+      peersCount();
+    }, 1000);
+    if (global.navigator && navigator.locks && navigator.locks.request) {
+      navigator.locks.request('qminsky_qmany_leader', { mode: 'exclusive' }, () => new Promise((res) => {
+        share.lockRelease = res;
+        beLeader();
+      })).catch(() => { /* fall back to follower */ });
+    } else {
+      beLeader();
+    }
+    setTimeout(() => { if (share.on && share.role !== 'leader') share.role = 'follower'; }, 120);
+    await new Promise((r) => setTimeout(r, 60));
+    return share.role;
+  }
+
+  function sharedTick(runnable, tickId) {
+    if (!share.on) return tickAll(runnable, tickId);
+    if (share.role === 'leader') {
+      const m = tickAll(runnable, tickId);
+      broadcastMulti(m);
+      return m;
+    }
+    return share.multi || { tickId, passes: 0, recs: [], passLists: [], mode: 'qmany',
+      selectedPids: [], coveredPids: [], dispatches: 0, waiting: true };
+  }
+
+  function shareState() {
+    return {
+      on: share.on, role: share.role, leaderId: share.leaderId, tabId,
+      peers: peersCount(), verified: share.verified, at: share.at,
+      tick: share.multi ? share.multi.tickId : null, log: share.log.slice(0, 6),
+    };
+  }
+
   // ---------------------------------------------------------------- panel
   function makeApp() {
     const app = {
@@ -362,7 +555,9 @@
             <div class="qm-sub">Ry(workload) + CNOT ring · 2^bp amplitudes · state carried ${EPOCH} ticks</div></div>
             <div class="qm-many-actions">
               <span class="pill-soft" data-mode>legacy</span>
+              <span class="pill-soft" data-role>solo</span>
               <button class="qm-btn" data-engage>Engage</button>
+              <button class="qm-btn" data-share>Share</button>
               <button class="qm-btn" data-legacy>Legacy</button>
               <button class="qm-btn" data-pin>Pin receipt</button>
               <button class="qm-btn" data-verify>Verify</button>
@@ -378,6 +573,7 @@
               <div class="qm-kv"><span>kernel</span><b data-dt>—</b></div>
               <div class="qm-kv"><span>state</span><b data-hash>—</b></div>
               <div class="qm-kv"><span>receipt</span><b data-seq>—</b></div>
+              <div class="qm-kv"><span>share</span><b data-share-state>solo</b></div>
               <div class="qm-dispatch" data-dispatch></div>
               <div class="qm-hint" data-note>Engage switches the scheduler to the many-body register.</div>
             </div>
@@ -417,6 +613,13 @@
           this.note('replay ' + (r.ok ? 'MATCH' : 'MISMATCH') + ' · ' + r.got.slice(0, 16) + '…', r.ok ? 'ok' : 'err');
         });
         this.timer = setInterval(() => { try { this.render(); } catch (e) { /* closing */ } }, 500);
+        body.querySelector('[data-share]').addEventListener('click', async () => {
+          const was = QMany.shareState().on;
+          const role = await QMany.share(!was);
+          if (!was) { OS.schedMode = 'qmany'; this.note('shared control plane on · role ' + role, 'ok'); }
+          else this.note('sharing off · solo register', '');
+          this.render();
+        });
         this.render();
       },
       syncMode() {
@@ -433,6 +636,18 @@
       },
       render() {
         this.syncMode();
+        const st = QMany.shareState();
+        const roleEl = this.q('[data-role]');
+        if (roleEl) {
+          roleEl.textContent = st.on ? st.role : 'solo';
+          roleEl.className = 'pill-soft ' + (st.on ? (st.role === 'leader' ? 'ok' : 'warn') : '');
+        }
+        const ss = this.q('[data-share-state]');
+        if (ss) {
+          ss.textContent = st.on
+            ? `${st.role} · ${st.peers} win · ${st.verified === false ? 'DIVERGENT' : (st.verified ? 'verified' : 'waiting')}`
+            : 'solo';
+        }
         const rec = QMany.last();
         const ctx = this.ctx;
         const W = this.canvas.width;
@@ -491,6 +706,8 @@
   global.QMany = {
     MAXQ, EPOCH, load, ready, tick, tickAll, pin, verify, report, field,
     pinLines, verifyLines, makeApp,
+    share: shareOn, sharedTick, shareState,
+    tamperNext: () => { share.tamperNext = true; },
     last: () => state.last,
     stats: () => ({ calls: state.calls, totalMs: state.totalMs, epoch: state.epoch, history: state.history.length }),
   };

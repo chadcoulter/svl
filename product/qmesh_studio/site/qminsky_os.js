@@ -4731,7 +4731,7 @@ function schedulerTick(tickId, force = false) {
   let recs;
   try {
     if (OS.schedMode === 'qmany' && window.QMany && QMany.ready()) {
-      const multi = QMany.tickAll(runnable, tickId);
+      const multi = QMany.sharedTick(runnable, tickId);
       recs = multi.recs;
       OS.lastMulti = multi;
       OS.lastDual = null;

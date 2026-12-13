@@ -352,6 +352,20 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   canonical uncompressed object because the OS VFS is text-only; packs,
   three-way merge, rebase, rename detection, `add -p`, submodules and symlink/
   exec modes are not implemented (see `examples/git_svl/README.md`).
+- `qmany` shell command / Control Plane app (many-body register): keeps up to
+  12 qubits (4,096 amplitudes) across an 8-tick epoch, applies an Ry layer
+  from priority/memory/wait plus a CNOT ring, measures once per tick and
+  dispatches the measured set instead of one marginal pick. `qsim many on`,
+  `qsim field`, `qsim pin`, `qsim verify <seq>` drive it; each tick can be
+  receipted (state SHA-256, angle history, dispatch) and replayed on a fresh
+  kernel instance. Sharing: `Share` in the panel (or `QMany.share(true)`)
+  elects a leader tab with the Web Locks API; the leader broadcasts tick,
+  angle history and state hash, every other window replays it on its own
+  kernel and refuses to dispatch if the hash disagrees. Verified across two
+  browser tabs: identical tick hashes, a flipped broadcast angle logged as
+  `ok:false` (MISMATCH) and refused, and leader close → follower promotes at
+  the same epoch step (48→56 ticks, step 6) with receipts still matching.
+
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr
   lines bypass the pipe. Tools: `grep [-n|-i|-v|-c]`, `head`/`tail -n`,
