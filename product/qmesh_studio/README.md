@@ -920,6 +920,16 @@ fix, 300 consecutive ticks under projection produced 0 mask failures, 0 guard
 firings and 0 violations, so the earlier two-slot collision no longer
 reproduces. It is not proven fixed: the mechanism was never isolated, only the
 symptom removed, and that distinction is recorded here rather than glossed.
+The mitigation moved to the right place afterwards: pids are now allocated with
+an invariant (advance past any live pid and count the collision) instead of the
+mask silently skipping a duplicate, and the dedupe was removed from the
+predicate and the cost function so neither can hide a collision. Verified: three
+consecutive `train` launches give one trainer and unique pids with 0
+collisions; 400 ticks under projection give 0 mask failures, 0 guard firings,
+0 violations. A guard firing seen in one earlier 300-tick run (2 firings, 0
+mask failures - the mask approved sets the cost function rejected) did not
+reproduce afterwards, and the guard now logs the offending names, cost, sampler
+and pass count so a recurrence is diagnosable rather than invisible.
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.

@@ -1881,8 +1881,15 @@ function launch(name, opts = {}) {
 }
 
 function makeProcess({ name, kind, app, priority = 0, mem = 500 }) {
+  // Invariant: a pid identifies exactly one process.  Advance past any pid that
+  // is still live rather than trusting the counter, and record a collision so a
+  // silent duplicate cannot reach the scheduler (which counts by pid).
+  const live = new Set((OS.processes || []).filter((q) => q && q.state !== 'terminated').map((q) => q.pid));
+  let pid = OS.pidSeq + 1;
+  while (live.has(pid)) { pid += 1; OS.pidCollisions = (OS.pidCollisions || 0) + 1; }
+  OS.pidSeq = pid;
   const p = {
-    pid: ++OS.pidSeq,
+    pid,
     name,
     kind,
     state: 'ready',
@@ -3053,7 +3060,8 @@ Object.assign(OS.commands, {
           const log = OS.schedViolLog || [];
           const g = OS.schedGuarded || 0;
           if (!log.length) {
-            return [L(`no infeasible dispatches in the last ${OS.schedTicks || 0} ticks · guard fired ${g}× (fell back to a feasible singleton)`, g ? 'warn' : 'ok')];
+            return [L(`no infeasible dispatches in the last ${OS.schedTicks || 0} ticks · guard fired ${g}× · mask failures ${OS.schedMaskFails || 0} · pid collisions ${OS.pidCollisions || 0}`,
+            (g || OS.schedMaskFails || OS.pidCollisions) ? 'warn' : 'ok')];
           }
           return [L(`infeasible dispatches · ${OS.schedViolations} total, last ${log.length}:`, 'warn'),
             ...log.slice(-4).map((v) => L(`  t${v.tick} ${v.sampler} cpu ${v.cpu}/${v.budget}${v.clash ? ' clash' : ''} ${v.names.join(' + ')}`, 'err'))];
@@ -5169,11 +5177,8 @@ function liveAllowed(runnable) {
     if (idx === 0) return false;
     let cpu = 0;
     const claims = new Set();
-    const seen = new Set();
     for (let q = 0; q < runnable.length; q++) {
       if (!((idx >> q) & 1)) continue;
-      if (seen.has(runnable[q].pid)) continue;   // duplicate pid: one process
-      seen.add(runnable[q].pid);
       const w = liveWork(runnable[q]);
       cpu += Number(w.cpu) || 1;
       if (w.claim) {
@@ -5189,11 +5194,8 @@ function liveSetCost(runnable, selected) {
   let cpu = 0;
   let clash = false;
   const claims = new Set();
-  const seen = new Set();
   for (const p of runnable) {
     if (!selected.has(p.pid)) continue;
-    if (seen.has(p.pid)) continue;   // duplicate pid: count the process once
-    seen.add(p.pid);
     const w = liveWork(p);
     cpu += Number(w.cpu) || 1;
     if (w.claim) {
@@ -5324,6 +5326,15 @@ function schedulerTick(tickId, force = false) {
       return (Number(w.cpu) || 1) <= (Number(OS.cpuBudget) || 4);
     });
     if (pick) {
+      const badNames = [...selected.keys()].map((pid) => {
+        const q = runnable.find((x) => x.pid === pid);
+        return q ? q.name : String(pid);
+      });
+      OS.schedGuardLog = OS.schedGuardLog || [];
+      OS.schedGuardLog.push({ tick: tickId, names: badNames, cpu: cost.cpu, clash: cost.clash,
+        budget: Number(OS.cpuBudget) || 4, sampler: OS.schedSampler || 'joint', picked: pick.name,
+        recs: recs.length });
+      if (OS.schedGuardLog.length > 8) OS.schedGuardLog.shift();
       selected.clear();
       selected.set(pick.pid, { rec: null, d: { pid: pick.pid, q: -1, p: 1 } });
       cost = liveSetCost(runnable, selected);
