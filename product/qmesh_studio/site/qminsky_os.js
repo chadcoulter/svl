@@ -573,8 +573,9 @@ qnn text [file]      train/test the character QNN language model
 llm train [file] [steps] [dModel] [layers]   train a tiny char-level GPT
                                           use 'tanakh' as the file for the full WLC text (2.66M chars)
   llm sample [prompt] [n] [temperature]         generate from the last trained model
-  hybrid train [file] [steps] [dModel] [layers] [quantum|classical]
+  hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical]
                                      train with the quantum or classical token embedding
+  hybrid compare [file] [steps] [dModel] [layers]   classical vs quantum vs trainable circuit
   hybrid sample [prompt] [n] [temperature]         generate from the last hybrid model
 kill <pid>           terminate a process
 mem / free           OS memory
@@ -1940,6 +1941,80 @@ function splitRedirect(s) {
   return null;
 }
 
+const SHELL_ALIAS_KEY = 'qminsky_shell_aliases_v1';
+const SHELL_ENV_KEY = 'qminsky_shell_env_v1';
+
+function shellLoadJSON(key) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key) || 'null');
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : {};
+  } catch (e) { return {}; }
+}
+
+function shellSaveJSON(key, v) {
+  try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) { /* best effort */ }
+}
+
+// Split a command line on unquoted '|'.
+function splitPipes(s) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  let esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (esc) { cur += c; esc = false; continue; }
+    if (c === '\\' && quote !== "'") { cur += c; esc = true; continue; }
+    if (quote) { cur += c; if (c === quote) quote = null; continue; }
+    if (c === '"' || c === "'") { quote = c; cur += c; continue; }
+    if (c === '|') { out.push(cur); cur = ''; continue; }
+    cur += c;
+  }
+  out.push(cur);
+  return out.map((x) => x.trim()).filter((x, idx, arr) => x.length || arr.length === 1);
+}
+
+function endsWithBackground(s) {
+  let quote = null;
+  let esc = false;
+  let lastSig = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (esc) { esc = false; lastSig = c; continue; }
+    if (c === '\\' && quote !== "'") { esc = true; continue; }
+    if (quote) { if (c === quote) quote = null; lastSig = c; continue; }
+    if (c === '"' || c === "'") { quote = c; lastSig = c; continue; }
+    if (!/\s/.test(c)) lastSig = c;
+  }
+  return lastSig === '&';
+}
+
+const ASYNC_MARKERS = ['__qnnAsync', '__llmAsync', '__hybridAsync', '__pyAsync', '__gitAsync',
+  '__sleepAsync', '__fgAsync', '__pipeAsync', '__hashAsync', '__diffAsync', '__timeAsync'];
+
+function isAsyncMarker(o) {
+  return !!o && typeof o === 'object' && ASYNC_MARKERS.some((k) => o[k]);
+}
+
+function stdinLines(stdin) {
+  if (stdin == null) return [];
+  const t = String(stdin);
+  return t.length ? t.replace(/\n$/, '').split('\n') : [];
+}
+
+function commandInput(tokens, sh, stdin, from = 1) {
+  const files = tokens.slice(from).filter((a) => !a.startsWith('-'));
+  if (!files.length) return { lines: stdinLines(stdin), files: [] };
+  const out = [];
+  for (const f of files) {
+    const p = normalizePath(f, sh.cwd);
+    const text = readFile(p);
+    if (text == null) throw new Error(`${f}: no such file`);
+    out.push(...(text.length ? text.replace(/\n$/, '').split('\n') : []));
+  }
+  return { lines: out, files };
+}
+
 class Shell {
   constructor({ cwd = '/', history = [] } = {}) {
     this.cwd = normalizePath(cwd, '/');
@@ -1951,6 +2026,14 @@ class Shell {
     this.output = null;
     this.input = null;
     this.onFocus = null;
+    this.aliases = shellLoadJSON(SHELL_ALIAS_KEY);
+    this.env = shellLoadJSON(SHELL_ENV_KEY);
+    this.jobs = [];
+    this.jobSeq = 0;
+    this.lastMarker = null;
+    this.cancelled = false;
+    this.histSearch = this.history.length;
+    this.histQuery = '';
   }
   prompt() { return `qminsky:${this.cwd}$ `; }
   getState() {
@@ -2003,6 +2086,32 @@ class Shell {
     this.output.scrollTop = this.output.scrollHeight;
   }
   onKey(e) {
+    if (e.ctrlKey && (e.key === 'c' || e.key === 'C')) {
+      e.preventDefault();
+      const pending = this.input.value;
+      this.input.value = '';
+      if (pending) this.printLine(this.prompt() + pending, 'cmd');
+      this.printLine('^C', 'dim');
+      this.cancelled = true;
+      for (const job of this.jobs) if (job.status === 'running') job.status = 'cancelled';
+      this.input.focus();
+      return;
+    }
+    if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) {
+      e.preventDefault();
+      this.output.innerHTML = '';
+      return;
+    }
+    if (e.ctrlKey && (e.key === 'r' || e.key === 'R')) {
+      e.preventDefault();
+      this.reverseSearch();
+      return;
+    }
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      this.complete();
+      return;
+    }
     if (e.key === 'Enter') {
       e.preventDefault();
       const line = this.input.value;
@@ -2010,8 +2119,10 @@ class Shell {
       if (!line.trim()) { this.input.focus(); return; }
       this.printLine(this.prompt() + line, 'cmd');
       this.history.push(line);
-      if (this.history.length > 120) this.history.shift();
+      if (this.history.length > 200) this.history.shift();
       this.historyIdx = this.history.length;
+      this.histSearch = this.history.length;
+      this.histQuery = '';
       if (line.trim() === 'clear') {
         this.output.innerHTML = '';
       } else {
@@ -2021,12 +2132,14 @@ class Shell {
       this.input.focus();
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
+      this.histSearch = this.history.length;
       if (this.historyIdx > 0) {
         this.historyIdx -= 1;
         this.input.value = this.history[this.historyIdx] || '';
       }
     } else if (e.key === 'ArrowDown') {
       e.preventDefault();
+      this.histSearch = this.history.length;
       if (this.historyIdx < this.history.length - 1) {
         this.historyIdx += 1;
         this.input.value = this.history[this.historyIdx] || '';
@@ -2036,51 +2149,265 @@ class Shell {
       }
     }
   }
-  execute(line) {
-    const raw = String(line || '').trim();
-    if (!raw) return [];
-    const t0 = performance.now();
-    let cmdPart = raw;
+
+  reverseSearch() {
+    const q = this.input.value.trim() || this.histQuery || '';
+    if (!q) {
+      this.printLine('(reverse-i-search) type a query, then Ctrl-R', 'dim');
+      return;
+    }
+    this.histQuery = q;
+    let i = Math.min(this.histSearch, this.history.length) - 1;
+    while (i >= 0) {
+      if (this.history[i].includes(q)) {
+        this.histSearch = i;
+        this.input.value = this.history[i];
+        try { this.input.setSelectionRange(this.history[i].length, this.history[i].length); } catch (e) { /* ignore */ }
+        return;
+      }
+      i -= 1;
+    }
+    this.printLine(`(reverse-i-search '${q}') no earlier match`, 'dim');
+  }
+
+  complete() {
+    const val = this.input.value;
+    const caret = this.input.selectionStart == null ? val.length : this.input.selectionStart;
+    if (caret !== val.length) return;
+    const m = /([^\s]*)$/.exec(val);
+    const frag = m ? m[1] : '';
+    const head = val.slice(0, val.length - frag.length);
+    const trimmed = head.trim();
+    let cands = [];
+    if (!trimmed) {
+      cands = Object.keys(OS.commands).filter((c) => c.startsWith(frag)).sort();
+    } else {
+      const toks = tokenize(trimmed);
+      if (toks[0] === 'git' && toks.length === 1) {
+        cands = ['add', 'branch', 'cat-file', 'checkout', 'commit', 'diff', 'help', 'init',
+          'log', 'ls-files', 'ls-tree', 'merge', 'rev-parse', 'rm', 'show', 'status',
+          'switch', 'tag'];
+      } else if (toks[0] === 'man' && toks.length === 1) {
+        cands = Object.keys(HELP).filter((n) => n.startsWith(frag)).sort();
+      } else if (toks[0] === 'alias' && toks.length === 1) {
+        cands = Object.keys(this.aliases).filter((n) => n.startsWith(frag)).sort();
+      } else {
+        cands = this.pathCandidates(frag);
+      }
+    }
+    if (!cands.length) return;
+    let cp = cands[0];
+    for (const c of cands) {
+      while (cp && !c.startsWith(cp)) cp = cp.slice(0, -1);
+    }
+    const prefix = head + cp;
+    if (cands.length === 1) {
+      this.input.value = prefix + (cp.endsWith('/') ? '' : ' ');
+    } else if (cp.length > frag.length) {
+      this.input.value = prefix;
+    } else {
+      this.printLine(this.prompt() + val, 'cmd');
+      this.printLine(cands.join('   '), 'dim');
+    }
+    try { this.input.setSelectionRange(this.input.value.length, this.input.value.length); } catch (e) { /* ignore */ }
+  }
+
+  pathCandidates(frag) {
+    const slash = frag.lastIndexOf('/');
+    const dirPart = slash >= 0 ? frag.slice(0, slash + 1) : '';
+    const base = slash >= 0 ? frag.slice(slash + 1) : frag;
+    const absDir = normalizePath(dirPart || '.', this.cwd);
+    let entries = [];
+    try { entries = listDir(absDir); } catch (e) { return []; }
+    return entries
+      .filter((e) => e.name.startsWith(base))
+      .map((e) => dirPart + e.name + (e.type === 'dir' ? '/' : ''))
+      .sort();
+  }
+
+  expandVars(raw) {
+    return String(raw)
+      .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (m, n) => (this.env[n] != null ? this.env[n] : ''))
+      .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (m, n) => (this.env[n] != null ? this.env[n] : ''));
+  }
+
+  resolveAlias(raw) {
+    const m = /^(\S+)([\s\S]*)$/.exec(raw);
+    if (!m) return raw;
+    const name = tokenize(m[1])[0];
+    if (this.aliases[name]) return this.aliases[name] + m[2];
+    return raw;
+  }
+
+  captureShell(caps) {
+    const ctx = Object.create(this);
+    ctx.printLine = (text, cls) => caps.push({ text: String(text), cls: cls || 'out' });
+    ctx.__piped = true;
+    return ctx;
+  }
+
+  runSegment(text, auditRaw, t0, stdin, finalStage, shCtx) {
+    let cmdPart = String(text || '').trim();
     let redirectPath = null;
     let append = false;
-    const redir = splitRedirect(raw);
+    const redir = splitRedirect(cmdPart);
     if (redir) {
       cmdPart = redir.before.trim();
-      redirectPath = redir.path;
+      redirectPath = normalizePath(redir.path, (shCtx || this).cwd);
       append = redir.append;
-      if (!redirectPath) return [{ text: 'qminsky: redirection target missing', cls: 'err' }];
+      if (!redir.path) return { lines: [{ text: 'qminsky: redirection target missing', cls: 'err' }] };
     }
     const tokens = tokenize(cmdPart);
-    const cmd = tokens[0] || '';
+    if (!tokens.length) return { lines: [] };
+    const cmd = tokens[0];
     let handler = OS.commands[cmd];
     if (!handler && QMS_consoleScripts[cmd]) {
       handler = qmsMakeConsoleHandler(QMS_consoleScripts[cmd]);
       OS.commands[cmd] = handler;
       QMS_consoleOwned[cmd] = true;
     }
-    if (!handler) return [{ text: `qminsky: ${cmd}: command not found (try help)`, cls: 'err' }];
+    if (!handler) return { lines: [{ text: `qminsky: ${cmd}: command not found (try help)`, cls: 'err' }] };
     let out;
     try {
-      out = handler(tokens, this, redirectPath, append) || [];
+      out = handler(tokens, shCtx || this, redirectPath, append, stdin) || [];
     } catch (err) {
-      return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
+      return { lines: [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }] };
     }
-    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync || out.__pyAsync || out.__gitAsync)) {
-      qmsAuditAsync(raw, this, redirectPath, t0);
-      return [];
-    }
-    const text = out.map((l) => l.text).join('\n') + (out.length ? '\n' : '');
+    if (isAsyncMarker(out)) return { marker: out, redirectPath, append };
+    const lines = Array.isArray(out) ? out : [{ text: String(out), cls: 'out' }];
     if (redirectPath) {
+      const text = lines.map((l) => l.text).join('\n') + (lines.length ? '\n' : '');
       try {
         writeFile(redirectPath, text, append);
-        qmsAuditExec(raw, this, redirectPath, append, text, t0, true);
-        return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }];
       } catch (err) {
-        return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
+        return { lines: [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }] };
       }
+      return { lines: [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }], redirectPath, append, redirected: true };
     }
-    qmsAuditExec(raw, this, null, append, text, t0, false);
-    return Array.isArray(out) ? out : [{ text: String(out), cls: 'out' }];
+    return { lines, redirectPath, append };
+  }
+
+  runPipeline(segs, auditRaw, t0) {
+    let stdin = null;
+    for (let i = 0; i < segs.length; i++) {
+      const last = i === segs.length - 1;
+      if (last) {
+        const r = this.runSegment(segs[i], auditRaw, t0, stdin, true, this);
+        return r.marker ? { marker: r.marker, redirectPath: r.redirectPath } : r;
+      }
+      const caps = [];
+      const ctx = this.captureShell(caps);
+      const r = this.runSegment(segs[i], auditRaw, t0, stdin, false, ctx);
+      if (r.marker) {
+        if (!r.marker.done) {
+          return { lines: [{ text: `qminsky: cannot pipe an async command ('${tokenize(segs[i])[0]}')`, cls: 'err' }] };
+        }
+        this.finishPipelineAsync(segs, i, caps, r.marker, stdin, auditRaw, t0);
+        return { started: true };
+      }
+      const lines = caps.concat(r.lines || []).filter((l) => (l.cls || 'out') !== 'err');
+      stdin = lines.map((l) => l.text).join('\n') + (lines.length ? '\n' : '');
+      for (const l of caps.concat(r.lines || [])) if (l.cls === 'err') this.printLine(l.text, 'err');
+    }
+    return { lines: [] };
+  }
+
+  finishPipelineAsync(segs, at, caps, marker, stdin, auditRaw, t0) {
+    const run = async () => {
+      let acc = caps;
+      let input = stdin;
+      await Promise.resolve(marker.done).catch((err) => this.printLine(`qminsky: ${err && err.message ? err.message : err}`, 'err'));
+      for (const l of acc) if (l.cls === 'err') this.printLine(l.text, 'err');
+      const okLines = acc.filter((l) => (l.cls || 'out') !== 'err');
+      input = okLines.map((x) => x.text).join('\n') + (okLines.length ? '\n' : '');
+      for (let j = at + 1; j < segs.length; j++) {
+        const last = j === segs.length - 1;
+        if (last) {
+          const r = this.runSegment(segs[j], auditRaw, t0, input, true, this);
+          if (r.marker) {
+            if (r.marker.done) await Promise.resolve(r.marker.done).catch(() => {});
+            return;
+          }
+          for (const l of r.lines) this.printLine(l.text, l.cls);
+          const text = r.lines.map((l) => l.text).join('\n') + (r.lines.length ? '\n' : '');
+          qmsAuditExec(auditRaw, this, r.redirectPath || null, r.append || false, text, t0, !!r.redirected);
+          return;
+        }
+        const caps2 = [];
+        const ctx = this.captureShell(caps2);
+        const r = this.runSegment(segs[j], auditRaw, t0, input, false, ctx);
+        if (r.marker) {
+          if (r.marker.done) await Promise.resolve(r.marker.done).catch(() => {});
+        }
+        const merged = caps2.concat(r.lines || []);
+        for (const l of merged) if (l.cls === 'err') this.printLine(l.text, 'err');
+        const good = merged.filter((l) => (l.cls || 'out') !== 'err');
+        input = good.map((x) => x.text).join('\n') + (good.length ? '\n' : '');
+      }
+    };
+    run().catch((err) => this.printLine(`qminsky: pipeline: ${err && err.message ? err.message : err}`, 'err'));
+  }
+
+  startBackground(body, auditRaw, t0) {
+    const id = ++this.jobSeq;
+    this.lastMarker = null;
+    const out = this.execute(body);
+    const marker = this.lastMarker;
+    const job = { id, cmd: body, status: 'running', started: Date.now(), done: null };
+    this.jobs.push(job);
+    if (marker && marker.done) {
+      job.done = marker.done;
+      Promise.resolve(marker.done)
+        .then(() => {
+          if (job.status !== 'running') return;
+          job.status = 'done';
+          this.printLine(`[${id}] done  ${body}`, 'dim');
+        })
+        .catch((err) => {
+          job.status = 'failed';
+          this.printLine(`[${id}] failed  ${body}: ${err && err.message ? err.message : err}`, 'err');
+        });
+    } else {
+      job.status = 'done';
+    }
+    return [{ text: `[${id}] ${body}`, cls: 'dim' }, ...(Array.isArray(out) ? out : [])];
+  }
+
+  execute(line) {
+    const raw0 = String(line || '').trim();
+    if (!raw0) return [];
+    const t0 = performance.now();
+    this.lastMarker = null;
+    const expanded = this.resolveAlias(this.expandVars(raw0));
+    const background = endsWithBackground(expanded);
+    const body = background ? expanded.replace(/&\s*$/, '').trim() : expanded;
+    if (background) return this.startBackground(body, raw0, t0);
+    const segs = splitPipes(body);
+    if (segs.length <= 1) {
+      const text = segs[0] || body;
+      const r = this.runSegment(text, raw0, t0, null, true, this);
+      if (r.marker) {
+        this.lastMarker = r.marker;
+        qmsAuditAsync(raw0, this, r.redirectPath || null, t0);
+        return [];
+      }
+      const outText = r.lines.map((l) => l.text).join('\n') + (r.lines.length ? '\n' : '');
+      qmsAuditExec(raw0, this, r.redirectPath || null, r.append || false, outText, t0, !!r.redirected);
+      return r.lines;
+    }
+    const res = this.runPipeline(segs, raw0, t0);
+    if (res.started) {
+      qmsAuditAsync(raw0, this, res.redirectPath || null, t0);
+      return [];
+    }
+    if (res.marker) {
+      this.lastMarker = res.marker;
+      qmsAuditAsync(raw0, this, res.redirectPath || null, t0);
+      return [];
+    }
+    const outText = res.lines.map((l) => l.text).join('\n') + (res.lines.length ? '\n' : '');
+    qmsAuditExec(raw0, this, res.redirectPath || null, res.append || false, outText, t0, !!res.redirected);
+    return res.lines;
   }
   run(line) {
     const out = this.execute(line);
@@ -2098,7 +2425,7 @@ const HELP = {
   ls: 'list a directory: ls [-l] [path]',
   cd: 'change directory: cd <path>',
   pwd: 'print working directory',
-  audit: 'audit ledger: audit | audit verify | audit verify-pinned | audit pin | audit drill <kind> | audit export | audit clear confirm',
+  audit: 'audit ledger: audit | audit verify | audit verify-pinned | audit pin | audit bind <path> | audit drill <kind> | audit export | audit clear confirm',
   circuit: 'circuit grover [n] [target] [shots] · or open Circuit Studio',
   cat: 'print a file: cat <path>',
   echo: 'write text: echo <text> > <path>  (>> appends)',
@@ -2112,6 +2439,32 @@ const HELP = {
   qgrep: 'Grover word search: qgrep <word>',
   fetch: 'fetch an http(s) URL through the host: fetch <url>',
   git: 'git in the OS filesystem: git init | status | add | commit -m | log | show | ls-files | cat-file | ls-tree | rev-parse (SVL core)',
+  history: 'shell history: history [-c] [-N]',
+  alias: 'shell aliases: alias | alias name=value',
+  export: 'shell variables: export | export NAME=value (use $NAME)',
+  env: 'list shell variables (alias for export)',
+  which: 'locate a command: which <name>',
+  time: 'time a command: time <command>',
+  sleep: 'wait: sleep <seconds>   (works with &)',
+  jobs: 'background jobs: jobs',
+  fg: 'wait for a background job: fg [%n]',
+  sh: 'run a script file: sh <script>',
+  head: 'first lines: head [-n N] [file]',
+  tail: 'last lines: tail [-n N] [file]',
+  wc: 'count: wc [-l|-w|-c] [file]',
+  sort: 'sort lines: sort [-n] [-r] [-u] [file]',
+  uniq: 'collapse adjacent duplicates: uniq [-c] [file]',
+  grep: 'search text: grep [-n] [-i] [-v] [-c] <pattern> [file...]',
+  base64: 'base64 encode/decode: base64 [-d] [file]',
+  sha1sum: 'SHA-1 of files or stdin: sha1sum [file...]',
+  sha256sum: 'SHA-256 of files or stdin: sha256sum [file...]',
+  md5sum: 'MD5 of files or stdin: md5sum [file...]',
+  diff: 'unified diff of two files: diff [--stat] <a> <b>',
+  tree: 'directory tree: tree [-L depth] [path]',
+  du: 'directory sizes: du [-s] [path]',
+  file: 'describe a file: file <path>...',
+  open: 'open a file or directory: open <path>',
+  verify: 'check a file against the audit ledger: verify <path> (bind with: audit bind <path>)',
   browser: 'fetch a page and print its title/text/links: browser <url>',
   gui: 'open the graphical browser: gui [url]',
    ssh: 'open an SSH terminal: ssh [user@]host[:port] [keyfile] (key in ~/.ssh)',
@@ -2122,11 +2475,11 @@ const HELP = {
   llm: 'train/sample a tiny GPT from the shell: llm train [file] [steps] [dModel] [layers] | llm sample [prompt] [n] | llm help',
   python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
   pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
-  hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|classical] | hybrid sample [prompt] [n] | hybrid help',
+  hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
   qsim: 'run one scheduler tick and show the qsim branch table (qsim multi on|off|toggle uses 2-bank multi-pass; qsim dual is an alias)',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
-  kill: 'terminate a process: kill <pid|name>',
+  kill: 'terminate a process or job: kill <pid|name|%job>',
   mem: 'OS and qsim memory: mem',
   free: 'alias for mem',
   df: 'filesystem usage',
@@ -2323,8 +2676,8 @@ function fetchCommand(args, sh) {
   if (typeof SvlFetch === 'undefined') return [L('fetch: svl_fetch.js failed to load', 'err')];
   sh.printLine(`fetch ${url}`, 'dim');
   sh.printLine('  via host proxy (SVL owns the protocol)', 'dim');
-  fetchRun(url, sh);
-  return { __llmAsync: true };
+  const done = fetchRun(url, sh);
+  return { __llmAsync: true, done };
 }
 
 async function fetchRun(url, sh) {
@@ -2410,8 +2763,8 @@ function browserCommand(args, sh) {
   if (typeof SvlBrowser === 'undefined') return [L('browser: svl_browser.js failed to load', 'err')];
   sh.printLine(`browser ${url}`, 'dim');
   sh.printLine('  via host proxy (host runs JS; SVL parses the DOM)', 'dim');
-  browserRun(url, sh);
-  return { __llmAsync: true };
+  const done = browserRun(url, sh);
+  return { __llmAsync: true, done };
 }
 
 async function browserRun(url, sh) {
@@ -2505,7 +2858,8 @@ Object.assign(OS.commands, {
         out.push(L(`${e.type === 'dir' ? 'd' : '-'}      ${size.padEnd(8)} ${date.padEnd(24)} ${e.name}`));
       }
     } else {
-      out.push(L(entries.map((e) => e.name).join('  ')));
+      if (sh && sh.__piped) out.push(...entries.map((e) => L(e.name)));
+      else out.push(L(entries.map((e) => e.name).join('  ')));
     }
     return out;
   },
@@ -2527,8 +2881,9 @@ Object.assign(OS.commands, {
     const meta = OS.fs.files[p];
     if (!meta) return [L(`qminsky: cat: ${p}: no such file`, 'err')];
     const text = String(meta.content || '');
-    if (!text) return [L(`(${p} is empty)`)];
-    return text.split('\n').map((l) => L(l));
+    if (!text) return sh && sh.__piped ? [] : [L(`(${p} is empty)`)];
+    const lines = text.replace(/\n$/, '').split('\n');
+    return lines.map((l) => L(l));
   },
   echo: (tokens) => [L(tokens.slice(1).join(' '))],
   mkdir: (tokens, sh) => {
@@ -2624,8 +2979,8 @@ Object.assign(OS.commands, {
   fetch: (tokens, sh) => fetchCommand(tokens, sh),
   git: (tokens, sh) => {
     if (typeof GitSVL === 'undefined') return [L('git: git_core.js failed to load', 'err')];
-    GitSVL.run(tokens, sh);
-    return { __gitAsync: true };
+    const done = GitSVL.run(tokens, sh);
+    return { __gitAsync: true, done };
   },
   browser: (tokens, sh) => browserCommand(tokens, sh),
   gui: (tokens, sh) => guiCommand(tokens, sh),
@@ -2676,7 +3031,14 @@ Object.assign(OS.commands, {
   },
   ps: (tokens, sh) => [L('PID  STATE   PRIO  MEM(KB) CPU TICK  NAME', 'cyan'), ...psLines().map((l) => L(l))],
   kill: (tokens, sh) => {
-    if (!tokens[1]) return [L('usage: kill <pid|name>', 'err')];
+    if (!tokens[1]) return [L('usage: kill <pid|name|%job>', 'err')];
+    if (tokens[1].startsWith('%')) {
+      const id = parseInt(tokens[1].slice(1), 10);
+      const job = sh && sh.jobs ? sh.jobs.find((j) => j.id === id) : null;
+      if (!job) return [L(`kill: no such job: ${tokens[1]}`, 'err')];
+      job.status = 'cancelled';
+      return [L(`[${id}] cancelled  ${job.cmd}`, 'ok')];
+    }
     let pid = Number(tokens[1]);
     let target;
     if (Number.isFinite(pid) && pid > 0) target = OS.processes.find((p) => p.pid === pid && p.state !== 'terminated');
@@ -3149,10 +3511,12 @@ function llmUsage() {
 function hybridUsage() {
   return [
     L('hybrid — train/sample the tiny GPT with a quantum or classical token embedding', 'ok'),
-    L('  hybrid train [file] [steps] [dModel] [layers] [quantum|classical]', 'dim'),
+    L('  hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical]', 'dim'),
     L('  omit the file for the built-in demo corpus, or use tanakh (WLC, 2.66M chars)', 'dim'),
     L('  steps 10-2000 (default 300); dModel 16-128 (default 64); layers 1-6 (default 4)', 'dim'),
-    L('  embedding defaults to quantum; use classical for the matched control', 'dim'),
+    L('  embedding defaults to quantum (fixed 3-qubit feature map); quantum-train also trains the 12 circuit angles', 'dim'),
+    L('  classical is the matched control; hybrid compare runs all three at one budget', 'dim'),
+    L('  hybrid compare [file] [steps] [dModel] [layers]', 'dim'),
     L('  hybrid sample [prompt] [n] [temperature]   generate from the last hybrid model', 'dim'),
     L('  hybrid train > /hybrid_report.txt   redirect the report', 'dim'),
   ];
@@ -3276,10 +3640,13 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
     vals[name] = v; ni++;
   }
   let mode = 'quantum';
+  let trainable = false;
   if (ni < args.length) {
     const m = args[ni].toLowerCase();
-    if (m !== 'quantum' && m !== 'classical') return [L(`hybrid train: embedding must be 'quantum' or 'classical', got '${args[ni]}' (try hybrid help)`, 'err')];
-    mode = m; ni++;
+    if (m === 'quantum-train' || m === 'qtrain' || m === 'trained') { mode = 'quantum'; trainable = true; }
+    else if (m !== 'quantum' && m !== 'classical') return [L(`hybrid train: embedding must be 'quantum', 'quantum-train' or 'classical', got '${args[ni]}' (try hybrid help)`, 'err')];
+    else mode = m;
+    ni++;
   }
   if (ni !== args.length) return [L(`hybrid train: unexpected argument '${args[ni]}' (try hybrid help)`, 'err')];
   let lr = 0.01;
@@ -3299,7 +3666,7 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
   if (prepared.val.tokens.length > 40000) {
     prepared.val = Object.assign({}, prepared.val, { tokens: prepared.val.tokens.slice(0, 40000) });
   }
-  const cfg = { vocab: prepared.vocabSize, block: prepared.block, dModel: vals.dModel, heads: 8, layers: vals.layers, embedMode: mode, qDim: 3 };
+  const cfg = { vocab: prepared.vocabSize, block: prepared.block, dModel: vals.dModel, heads: 8, layers: vals.layers, embedMode: mode, qDim: 3, quantumTrainable: trainable };
   if (cfg.dModel % cfg.heads !== 0) return [L(`hybrid train: dModel ${vals.dModel} not divisible by 8 heads`, 'err')];
   const trainer = LLMCore.createTrainer(prepared, cfg, { lr, batch: 8, seed: 1 });
   OS.hybridTrainer = trainer;
@@ -3308,7 +3675,7 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
   const emit = (text, cls) => { lines.push({ text: String(text), cls: cls || 'out' }); sh.printLine(text, cls || 'out'); };
   const started = performance.now();
   const before = trainer.evaluate(prepared.val);
-  emit(`hybrid train: vocab ${prepared.vocabSize} block ${prepared.block} dModel ${vals.dModel} heads 8 layers ${vals.layers} embedding ${mode} params ${LLMCore.countParams(cfg)}`, 'dim');
+  emit(`hybrid train: vocab ${prepared.vocabSize} block ${prepared.block} dModel ${vals.dModel} heads 8 layers ${vals.layers} embedding ${mode}${trainable ? ' (trainable circuit)' : ''} params ${LLMCore.countParams(cfg)}`, 'dim');
   emit(`val loss before ${before.loss.toFixed(4)}`, 'dim');
   let step = 0;
   let paused = false;
@@ -3344,6 +3711,90 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
       writeFile(redirectPath, lines.map((l) => l.text).join('\n') + '\n', append);
       emit(`[wrote ${redirectPath}]`, 'ok');
     }
+  };
+  chunk();
+  return { __hybridAsync: true };
+}
+
+function hybridCompareAsync(args, sh, redirectPath, append) {
+  let start = 0;
+  let path = null;
+  if (args[0] === 'demo') start = 1;
+  else if (args[0] === 'tanakh') { start = 1; path = 'tanakh'; }
+  else if (args.length && !/^\d+$/.test(args[0])) {
+    path = args[0]; start = 1;
+    let exists = true;
+    try { exists = readFile(path) !== null; } catch (err) { exists = false; }
+    if (!exists) return [L(`hybrid compare: no such file: ${path}`, 'err')];
+  }
+  const vals = { steps: 40, dModel: 32, layers: 1 };
+  const bounds = [['steps', 10, 200], ['dModel', 16, 64], ['layers', 1, 3]];
+  let ni = start;
+  for (const [name, min, max] of bounds) {
+    if (ni >= args.length) break;
+    const v = Number(args[ni]);
+    if (!Number.isInteger(v) || v < min || v > max) return [L(`hybrid compare: unexpected argument '${args[ni]}' (try hybrid help)`, 'err')];
+    vals[name] = v; ni++;
+  }
+  if (ni !== args.length) return [L(`hybrid compare: unexpected argument '${args[ni]}' (try hybrid help)`, 'err')];
+  let corpus;
+  if (path === 'tanakh') {
+    if (!OS.llmTanakh) return [L('hybrid compare tanakh: corpus still loading, retry in a moment', 'err')];
+    corpus = OS.llmTanakh;
+  } else if (path) {
+    try { corpus = readFile(path); } catch (err) { return [L(`hybrid compare: cannot read ${path}`, 'err')]; }
+  } else corpus = LLMCore.demoCorpus();
+  let prepared;
+  try { prepared = LLMCore.prepareAdaptive(corpus, 24, 0.9); }
+  catch (err) { return [L(`hybrid compare: ${err.message}`, 'err')]; }
+  if (prepared.val.tokens.length > 20000) prepared.val = Object.assign({}, prepared.val, { tokens: prepared.val.tokens.slice(0, 20000) });
+  const modes = [['classical', false], ['quantum', false], ['quantum-train', true]];
+  const lines = [];
+  const emit = (text, cls) => { lines.push({ text: String(text), cls: cls || 'out' }); sh.printLine(text, cls || 'out'); };
+  const rows = [];
+  let mi = -1, step = 0, trainer = null, before = null, t0 = 0, cfg = null;
+  const started = performance.now();
+  emit(`hybrid compare: vocab ${prepared.vocabSize} block ${prepared.block} dModel ${vals.dModel} heads 8 layers ${vals.layers} · ${vals.steps} steps · batch 8 · lr 0.01 · seed 1`, 'dim');
+  function beginNext() {
+    mi++;
+    if (mi >= modes.length) {
+      const ranked = rows.slice().sort((a, b) => a.after - b.after);
+      emit('val loss ranking (lower is better; one corpus, one seed, one budget):', 'ok');
+      for (const r of ranked) emit(`  ${r.name}: ${r.after.toFixed(4)} (ppl ${r.ppl.toFixed(2)}) · ${r.params} params · ${r.msPer.toFixed(1)} ms/step`, 'out');
+      emit(`compare finished in ${Math.round(performance.now() - started)} ms`, 'dim');
+      emit('note: three short runs at one budget; not a claim of a general quantum advantage.', 'dim');
+      if (redirectPath) {
+        writeFile(redirectPath, lines.map((l) => l.text).join('\n') + '\n', append);
+        emit(`[wrote ${redirectPath}]`, 'ok');
+      }
+      return false;
+    }
+    const name = modes[mi][0], trainable = modes[mi][1];
+    cfg = { vocab: prepared.vocabSize, block: prepared.block, dModel: vals.dModel, heads: 8, layers: vals.layers,
+      embedMode: name === 'classical' ? 'classical' : 'quantum', qDim: 3, quantumTrainable: trainable };
+    trainer = LLMCore.createTrainer(prepared, cfg, { lr: 0.01, batch: 8, seed: 1 });
+    before = trainer.evaluate(prepared.val);
+    step = 0; t0 = performance.now();
+    emit(`  ${name}: ${LLMCore.countParams(cfg)} params · val ${before.loss.toFixed(4)}`, 'dim');
+    return true;
+  }
+  if (!beginNext()) return { __hybridAsync: true };
+  let notedHidden = false;
+  const chunk = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && !notedHidden) {
+      notedHidden = true;
+      emit('note: this tab is hidden, so timers are throttled; the comparison continues in slow ticks', 'dim');
+    }
+    const slice = performance.now();
+    while (step < vals.steps && performance.now() - slice < 80) { trainer.step(); step++; }
+    if (step < vals.steps) { setTimeout(chunk, 0); return; }
+    const after = trainer.evaluate(prepared.val);
+    const ms = performance.now() - t0;
+    rows.push({ name: modes[mi][0], params: LLMCore.countParams(cfg), before: before.loss, after: after.loss, ppl: after.ppl, msPer: ms / vals.steps });
+    emit(`  ${modes[mi][0]}: val ${before.loss.toFixed(4)} -> ${after.loss.toFixed(4)} · ppl ${after.ppl.toFixed(2)} · ${Math.round(ms)} ms`, 'ok');
+    if (modes[mi][1]) { OS.hybridTrainer = trainer; OS.hybridPrepared = prepared; }
+    trainer = null;
+    if (beginNext()) setTimeout(chunk, 0);
   };
   chunk();
   return { __hybridAsync: true };
@@ -3387,6 +3838,7 @@ function hybridCommand(tokens, sh, redirectPath, append) {
   const args = tokens.slice(1);
   if (!args.length || args[0] === 'help') return hybridUsage();
   if (args[0] === 'train') return hybridTrainAsync(args.slice(1), sh, redirectPath, append);
+  if (args[0] === 'compare') return hybridCompareAsync(args.slice(1), sh, redirectPath, append);
   if (args[0] === 'sample') return hybridSampleCommand(args.slice(1), sh, redirectPath, append);
   return [L(`hybrid: unknown '${args[0]}' (try hybrid help)`, 'err')];
 }
@@ -4001,7 +4453,7 @@ function qmsAuditPin() {
   return { ok: true, pin: pin, count: v.count };
 }
 
-function qmsAuditCommand(tokens) {
+function qmsAuditCommand(tokens, sh) {
   const A = window.QMSAudit;
   if (!A) return [L('qminsky: audit core not loaded (reload the OS)', 'err')];
   const sub = tokens[1] || 'status';
@@ -4046,6 +4498,22 @@ function qmsAuditCommand(tokens) {
       L(`  ${d && d.detail || ''}`, 'dim'),
       d && d.breakAt ? L(`  break: seq ${d.breakAt.seq} · ${d.breakAt.error}`, 'warn') : null
     ].filter(Boolean);
+  }
+
+  if (sub === 'bind') {
+    const arg = tokens[2];
+    if (!arg) return [L('usage: audit bind <path>', 'warn')];
+    const p = normalizePath(arg, sh ? sh.cwd : '/');
+    const binding = A.fileBinding(p);
+    if (binding.missing) return [L(`audit bind: ${p}: no such file`, 'err')];
+    const r = A.append('terminal.bind', {
+      actor: 'terminal', process: 'audit', path: p, sha256: binding.sha256, bytes: binding.bytes,
+    }, [{ path: p }], [binding]);
+    if (!r.ok) return [L(`audit bind failed: ${r.error}`, 'err')];
+    return [
+      L(`audit: bound ${p}`, 'ok'),
+      L(`  sha256 ${binding.sha256}  ·  seq ${r.receipt ? r.receipt.seq : '?'}`, 'dim'),
+    ];
   }
 
   if (sub === 'export') {
@@ -4108,7 +4576,7 @@ Object.assign(OS.commands, {
     launch('vault', { demo: tokens.includes('demo') });
     return [];
   },
-  audit: (tokens) => qmsAuditCommand(tokens),
+  audit: (tokens, sh) => qmsAuditCommand(tokens, sh),
   circuit: (tokens) => qmsCircuitCommand(tokens),
   mission: (tokens) => {
     launch('mission', { clean: !tokens.includes('keep') });
@@ -10384,6 +10852,442 @@ if ('serviceWorker' in navigator && location.protocol !== 'file:') {
       })
       .catch((err) => console.warn('QMinSky: service worker registration failed', err));
   });
+}
+
+
+/* ------------------------------------------------------ shell toolset (v2)
+ * Text tools, hashing, diff, jobs and shell state.  These handlers take the
+ * pipeline stdin as a fifth argument; sync tools return lines, async ones
+ * return a marker with a `done` promise so the pipeline can wait.
+ */
+function shellReadArg(arg, sh) {
+  const p = normalizePath(arg, sh.cwd);
+  const text = readFile(p);
+  if (text == null) throw new Error(`${arg}: no such file or directory`);
+  return text;
+}
+
+function shellFiles(tokens, from = 1) {
+  return tokens.slice(from).filter((a) => !a.startsWith('-'));
+}
+
+function shellInput(tokens, sh, stdin) {
+  const files = shellFiles(tokens);
+  const text = files.length ? files.map((f) => shellReadArg(f, sh)).join('') : (stdin == null ? '' : String(stdin));
+  return { text, lines: stdinLines(text), files };
+}
+
+function shellTextBytes(text) {
+  return new TextEncoder().encode(text).length;
+}
+
+Object.assign(OS.commands, {
+  history: (tokens, sh) => {
+    if (tokens.includes('-c')) {
+      sh.history.length = 0;
+      sh.historyIdx = 0;
+      return [L('history cleared', 'dim')];
+    }
+    const n = parseInt(tokens.find((t) => /^-\d+$/.test(t)) ? tokens.find((t) => /^-\d+$/.test(t)).slice(1) : '', 10);
+    const start = Number.isFinite(n) ? Math.max(0, sh.history.length - n) : 0;
+    return sh.history.slice(start).map((h, i) => L(`${String(start + i + 1).padStart(4)}  ${h}`, 'out'));
+  },
+
+  alias: (tokens, sh) => {
+    const spec = tokens[1];
+    if (!spec) {
+      const names = Object.keys(sh.aliases).sort();
+      if (!names.length) return [L('(no aliases)', 'dim')];
+      return names.map((n) => L(`${n}='${sh.aliases[n]}'`, 'out'));
+    }
+    const eq = spec.indexOf('=');
+    if (eq <= 0) return [L('usage: alias name=value', 'warn')];
+    const name = spec.slice(0, eq);
+    const value = spec.slice(eq + 1);
+    if (!/^[A-Za-z_][A-Za-z0-9_-]*$/.test(name)) return [L(`alias: bad name '${name}'`, 'err')];
+    sh.aliases[name] = value;
+    shellSaveJSON(SHELL_ALIAS_KEY, sh.aliases);
+    return [L(`${name}='${value}'`, 'dim')];
+  },
+
+  export: (tokens, sh) => {
+    const spec = tokens[1];
+    if (!spec) {
+      const names = Object.keys(sh.env).sort();
+      if (!names.length) return [L('(no variables)', 'dim')];
+      return names.map((n) => L(`${n}=${sh.env[n]}`, 'out'));
+    }
+    const eq = spec.indexOf('=');
+    if (eq <= 0) return [L('usage: export NAME=value', 'warn')];
+    const name = spec.slice(0, eq);
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return [L(`export: bad name '${name}'`, 'err')];
+    sh.env[name] = spec.slice(eq + 1);
+    shellSaveJSON(SHELL_ENV_KEY, sh.env);
+    return [L(`${name}=${sh.env[name]}`, 'dim')];
+  },
+
+  env: (tokens, sh) => OS.commands.export([], sh),
+
+  which: (tokens, sh) => {
+    const name = tokens[1];
+    if (!name) return [L('usage: which <command>', 'warn')];
+    if (sh.aliases[name]) return [L(`${name}: aliased to '${sh.aliases[name]}'`, 'out')];
+    if (OS.commands[name]) return [L(`${name}: shell builtin`, 'out')];
+    if (QMS_consoleScripts[name]) return [L(`${name}: pip console script`, 'out')];
+    return [L(`${name}: not found`, 'err')];
+  },
+
+  time: (tokens, sh) => {
+    const rest = tokens.slice(1).join(' ');
+    if (!rest) return [L('usage: time <command>', 'warn')];
+    const t0 = performance.now();
+    const out = sh.execute(rest);
+    const marker = sh.lastMarker;
+    if (marker && marker.done) {
+      return {
+        __timeAsync: true,
+        done: Promise.resolve(marker.done).then(() => {
+          sh.printLine(`real ${(performance.now() - t0).toFixed(1)} ms`, 'dim');
+        }),
+      };
+    }
+    const ms = performance.now() - t0;
+    if (isAsyncMarker(out)) return out;
+    return [...out, L(`real ${ms.toFixed(1)} ms`, 'dim')];
+  },
+
+  sleep: (tokens) => {
+    const secs = parseFloat(tokens[1] || '1');
+    if (!Number.isFinite(secs) || secs < 0) return [L('usage: sleep <seconds>', 'warn')];
+    return { __sleepAsync: true, done: new Promise((resolve) => setTimeout(resolve, Math.round(secs * 1000))) };
+  },
+
+  jobs: (tokens, sh) => {
+    if (!sh.jobs.length) return [L('(no jobs)', 'dim')];
+    return sh.jobs.map((j) => {
+      const ms = Date.now() - j.started;
+      return L(`[${j.id}] ${j.status.padEnd(9)} ${String(ms).padStart(6)} ms  ${j.cmd}`, j.status === 'done' ? 'out' : 'warn');
+    });
+  },
+
+  fg: (tokens, sh) => {
+    const id = tokens[1] && tokens[1].startsWith('%') ? parseInt(tokens[1].slice(1), 10) : null;
+    const job = id != null ? sh.jobs.find((j) => j.id === id) : sh.jobs[sh.jobs.length - 1];
+    if (!job) return [L('fg: no such job', 'err')];
+    if (job.status !== 'running' || !job.done) {
+      job.status = 'done';
+      return [L(`[${job.id}] ${job.cmd}`, 'dim')];
+    }
+    return {
+      __fgAsync: true,
+      done: Promise.resolve(job.done).then(() => {
+        job.status = 'done';
+        sh.printLine(`[${job.id}] done  ${job.cmd}`, 'dim');
+      }),
+    };
+  },
+
+  sh: (tokens, sh) => {
+    const file = tokens[1];
+    if (!file) return [L('usage: sh <script>', 'warn')];
+    let text;
+    try { text = shellReadArg(file, sh); } catch (err) { return [L(`sh: ${err.message}`, 'err')]; }
+    for (const line of text.split('\n')) {
+      const cmd = line.trim();
+      if (!cmd || cmd.startsWith('#')) continue;
+      const out = sh.execute(cmd);
+      for (const l of out) sh.printLine(l.text, l.cls || 'out');
+    }
+    return [];
+  },
+
+  head: (tokens, sh, redirectPath, append, stdin) => {
+    let n = 10;
+    const files = [];
+    for (let i = 1; i < tokens.length; i++) {
+      if (tokens[i] === '-n') n = parseInt(tokens[++i], 10) || 10;
+      else if (/^-\d+$/.test(tokens[i])) n = parseInt(tokens[i].slice(1), 10);
+      else if (!tokens[i].startsWith('-')) files.push(tokens[i]);
+    }
+    const { lines } = commandInput(['head', ...files], sh, stdin);
+    return lines.slice(0, Math.max(0, n)).map((l) => L(l, 'out'));
+  },
+
+  tail: (tokens, sh, redirectPath, append, stdin) => {
+    let n = 10;
+    const files = [];
+    for (let i = 1; i < tokens.length; i++) {
+      if (tokens[i] === '-n') n = parseInt(tokens[++i], 10) || 10;
+      else if (/^-\d+$/.test(tokens[i])) n = parseInt(tokens[i].slice(1), 10);
+      else if (!tokens[i].startsWith('-')) files.push(tokens[i]);
+    }
+    const { lines } = commandInput(['tail', ...files], sh, stdin);
+    return (n <= 0 ? [] : lines.slice(-n)).map((l) => L(l, 'out'));
+  },
+
+  wc: (tokens, sh, redirectPath, append, stdin) => {
+    const { text } = shellInput(tokens, sh, stdin);
+    const bytes = shellTextBytes(text);
+    const lines = text.length ? text.replace(/\n$/, '').split('\n').length : 0;
+    const words = (text.match(/\S+/g) || []).length;
+    const flags = tokens.filter((t) => /^-[lwc]+$/.test(t));
+    if (flags.length) {
+      const parts = [];
+      for (const f of flags.map((x) => x.slice(1)).join('')) {
+        if (f === 'l') parts.push(lines);
+        if (f === 'w') parts.push(words);
+        if (f === 'c') parts.push(bytes);
+      }
+      return [L(parts.join(' '), 'out')];
+    }
+    return [L(`${lines} ${words} ${bytes}`, 'out')];
+  },
+
+  sort: (tokens, sh, redirectPath, append, stdin) => {
+    const { lines } = shellInput(tokens, sh, stdin);
+    const numeric = tokens.includes('-n');
+    const reverse = tokens.includes('-r');
+    const uniq = tokens.includes('-u');
+    let out = lines.slice();
+    out.sort((a, b) => (numeric ? (parseFloat(a) || 0) - (parseFloat(b) || 0) : a < b ? -1 : a > b ? 1 : 0));
+    if (reverse) out.reverse();
+    if (uniq) out = out.filter((v, i) => i === 0 || v !== out[i - 1]);
+    return out.map((l) => L(l, 'out'));
+  },
+
+  uniq: (tokens, sh, redirectPath, append, stdin) => {
+    const { lines } = shellInput(tokens, sh, stdin);
+    const counts = tokens.includes('-c');
+    const out = [];
+    let prev = null;
+    let n = 0;
+    for (const line of lines) {
+      if (line === prev) { n += 1; continue; }
+      if (prev != null) out.push(counts ? `${String(n).padStart(4)} ${prev}` : prev);
+      prev = line;
+      n = 1;
+    }
+    if (prev != null) out.push(counts ? `${String(n).padStart(4)} ${prev}` : prev);
+    return out.map((l) => L(l, 'out'));
+  },
+
+  grep: (tokens, sh, redirectPath, append, stdin) => {
+    const flags = tokens.filter((t) => t.startsWith('-'));
+    const rest = tokens.slice(1).filter((t) => !t.startsWith('-'));
+    const pattern = rest.shift();
+    if (!pattern) return [L('usage: grep [-n] [-i] [-v] [-c] <pattern> [file...]', 'warn')];
+    let re;
+    try { re = new RegExp(pattern, flags.includes('-i') ? 'i' : ''); }
+    catch (err) { return [L(`grep: bad pattern: ${err.message}`, 'err')]; }
+    const showNum = flags.includes('-n');
+    const invert = flags.includes('-v');
+    const count = flags.includes('-c');
+    if (!rest.length) {
+      const lines = stdinLines(stdin);
+      const hits = [];
+      lines.forEach((line, i) => {
+        const m = re.test(line);
+        if (m !== invert) hits.push(showNum ? `${i + 1}:${line}` : line);
+      });
+      return [L(count ? String(hits.length) : hits.join('\n'), 'out')].filter((l) => l.text !== '');
+    }
+    const out = [];
+    for (const f of rest) {
+      let text;
+      try { text = shellReadArg(f, sh); } catch (err) { out.push(L(`grep: ${err.message}`, 'err')); continue; }
+      const lines = text.length ? text.replace(/\n$/, '').split('\n') : [];
+      let hits = 0;
+      lines.forEach((line, i) => {
+        const m = re.test(line);
+        if (m !== invert) {
+          hits += 1;
+          if (!count) out.push(L(`${rest.length > 1 ? f + ':' : ''}${showNum ? (i + 1) + ':' : ''}${line}`, 'out'));
+        }
+      });
+      if (count) out.push(L(`${rest.length > 1 ? f + ':' : ''}${hits}`, 'out'));
+    }
+    return out;
+  },
+
+  base64: (tokens, sh, redirectPath, append, stdin) => {
+    const dec = tokens.includes('-d') || tokens.includes('--decode');
+    const { text } = shellInput(tokens.filter((t) => t !== '-d' && t !== '--decode'), sh, stdin);
+    if (!dec) {
+      const bytes = new TextEncoder().encode(text);
+      let bin = '';
+      for (const b of bytes) bin += String.fromCharCode(b);
+      return [L(btoa(bin), 'out')];
+    }
+    try {
+      const bin = atob(text.replace(/\s+/g, ''));
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return [L(new TextDecoder('utf-8', { fatal: true }).decode(bytes), 'out')];
+    } catch (err) {
+      return [L('base64: input is not base64-encoded UTF-8 text', 'err')];
+    }
+  },
+
+  sha1sum: (tokens, sh, redirectPath, append, stdin) => ({
+    __hashAsync: true, done: hashSumCommand('sha1', tokens, sh, stdin),
+  }),
+  sha256sum: (tokens, sh, redirectPath, append, stdin) => ({
+    __hashAsync: true, done: hashSumCommand('sha256', tokens, sh, stdin),
+  }),
+  md5sum: (tokens, sh, redirectPath, append, stdin) => ({
+    __hashAsync: true, done: hashSumCommand('md5', tokens, sh, stdin),
+  }),
+
+  diff: (tokens, sh, redirectPath, append, stdin) => {
+    if (typeof GitSVL === 'undefined' || typeof GitSVL.diffFiles !== 'function') {
+      return [L('diff: git_core.js failed to load', 'err')];
+    }
+    const stat = tokens.includes('--stat');
+    const files = tokens.slice(1).filter((t) => !t.startsWith('-'));
+    if (files.length !== 2) return [L('usage: diff [--stat] <a> <b>', 'warn')];
+    let a;
+    let b;
+    try { a = shellReadArg(files[0], sh); b = shellReadArg(files[1], sh); }
+    catch (err) { return [L(`diff: ${err.message}`, 'err')]; }
+    const job = (async () => {
+      const lines = await GitSVL.diffFiles(a, b, files[0], files[1], { stat });
+      for (const l of lines) sh.printLine(l.text, l.cls || 'out');
+    })().catch((err) => sh.printLine(`diff: ${err && err.message ? err.message : err}`, 'err'));
+    return { __diffAsync: true, done: job };
+  },
+
+  tree: (tokens, sh) => {
+    let pathToken = null;
+    let depth = Infinity;
+    for (let i = 1; i < tokens.length; i++) {
+      if (tokens[i] === '-L') { depth = parseInt(tokens[++i], 10) || Infinity; continue; }
+      if (!tokens[i].startsWith('-') && !pathToken) pathToken = tokens[i];
+    }
+    const root = normalizePath(pathToken || sh.cwd, sh.cwd);
+    if (!OS.fs.dirs.includes(root) && !OS.fs.files[root]) return [L(`tree: ${pathToken}: no such file or directory`, 'err')];
+    const out = [L(root, 'ok')];
+    const walk = (dir, prefix, level) => {
+      if (level > depth) return;
+      const entries = listDir(dir);
+      entries.forEach((e, idx) => {
+        const last = idx === entries.length - 1;
+        out.push(L(`${prefix}${last ? '└── ' : '├── '}${e.name}${e.type === 'dir' ? '/' : ''}`, e.type === 'dir' ? 'ok' : 'out'));
+        if (e.type === 'dir') walk(e.path, prefix + (last ? '    ' : '│   '), level + 1);
+      });
+    };
+    if (OS.fs.dirs.includes(root)) walk(root, '', 1);
+    const dirs = 0;
+    return out;
+  },
+
+  du: (tokens, sh) => {
+    const summary = tokens.includes('-s');
+    const pathToken = tokens.slice(1).find((t) => !t.startsWith('-')) || sh.cwd;
+    const root = normalizePath(pathToken, sh.cwd);
+    if (!OS.fs.dirs.includes(root) && !OS.fs.files[root]) return [L(`du: ${pathToken}: no such file or directory`, 'err')];
+    const sizeOf = (dir) => {
+      let total = 0;
+      for (const [p, meta] of Object.entries(OS.fs.files)) {
+        if (p === dir || p.startsWith(dir === '/' ? '/' : dir + '/')) total += shellTextBytes(meta.content || '');
+      }
+      return total;
+    };
+    const out = [];
+    if (!summary) {
+      for (const d of OS.fs.dirs.filter((d) => d === root || d.startsWith(root === '/' ? '/' : root + '/')).sort()) {
+        out.push(L(`${String(sizeOf(d)).padStart(8)}  ${d}`, 'out'));
+      }
+    }
+    if (OS.fs.files[root] != null) out.push(L(`${String(shellTextBytes(OS.fs.files[root].content || '')).padStart(8)}  ${root}`, 'out'));
+    else out.push(L(`${String(sizeOf(root)).padStart(8)}  ${root}`, 'ok'));
+    return out;
+  },
+
+  file: (tokens, sh) => {
+    const files = shellFiles(tokens);
+    if (!files.length) return [L('usage: file <path>...', 'warn')];
+    const out = [];
+    for (const f of files) {
+      const p = normalizePath(f, sh.cwd);
+      const text = readFile(p);
+      if (text == null) {
+        if (OS.fs.dirs.includes(p)) out.push(L(`${p}: directory`, 'dim'));
+        else out.push(L(`${p}: cannot open`, 'err'));
+        continue;
+      }
+      const binary = /[\u0000-\u0008\u000B\u000C\u000E-\u001F]/.test(text);
+      const bytes = new TextEncoder().encode(text).length;
+      const lines = text.length ? text.split('\n').length - (text.endsWith('\n') ? 1 : 0) : 0;
+      out.push(L(`${p}: ${binary ? 'contains control bytes (the OS VFS is text-only)' : 'UTF-8 text'}, ${bytes} bytes, ${lines} lines`, binary ? 'warn' : 'out'));
+    }
+    return out;
+  },
+
+  open: (tokens, sh) => {
+    const p = normalizePath(tokens[1] || sh.cwd, sh.cwd);
+    if (OS.fs.dirs.includes(p)) {
+      const w = launch('files', { path: p });
+      return [L(w ? `open ${p} (files)` : 'open: file manager unavailable', w ? 'dim' : 'err')];
+    }
+    if (OS.fs.files[p] != null) return OS.commands.editor(['editor', p], sh);
+    return [L(`open: ${tokens[1] || p}: no such file or directory`, 'err')];
+  },
+
+  verify: (tokens, sh) => {
+    const p = normalizePath(tokens[1] || '', sh.cwd);
+    if (!tokens[1]) return [L('usage: verify <path>', 'warn')];
+    const A = window.QMSAudit;
+    if (!A) return [L('verify: audit core not loaded', 'err')];
+    const binding = A.fileBinding(p);
+    if (binding.missing) return [L(`verify: ${p}: no such file`, 'err')];
+    let entries = [];
+    try {
+      const data = JSON.parse(A.exportJson() || '{}');
+      entries = Array.isArray(data.entries) ? data.entries : [];
+    } catch (err) { return [L('verify: audit log unreadable', 'err')]; }
+    let last = null;
+    let lastSeq = null;
+    let fallback = null;
+    let fallbackSeq = null;
+    for (const e of entries) {
+      for (const o of (e.outputs || [])) {
+        if (!o || o.path !== p || !o.sha256) continue;
+        if (e.action === 'terminal.bind') { last = o; lastSeq = e.seq; }
+        else if (!fallback) { fallback = o; fallbackSeq = e.seq; }
+      }
+    }
+    if (!last && fallback) { last = fallback; lastSeq = fallbackSeq; }
+    if (!last) {
+      return [L(`verify: ${p}: no audit binding`, 'warn'),
+        L(`  current sha256 ${binding.sha256}`, 'dim'),
+        L(`  bind it with: audit bind ${p}`, 'dim')];
+    }
+    const ok = last.sha256 === binding.sha256;
+    return [
+      L(`verify: ${p}: ${ok ? 'MATCH' : 'CHANGED'}`, ok ? 'ok' : 'err'),
+      L(`  current  ${binding.sha256}`, 'dim'),
+      L(`  bound    ${last.sha256}  (seq ${lastSeq != null ? lastSeq : '?'})`, 'dim'),
+    ];
+  },
+});
+
+async function hashSumCommand(algo, tokens, sh, stdin) {
+  const files = shellFiles(tokens);
+  try {
+    if (files.length) {
+      for (const f of files) {
+        const text = shellReadArg(f, sh);
+        const hex = await HashSVL.hex(algo, new TextEncoder().encode(text));
+        sh.printLine(`${hex}  ${f}`, 'out');
+      }
+    } else {
+      const text = stdin == null ? '' : String(stdin);
+      const hex = await HashSVL.hex(algo, new TextEncoder().encode(text));
+      sh.printLine(`${hex}  -`, 'out');
+    }
+  } catch (err) {
+    sh.printLine(`${algo}sum: ${err && err.message ? err.message : err}`, 'err');
+  }
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

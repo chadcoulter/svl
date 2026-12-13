@@ -1,7 +1,7 @@
 PYTHON ?= python3
 NODE ?= node
 
-.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git serve clean
+.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git hash-kernel verify-hash serve clean
 
 all: build presets verify kernels
 
@@ -11,15 +11,22 @@ build:
 presets:
 	$(PYTHON) generate_presets.py
 
-kernels: git-kernel
+kernels: git-kernel hash-kernel
 	$(PYTHON) build_kernels.py
 
 git-kernel:
 	$(PYTHON) build_git.py
 
+hash-kernel:
+	$(PYTHON) build_hashes.py
+
 verify-git:
 	$(PYTHON) build_git.py --check
 	$(PYTHON) ../../examples/git_svl/git_svl_harness.py
+
+verify-hash:
+	$(PYTHON) build_hashes.py --check
+	$(PYTHON) ../../examples/hashes/hash_harness.py
 
 verify-kernels:
 	$(PYTHON) build_kernels.py --check
@@ -32,6 +39,11 @@ test-core:
 	$(NODE) test_qnn_core.js
 	$(NODE) test_seed_core.js
 	$(NODE) test_qnn_text.js
+	$(NODE) test_hybrid_core.js
+
+# Heavy core suite (full finite-difference sweep, ~3 min); not in the fast gate.
+test-llm:
+	$(NODE) test_llm_core.js
 
 # Browser acceptance suite: drives every demo app through its UI and asserts
 # the numbers it prints. Needs CHROME_BIN or chrome/chromium on PATH.

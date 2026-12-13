@@ -185,6 +185,9 @@ studio and shares no code with it.
   status comparison; the adapter owns the VFS object store (base64 of the
   canonical uncompressed object), refs and rendering. Built by
   `build_git.py`; `make verify-git` runs the kernel-vs-git harness.
+- `site/hash_core.js` + `site/hash_svl.wasm` — SHA-1/SHA-256/MD5 for the shell's
+  `sha1sum`/`sha256sum`/`md5sum` (`examples/hashes/hashes.svl`). Built by
+  `build_hashes.py`; `make verify-hash` runs the hashlib differential suite.
 - `proxy_server.py` — host-side server for the OS: static files plus
   `/proxy?url=<http(s) url>`, which does DNS/TCP/TLS and the upstream GET and
   returns the raw upstream response bytes. `make serve` runs it; the browser
@@ -349,6 +352,26 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   canonical uncompressed object because the OS VFS is text-only; packs,
   three-way merge, rebase, rename detection, `add -p`, submodules and symlink/
   exec modes are not implemented (see `examples/git_svl/README.md`).
+- Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
+  `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr
+  lines bypass the pipe. Tools: `grep [-n|-i|-v|-c]`, `head`/`tail -n`,
+  `wc [-l|-w|-c]`, `sort [-n|-r|-u]`, `uniq [-c]`, `base64 [-d]`, `tree [-L]`,
+  `du [-s]`, `file`, `open`, `diff [--stat]` (SVL LCS), `sha1sum`/`sha256sum`/
+  `md5sum` (SVL hash kernel), `history`, `alias`, `export`/`$VAR`, `env`,
+  `which`, `time`, `sleep`, `jobs`, `fg`, `kill %n`, `sh <script>`, and
+  `verify <path>` against an `audit bind` receipt. `time` and `git`/`fetch`/
+  `browser` expose completion promises, so `cmd &` tracks jobs and
+  `git ls-files | wc -l` / `git log --oneline | head -3` work. Tab completes
+  commands, man topics, aliases, paths and git subcommands; Ctrl-R searches
+  history, Ctrl-L clears, Ctrl-C cancels and marks running jobs.
+  Measured in a real browser (780×437): `sha256sum a.txt` =
+  2c8b08da…4806 for `one\n`; `cat a.txt | sha256sum` gives the same digest;
+  `sha256sum a.txt | wc -c` = 72; `ls | sort | head -1` = `a.txt`; base64
+  encode/decode round-trips (`b25lCg==`); `diff a.txt b.txt` prints
+  `@@ -1 +1 @@ -one +two`; `sleep 3 &` + `jobs` + `kill %1` reports
+  `cancelled`; `audit bind` + edit + `verify` reports CHANGED. The hash kernel
+  is 40/40 against hashlib (SHA-1/SHA-256/MD5, 55/56/63/64/65-byte boundaries,
+  mutated-constant control).
 - The demo plateau is capacity, not block size: at 400 steps d64/L4 b32
   reaches 3.5505 (b16 3.6482, worse); a 320-char cyclic corpus gives NaN
   val (short-val edge case, unrelated to the Tanakh path).
@@ -480,9 +503,9 @@ each tensor) and updates every element. Verified with:
   0.351 (val acc 87.5%, greedy generation `abcaabcdabcdabc`); 16-cycle
   regression 2.781 → 0.0001, acc 1.000, generation
   `abcdefghijklmnopabcdefghijklmnopabcdefg`; demo smoke 3.762 → 2.764.
-- `node test_hybrid_core.js` (exit 0): FD gradients for classical/quantum
-  embeddings, parameter counts, determinism, and a learning smoke (all finite,
-  below 6.0).
+- `node test_hybrid_core.js` (exit 0): FD gradients for classical/quantum and
+  quantum-trainable embeddings, parameter counts, determinism, and a learning
+  smoke (all finite, below 6.0).
 - `node test_qnn_text.js` and `node test_qnn_core.js`: exit 0.
 
 The 16-cycle block is a separate regression, not a loosened threshold: the
@@ -513,6 +536,35 @@ controls passing (`RESULT OK`, exit 0).
 In-browser check (fixed core, demo corpus, 40 steps, d32/L2, lr 0.01):
 val 3.7729 → 2.6708, acc 0.203, generation `QMine ittaninyne f an fha al`
 — the same pipeline the shell exposes (`llm train`, `hybrid train/sample`).
+
+### Hybrid embedding: fixed vs trainable circuit
+
+The hybrid token embedding has three modes. `classical` feeds the tanh-projected
+token angles straight through; `quantum` passes them through a fixed 3-qubit,
+2-layer RY/RZ + CNOT ansatz and reads the three qubit-zero marginals; the new
+`quantum-train` mode adds the 12 circuit angles to the parameter set and trains
+them with exact parameter-shift gradients (no autodiff, no finite differences).
+The embedding Jacobian for the encoding angles stays exact, and the circuit
+angles get their own parameter-shift term; finite differences agree to 3e-10.
+Circuit angles are excluded from weight decay so the ansatz is not biased
+toward the identity.
+
+Same corpus/seed/budget (demo corpus, block 24, d32/L1, batch 8, lr 0.01, seed 1):
+
+| budget | classical | quantum (fixed) | quantum-train |
+|---|---:|---:|---:|
+| 40 steps (node) | 2.7112 | 2.8941 | 2.8718 |
+| 120 steps (node) | 2.6197 | 2.8572 | 2.6106 |
+| 30 steps (in-browser) | 2.8100 | 2.8864 | 2.8834 |
+
+Training the circuit narrows the gap and at 120 steps matches the classical
+control, at roughly +32% step cost (38.4 vs 29.0 ms/step at d32 in node). That
+is a small-corpus, one-seed result, not a quantum-advantage claim; the shell
+command prints the same caveat.
+
+`hybrid compare [file] [steps] [dModel] [layers]` runs all three modes on one
+corpus/seed and prints the val-loss ranking, parameter counts and ms/step. In a
+hidden tab the comparison keeps running on throttled timers and says so.
 Zero-token input (`llm train` on an empty file) now prints
 `llm train: corpus must be a non-empty string` and leaves the shell responsive;
 a 7-character corpus still auto-selects block 2 and trains.
@@ -591,17 +643,20 @@ hardware measurements.
 ## Pilot operations
 
 `make check` is the gate: `verify.py` (wasm/model truth table), the fast core
-tests (`test_qnn_core.js`, `test_seed_core.js`, `test_qnn_text.js`), the host
-guard tests (`tests/host/test_proxy_guard.py`) and the browser acceptance suite.
-`make test-e2e` alone runs the suite; `make test-qnn` adds the full QNN training
-pass. The suite needs Node 22+ (`WebSocket`) and `CHROME_BIN` or a
-chromium/chrome on `PATH`, boots a clean profile, serves `site/` on a random
-port, and drives 17 scenarios through the real UI: SHA-256 seed branches, Bell
-0.5/0.5, Grover 96.1%, vault write/kill/read/rotate, reload persistence, legacy
-migration, bundle export/import across a reset, QKD key/send/rotate, scheduler
-RR q=4 metrics, cluster map-reduce verify and frozen completion time, self-heal
-restore, live tasks, the qminsky register machine, the audit viewer's pin and
-verify, and the audit chain. It fails on any `window.__errs` entry.
+tests (`test_qnn_core.js`, `test_seed_core.js`, `test_qnn_text.js`,
+`test_hybrid_core.js`), the host guard tests and the browser acceptance suite.
+`make test-llm` runs the heavy LLM core sweep (full finite-difference pass,
+~3 min) on demand. `make test-e2e` alone runs the suite; `make test-qnn` adds
+the full QNN training pass. The suite needs Node 22+ (`WebSocket`) and
+`CHROME_BIN` or a chromium/chrome on `PATH`, boots a clean profile, serves
+`site/` on a random port, and drives 19 scenarios through the real UI: boot and
+24 app icons, crash isolation, SHA-256 seed branches, Bell 0.5/0.5, Grover
+96.1%, vault write/kill/read/rotate, reload persistence, legacy migration,
+bundle export/import across a reset, QKD key/send/rotate, scheduler RR q=4
+metrics, cluster map-reduce verify and frozen completion time, self-heal
+restore, the hybrid three-way comparison, live tasks, the qminsky register
+machine, the audit viewer's pin and verify, and the audit chain. It fails on
+any `window.__errs` entry.
 
 Vault storage is IndexedDB (`site/qms_store.js`): `kv` holds node state and
 file metadata (name, sizes, IV only — no key or ciphertext copies), `shards`
