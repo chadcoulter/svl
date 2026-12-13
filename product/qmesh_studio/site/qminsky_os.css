@@ -457,7 +457,7 @@ a { color: var(--cyan); }
   z-index: 60;
 }
 .taskbar-apps { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; overflow: hidden; }
-.tb-demos {
+.tb-apps {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -472,7 +472,7 @@ a { color: var(--cyan); }
   font-weight: 650;
   white-space: nowrap;
 }
-.tb-demos:hover { border-color: var(--cyan); background: rgba(22, 48, 60, 0.95); }
+.tb-apps:hover { border-color: var(--cyan); background: rgba(22, 48, 60, 0.95); }
 .task-app {
   display: inline-flex;
   align-items: center;
@@ -633,6 +633,21 @@ a { color: var(--cyan); }
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+.start-cat { grid-column: 1 / -1; margin-top: 4px; }
+.start-cat:first-child { margin-top: 0; }
+.start-cat-h {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 7px 4px 3px;
+  color: var(--dim);
+  font-size: 9.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+.start-cat-h .sc-ico { font-size: 11px; }
+.start-cat-h .sc-count { margin-left: auto; color: rgba(185, 202, 211, 0.55); font-size: 9px; letter-spacing: 0; }
+.start-cat-apps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 5px; }
 .start-foot {
   flex: 0 0 auto;
   display: flex;
@@ -1095,6 +1110,7 @@ a { color: var(--cyan); }
   }
   .start-group { width: auto; flex: 0 0 auto; }
   .start-apps { grid-template-columns: 1fr; }
+  .start-cat-apps { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
   .desktop-icons { width: 92px; left: 10px; }
@@ -1102,9 +1118,6 @@ a { color: var(--cyan); }
   .tb-clock { display: none; }
   .taskbar-qsim { display: none; }
   .window { min-width: 200px; }
-}
-@media (max-width: 420px) {
-  .tb-demos { display: none; }
 }
 /* ---------- browser app ---------- */
 .browser-body a { color: var(--cyan-2); }

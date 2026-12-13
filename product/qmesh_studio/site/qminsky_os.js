@@ -10391,8 +10391,33 @@ const START_GROUPS = [
   { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
   { id: 'network', label: 'Network', icon: '📡', appIds: ['ssh', 'nmap', 'vnc'] },
   { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'sandbox', 'snake'] },
-  { id: 'all', label: 'All apps', icon: '▤', appIds: [] },
+  { id: 'all', label: 'Apps', icon: '▤', appIds: [] },
 ];
+
+/* Launcher curation: higher value floats to the front inside its category.
+   This is menu priority, unrelated to process priority; ties keep catalog order. */
+const LAUNCHER_VALUE = {
+  // Demos: flagship labs first.
+  chaos: 10, 'vault-cluster': 10, qkd: 10, 'qkdlink': 9, grover: 9,
+  snapshot: 9, scheduler: 8, selfheal: 8, collab: 7, cluster: 4, raft: 4,
+  // Quantum: workhorse and core platform first.
+  retro: 10, vault: 10, audit: 10, circuits: 10, mission: 9, qminsky: 9,
+  nebula: 6, qnn: 6, seed: 3,
+  // Network: scanning/remote access ahead of the rest.
+  nmap: 8, ssh: 7, vnc: 6,
+  // System: daily drivers first.
+  browser: 10, filemanager: 9, terminal: 8, 'browser-svl': 7, editor: 7,
+  calculator: 6, sysinfo: 6, sandbox: 6, 'browser-svl-static': 4, snake: 3,
+  // Installed/utilities.
+  qmany: 5, job: 3, trainer: 3,
+};
+
+const launcherValue = (app) => LAUNCHER_VALUE[app.name] || 0;
+const appsByValue = (apps) => apps.slice().sort((a, b) => launcherValue(b) - launcherValue(a));
+const appButton = (d) => `<button class="start-app" data-app="${d.name}" type="button">
+  <span class="sa-ico">${d.icon}</span>
+  <span class="sa-t"><span class="sa-n">${esc(d.label)}</span><span class="sa-d">${esc(d.desc || '')}</span></span>
+</button>`;
 
 function desktopGroups() {
   const seen = new Set();
@@ -10682,13 +10707,23 @@ function buildStartMenu() {
   const crumbEl = $('#startCrumb');
   if (!groupsEl || !appsEl) return;
   let activeGroupId = 'demos';
-  const groupById = (id) => START_GROUPS.find((g) => g.id === id) || START_GROUPS[0];
+  const categoryGroups = () => START_GROUPS.filter((g) => g.id !== 'all');
+  const menuGroups = () => [
+    ...categoryGroups(),
+    { id: 'installed', label: 'Installed', icon: '▣' },
+    START_GROUPS.find((g) => g.id === 'all'),
+  ];
+  const covered = (name) => categoryGroups().some((g) => g.appIds.includes(name));
+  const installedApps = () => Array.from(appRegistry.values()).filter((a) => !covered(a.name));
+  const groupById = (id) => menuGroups().find((g) => g.id === id) || menuGroups()[0];
   const appsForGroup = (g) => g.id === 'all'
     ? Array.from(appRegistry.values())
-    : g.appIds.map((n) => appRegistry.get(n)).filter(Boolean);
+    : g.id === 'installed'
+      ? installedApps()
+      : g.appIds.map((n) => appRegistry.get(n)).filter(Boolean);
 
   const renderGroups = () => {
-    groupsEl.innerHTML = START_GROUPS.map((g) =>
+    groupsEl.innerHTML = menuGroups().map((g) =>
       `<button class="start-group${g.id === activeGroupId ? ' active' : ''}" type="button" data-start-group="${g.id}" aria-pressed="${g.id === activeGroupId}">
         <span class="sg-ico">${g.icon}</span><span>${esc(g.label)}</span>
       </button>`
@@ -10698,11 +10733,19 @@ function buildStartMenu() {
   const renderApps = () => {
     const g = groupById(activeGroupId);
     if (crumbEl) crumbEl.textContent = g.label;
-    const apps = appsForGroup(g);
-    appsEl.innerHTML = apps.map((d) => `<button class="start-app" data-app="${d.name}" type="button">
-      <span class="sa-ico">${d.icon}</span>
-      <span class="sa-t"><span class="sa-n">${esc(d.label)}</span><span class="sa-d">${esc(d.desc || '')}</span></span>
-    </button>`).join('');
+    if (g.id === 'all') {
+      const sections = [...categoryGroups(), { id: 'installed', label: 'Installed', icon: '▣' }];
+      appsEl.innerHTML = sections.map((cg) => {
+        const apps = appsByValue(appsForGroup(cg));
+        if (!apps.length) return '';
+        return `<div class="start-cat" data-cat="${cg.id}">
+          <div class="start-cat-h"><span class="sc-ico">${cg.icon}</span><span>${esc(cg.label)}</span><span class="sc-count">${apps.length}</span></div>
+          <div class="start-cat-apps">${apps.map(appButton).join('')}</div>
+        </div>`;
+      }).join('');
+      return;
+    }
+    appsEl.innerHTML = appsByValue(appsForGroup(g)).map(appButton).join('');
   };
 
   groupsEl.addEventListener('click', (e) => {
@@ -10779,14 +10822,19 @@ function wireChrome() {
   }
   const qsimBtn = $('#qsimBtn');
   if (qsimBtn) qsimBtn.addEventListener('click', () => { if (startMenu) startMenu.hidden = true; launch('qminsky'); });
-  const demosBtn = $('#demosBtn');
-  if (demosBtn) demosBtn.addEventListener('click', () => {
-    if (!startMenu || startMenu.hidden) {
-      if (startBtn) startBtn.click();
-    }
-    const demosGroup = document.querySelector('[data-start-group="demos"]');
-    if (demosGroup && startMenu && !startMenu.hidden) demosGroup.click();
-  });
+  const appsBtn = $('#appsBtn');
+  if (appsBtn) {
+    // Keep the menu open while the Apps button is pressed; it re-opens and
+    // switches to the grouped Apps view on click instead of closing first.
+    appsBtn.addEventListener('pointerdown', (e) => e.stopPropagation());
+    appsBtn.addEventListener('click', () => {
+      if (!startMenu || startMenu.hidden) {
+        if (startBtn) startBtn.click();
+      }
+      const allGroup = document.querySelector('[data-start-group="all"]');
+      if (allGroup && startMenu && !startMenu.hidden) allGroup.click();
+    });
+  }
   const taskBtn = $('#taskBtn');
   if (taskBtn) taskBtn.addEventListener('click', () => { if (startMenu) startMenu.hidden = true; launch('sysinfo'); });
   const resetBtn = $('#resetOsBtn');

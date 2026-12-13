@@ -347,6 +347,78 @@ async function main() {
       assert(errs.length === 0, 'boot errors: ' + JSON.stringify(errs));
     });
 
+    await scenario('Apps button opens value-ordered category groups', async () => {
+      const res = await cdp.evaluate(`(() => {
+        const btn = document.getElementById('appsBtn');
+        if (!btn) return {err: 'no #appsBtn'};
+        btn.click();
+        const menu = document.getElementById('startMenu');
+        const active = document.querySelector('[data-start-group].active');
+        const cat = (id) => document.querySelector('.start-cat[data-cat="' + id + '"]');
+        const firstApps = (id) => Array.from((cat(id) || {}).querySelectorAll('.start-app') || []).slice(0, 6).map((b) => b.dataset.app);
+        return {
+          btn: btn.textContent.trim(),
+          menuHidden: menu.hidden,
+          active: active ? active.dataset.startGroup : null,
+          crumb: document.getElementById('startCrumb').textContent,
+          groups: Array.from(document.querySelectorAll('[data-start-group]')).map((b) => b.dataset.startGroup),
+          counts: {
+            demos: cat('demos') ? cat('demos').querySelectorAll('.start-app').length : -1,
+            quantum: cat('quantum') ? cat('quantum').querySelectorAll('.start-app').length : -1,
+            network: cat('network') ? cat('network').querySelectorAll('.start-app').length : -1,
+            system: cat('system') ? cat('system').querySelectorAll('.start-app').length : -1,
+            installed: cat('installed') ? cat('installed').querySelectorAll('.start-app').length : -1,
+          },
+          first: {
+            demos: firstApps('demos').slice(0, 3),
+            quantum: firstApps('quantum').slice(0, 4),
+            network: firstApps('network'),
+            system: firstApps('system'),
+            installed: firstApps('installed'),
+          },
+          total: document.querySelectorAll('#startApps .start-app').length,
+          registry: appRegistry.size,
+        };
+      })()`);
+      assert(!res.err, res.err);
+      assert(res.btn === '▤ Apps', 'Apps button label: ' + JSON.stringify(res.btn));
+      assert(res.menuHidden === false, 'Apps button did not open the menu');
+      assert(res.active === 'all', 'Apps view should be active, got ' + res.active);
+      assert(res.crumb === 'Apps', 'crumb: ' + res.crumb);
+      assert(res.groups.includes('demos') && res.groups.includes('installed') && res.groups.includes('all'),
+        'sidebar groups: ' + JSON.stringify(res.groups));
+      assert(res.first.demos[0] === 'chaos' && res.first.demos[1] === 'vault-cluster' && res.first.demos[2] === 'qkd',
+        'Demos order: ' + JSON.stringify(res.first.demos));
+      assert(res.first.quantum[0] === 'retro' && res.first.quantum[1] === 'vault' && res.first.quantum[2] === 'audit',
+        'Quantum order: ' + JSON.stringify(res.first.quantum));
+      assert(res.first.network[0] === 'nmap' && res.first.network[1] === 'ssh' && res.first.network[2] === 'vnc',
+        'Network order: ' + JSON.stringify(res.first.network));
+      assert(res.first.system[0] === 'browser' && res.first.system[1] === 'filemanager' && res.first.system[2] === 'terminal',
+        'System order: ' + JSON.stringify(res.first.system));
+      assert(res.first.installed[0] === 'qmany', 'Installed order: ' + JSON.stringify(res.first.installed));
+      assert(res.total === res.registry, 'Apps view count ' + res.total + ' != registry ' + res.registry);
+      assert(res.counts.demos === 11 && res.counts.quantum === 9 && res.counts.network === 3 && res.counts.system === 10,
+        'category counts: ' + JSON.stringify(res.counts));
+
+      const sys = await cdp.evaluate(`(() => {
+        document.querySelector('[data-start-group="system"]').click();
+        const order = Array.from(document.querySelectorAll('#startApps .start-app')).slice(0, 5).map((b) => b.dataset.app);
+        return {active: document.querySelector('[data-start-group].active').dataset.startGroup,
+          crumb: document.getElementById('startCrumb').textContent, order};
+      })()`);
+      assert(sys.active === 'system' && sys.crumb === 'System', 'System category selection: ' + JSON.stringify(sys));
+      assert(sys.order[0] === 'browser' && sys.order[1] === 'filemanager' && sys.order[2] === 'terminal'
+        && sys.order[3] === 'browser-svl' && sys.order[4] === 'editor',
+        'System sorted order: ' + JSON.stringify(sys.order));
+
+      const back = await cdp.evaluate(`(() => {
+        document.querySelector('[data-start-group="all"]').click();
+        return {active: document.querySelector('[data-start-group].active').dataset.startGroup,
+          crumb: document.getElementById('startCrumb').textContent, cats: document.querySelectorAll('.start-cat').length};
+      })()`);
+      assert(back.active === 'all' && back.crumb === 'Apps' && back.cats === 5, 'return to Apps: ' + JSON.stringify(back));
+    });
+
     await scenario('a crashing app is isolated to its window', async () => {
       await closeAllWindows();
       const res = await cdp.evaluate(`(() => {
