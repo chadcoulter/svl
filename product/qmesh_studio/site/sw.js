@@ -4,13 +4,14 @@
  * changes. The installer purges older caches, and clients.claim() makes the
  * new worker take over without a second tab being open.
  */
-const CACHE = 'qminsky-os-v340';
+const CACHE = 'qminsky-os-v350';
 
 const CORE = [
   './qminsky_os.html',
   './qminsky_os.css?v=10',
   './mission.css',
   './labs.css',
+  './retro_app.css?v=2',
   './cluster_app.css',
   './cluster_app.js?v=4',
   './raft_app.css',
@@ -21,7 +22,7 @@ const CORE = [
   './field_core.js?v=8',
   './nebula_app.js?v=10',
   './desktop3d.js?v=4',
-  './retro_app.js?v=2',
+  './retro_app.js?v=12',
   './audit_app.js?v=7',
   './sandbox_app.js?v=3',
   './qnn_core.js?v=5',

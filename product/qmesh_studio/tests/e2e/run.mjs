@@ -740,6 +740,22 @@ async function main() {
       const t = await cdp.evaluate(`(document.querySelector('.retro-app') || {}).innerText || ''`);
       assert(/qdozer 2\.1\.0/.test(t), 'retro header missing');
       assert(/Solve/.test(t), 'retro controls missing');
+      const state = await cdp.evaluate(`((document.querySelector('[data-state]') || {}).textContent || '')`);
+      if (/^ready/.test(state)) {
+        // Live path: solve aspirin and require a rendered route with steps.
+        await cdp.evaluate(`(() => {
+          const i = document.querySelector('[data-smiles]');
+          i.value = 'CC(=O)Oc1ccccc1C(=O)O';
+          i.dispatchEvent(new Event('input', { bubbles: true }));
+          document.querySelector('[data-solve]').click();
+          return true;
+        })()`);
+        await waitFor(cdp, `/route found/.test((document.querySelector('[data-route-state]') || {}).textContent || '')`, 25000, 'retro route');
+        const steps = await cdp.evaluate(`document.querySelectorAll('.retro-step-rule').length`);
+        assert(steps > 0, 'retro route rendered no steps');
+      } else {
+        assert(/offline/.test(state), 'retro neither ready nor offline: ' + state);
+      }
     });
 
     if (WITH_QNN) {
