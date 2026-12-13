@@ -2018,7 +2018,7 @@ function endsWithBackground(s) {
 
 const ASYNC_MARKERS = ['__qnnAsync', '__llmAsync', '__hybridAsync', '__pyAsync', '__gitAsync',
   '__sleepAsync', '__fgAsync', '__pipeAsync', '__hashAsync', '__diffAsync', '__timeAsync',
-  '__tpAsync'];
+  '__tpAsync', '__attestAsync'];
 
 function isAsyncMarker(o) {
   return !!o && typeof o === 'object' && ASYNC_MARKERS.some((k) => o[k]);
@@ -2454,6 +2454,7 @@ const HELP = {
   cd: 'change directory: cd <path>',
   pwd: 'print working directory',
   audit: 'audit ledger: audit | audit verify | audit verify-pinned | audit pin | audit bind <path> | audit drill <kind> | audit export | audit clear confirm',
+  attest: 'download a signed, offline-verifiable session proof (.qmp): attest',
   circuit: 'circuit grover [n] [target] [shots] · or open Circuit Studio',
   cat: 'print a file: cat <path>',
   echo: 'write text: echo <text> > <path>  (>> appends)',
@@ -5102,6 +5103,13 @@ Object.assign(OS.commands, {
     return [];
   },
   audit: (tokens, sh) => qmsAuditCommand(tokens, sh),
+  attest: (tokens, sh) => {
+    if (typeof window.QMSAttest === 'undefined') return [L('attest: attest_core.js failed to load (reload the OS)', 'err')];
+    const done = window.QMSAttest.run(sh).catch((e) => {
+      sh.printLine(`attest: ${e && e.message ? e.message : e}`, 'err');
+    });
+    return { __attestAsync: true, done };
+  },
   circuit: (tokens) => qmsCircuitCommand(tokens),
   mission: (tokens) => {
     launch('mission', { clean: !tokens.includes('keep') });

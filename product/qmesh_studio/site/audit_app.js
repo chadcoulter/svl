@@ -107,6 +107,13 @@
             '</div>' +
 
             '<div class="audit-panel">' +
+              '<div class="panel-title">Session proof <span class="app-hint">host-signed · verifies offline</span></div>' +
+              '<div class="app-hint">Wraps the whole ledger and the SHA-256 of every served asset into one .qmp file. The host signs it with a key that lives outside this page, so the page cannot mint a proof by itself. Check it anywhere with <span class="audit-mono">tools/verify_session.py</span>.</div>' +
+              '<div class="row"><button class="btn primary" data-act="proof">Create proof + download</button></div>' +
+              '<div class="audit-result" data-proof-result>No proof yet.</div>' +
+            '</div>' +
+
+            '<div class="audit-panel">' +
               '<div class="panel-title">Anchor / tail truncation</div>' +
               '<div class="app-hint">A log alone cannot detect a trimmed tail. Pin the current count/head to <span class="audit-mono">/tmp/audit_head.json</span>, then “Verify pinned” fails if the log is shortened or the head changes. “Pin host” also writes the head to the host-side /anchors log, which survives the browser profile; “Verify host” checks against it.</div>' +
               '<div class="audit-mono" data-anchor>No pin.</div>' +
@@ -124,6 +131,7 @@
           bindings: body.querySelector('[data-bindings]'),
           drill: body.querySelector('[data-drill]'),
           drillResult: body.querySelector('[data-drill-result]'),
+          proofResult: body.querySelector('[data-proof-result]'),
           anchor: body.querySelector('[data-anchor]')
         };
 
@@ -158,6 +166,7 @@
         if (act === 'pin-host') { this.pinHost(); return; }
         if (act === 'verify-host') { this.verifyHostPin(); return; }
         if (act === 'export') { this.exportLog(); return; }
+        if (act === 'proof') { this.makeProof(); return; }
         if (act === 'clear') { this.clearLog(); return; }
         if (act === 'drill') { this.runDrill(); return; }
       },
@@ -432,6 +441,27 @@
         } catch (e) { /* ignore download restrictions; the /tmp copy is still written */ }
         this.setBanner('Exported ' + (window.QMSAudit.status().count) + ' receipts to /tmp/audit_export.json and started a download.', 'ok');
         this.render();
+      },
+
+      makeProof: function () {
+        var self = this;
+        if (!window.QMSAttest) { this.setBanner('QMSAttest is not loaded (reload the OS).', 'bad'); return; }
+        if (this.el.proofResult) this.el.proofResult.textContent = 'Building proof…';
+        this.setBanner('Requesting a host witness signature…', 'warn');
+        var lines = [];
+        var shim = { printLine: function (t) { lines.push(String(t)); } };
+        window.QMSAttest.run(shim).then(function (r) {
+          if (self.el.proofResult) {
+            self.el.proofResult.textContent = r.name + ' · witness seq ' + r.witnessSeq +
+              ' · sha256 ' + String(r.sha).slice(0, 24) + '…\n' + lines.join('\n');
+          }
+          self.setBanner('Proof downloaded: <b>' + esc(r.name) + '</b>. Verify it offline with tools/verify_session.py.', 'ok');
+          self.render();
+        }).catch(function (e) {
+          var msg = e && e.message ? e.message : String(e);
+          if (self.el.proofResult) self.el.proofResult.textContent = 'Proof failed: ' + msg;
+          self.setBanner('Proof failed: ' + esc(msg), 'bad');
+        });
       }
     };
 

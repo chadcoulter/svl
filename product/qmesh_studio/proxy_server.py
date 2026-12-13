@@ -65,9 +65,65 @@ import socket
 PROXY_TOKEN = ""            # set from --token / QMS_PROXY_TOKEN
 ALLOW_PRIVATE = False       # set from --allow-private / QMS_ALLOW_PRIVATE
 PROTECTED_PATHS = ("/proxy", "/img", "/scan", "/api/hop", "/anchors",
-                   "/collab/stream", "/collab/publish")
+                   "/collab/stream", "/collab/publish", "/attest")
 ANCHOR_FILE = os.environ.get("QMS_ANCHOR_FILE", os.path.expanduser("~/.qms/anchors.jsonl"))
 MAX_ANCHOR_BYTES = 8192
+
+# ---- session proof: witness signatures + asset manifest ---------------------
+# /attest signs a browser-side audit head with an Ed25519 key that lives on the
+# host, outside the page, and appends the signed statement to an append-only,
+# prev-hash-chained log.  /manifest hashes what this server actually serves, so
+# a downloaded proof can pin the exact code that produced the receipts.
+WITNESS_KEY = Path(os.environ.get("QMS_WITNESS_KEY", os.path.expanduser("~/.qms/witness_ed25519.pem")))
+WITNESS_LOG = Path(os.environ.get("QMS_WITNESS_LOG", os.path.expanduser("~/.qms/attest.jsonl")))
+WITNESS_GENESIS = "0" * 64
+MANIFEST_EXTS = (".html", ".js", ".css", ".wasm", ".json", ".png", ".svg")
+MAX_ATTEST_BYTES = 16384
+HEX64 = re.compile(r"[0-9a-f]{64}")
+STATEMENT_KEYS = {"format", "site", "created", "audit_count", "audit_head",
+              "receipts_digest", "artifacts_digest"}
+
+
+def _canonical(v) -> str:
+    """Mirror of QMSAudit.canonical(): sorted keys, compact, raw UTF-8."""
+    if v is None:
+        return "null"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if isinstance(v, (int, float)):
+        return json.dumps(v)
+    if isinstance(v, str):
+        return json.dumps(v, ensure_ascii=False)
+    if isinstance(v, (list, tuple)):
+        return "[" + ",".join(_canonical(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _canonical(v[k])
+                              for k in sorted(v)) + "}"
+    raise TypeError(f"not canonical-json: {type(v).__name__}")
+
+
+def _statement_error(stmt) -> str | None:
+    if not isinstance(stmt, dict):
+        return "statement must be an object"
+    extra = set(stmt) - STATEMENT_KEYS
+    if extra:
+        return f"unexpected statement keys: {sorted(extra)}"
+    if stmt.get("format") != "QMS-ATTEST/1":
+        return "statement format must be QMS-ATTEST/1"
+    if not isinstance(stmt.get("site"), str) or not 1 <= len(stmt["site"]) <= 512:
+        return "statement site must be a short string"
+    if not isinstance(stmt.get("created"), str) or not 1 <= len(stmt["created"]) <= 64:
+        return "statement created must be an ISO string"
+    n = stmt.get("audit_count")
+    if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= 10**9:
+        return "statement audit_count must be a non-negative integer"
+    for k in ("audit_head", "receipts_digest", "artifacts_digest"):
+        v = stmt.get(k)
+        if not isinstance(v, str) or not HEX64.fullmatch(v):
+            return f"statement {k} must be 64 lowercase hex characters"
+    return None
 TOKENS = {}                 # token -> label, loaded from --tokens-file
 
 # ---- pilot identity: accounts, quotas, usage -------------------------------
@@ -918,7 +974,7 @@ class ProxyHandler(SimpleHTTPRequestHandler):
                 return False
         limits = {"/proxy": (120, 10.0), "/img": (120, 10.0),
                   "/api/hop": (240, 10.0), "/scan": (6, 60.0),
-                  "/anchors": (10, 60.0),
+                  "/anchors": (10, 60.0), "/attest": (10, 60.0),
                   "/collab/publish": (900, 60.0), "/collab/stream": (30, 60.0)}
         limit, window = limits.get(endpoint, (60, 10.0))
         if not RATE.allow(self._client_key() + endpoint, limit, window):
@@ -1232,6 +1288,12 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         if path == "/anchors":
             self._anchor_get()
             return
+        if path == "/manifest":
+            self._manifest_get()
+            return
+        if path == "/attest":
+            self._attest_get()
+            return
         if path == "/collab/stream":
             self._collab_stream()
             return
@@ -1257,6 +1319,9 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             return
         if path == "/anchors":
             self._anchor_post()
+            return
+        if path == "/attest":
+            self._attest_post()
             return
         if path == "/collab/publish":
             self._collab_post()
@@ -1596,6 +1661,140 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             return
         print(f"anchor stored: count {rec['count']} head {rec['head'][:16]}… by {rec['by']}", flush=True)
         self._json(200, json.dumps({"ok": True, "anchor": rec, "path": ANCHOR_FILE}).encode())
+
+    # ---- session proof ------------------------------------------------------
+    # _canonical must stay byte-identical to QMSAudit.canonical() in
+    # site/audit_core.js: sorted keys, no whitespace, raw UTF-8.  The browser
+    # hashes with it and the standalone verifier re-derives every digest with
+    # the same rule, so any change here is a proof-format break.
+    def _manifest_entries(self) -> list[dict]:
+        out = []
+        for dirpath, dirnames, filenames in os.walk(SITE):
+            dirnames[:] = sorted(d for d in dirnames if d not in (".git", "node_modules", "__pycache__"))
+            for fn in filenames:
+                if not fn.lower().endswith(MANIFEST_EXTS):
+                    continue
+                p = Path(dirpath) / fn
+                try:
+                    blob = p.read_bytes()
+                except OSError:
+                    continue
+                out.append({
+                    "path": "/" + str(p.relative_to(SITE)).replace(os.sep, "/"),
+                    "bytes": len(blob),
+                    "sha256": hashlib.sha256(blob).hexdigest(),
+                })
+        out.sort(key=lambda e: e["path"])
+        return out
+
+    def _manifest_get(self) -> None:
+        entries = self._manifest_entries()
+        root = hashlib.sha256(_canonical(entries).encode()).hexdigest()
+        self._json(200, json.dumps({
+            "ok": True, "format": "QMS-MANIFEST/1", "count": len(entries),
+            "root": root, "files": entries,
+        }, ensure_ascii=False, separators=(",", ":")).encode())
+
+    def _witness(self):
+        """Load or create the host witness key; returns (priv, raw_b64, pem, fp)."""
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        WITNESS_KEY.parent.mkdir(parents=True, exist_ok=True)
+        if WITNESS_KEY.exists():
+            priv = serialization.load_pem_private_key(WITNESS_KEY.read_bytes(), password=None)
+        else:
+            priv = Ed25519PrivateKey.generate()
+            pem = priv.private_bytes(serialization.Encoding.PEM,
+                                     serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption())
+            tmp = WITNESS_KEY.with_name(WITNESS_KEY.name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(pem)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, WITNESS_KEY)
+        pub = priv.public_key()
+        raw = pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        pem_pub = priv.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+        return priv, base64.b64encode(raw).decode(), pem_pub, hashlib.sha256(raw).hexdigest()[:16]
+
+    def _attest_tail(self) -> tuple[int, str]:
+        """Next sequence number and prev hash (sha256 of the previous raw line)."""
+        prev, seq = WITNESS_GENESIS, 1
+        if WITNESS_LOG.exists():
+            lines = [ln for ln in WITNESS_LOG.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            if lines:
+                last = json.loads(lines[-1])
+                if not isinstance(last.get("seq"), int):
+                    raise ValueError("witness log tail has no seq")
+                seq = last["seq"] + 1
+                prev = hashlib.sha256(lines[-1].encode()).hexdigest()
+        return seq, prev
+
+    def _attest_post(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_ATTEST_BYTES:
+            self._fail(413, "attest body too large")
+            return
+        try:
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except Exception:  # noqa: BLE001
+            self._fail(400, "bad attest json")
+            return
+        stmt = req.get("statement")
+        bad = _statement_error(stmt)
+        if bad:
+            self._fail(400, bad)
+            return
+        try:
+            priv, pub_b64, pub_pem, fp = self._witness()
+            seq, prev = self._attest_tail()
+        except ImportError:
+            self._fail(503, "witness unavailable: pip install cryptography")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._fail(500, f"witness unavailable: {exc}")
+            return
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        payload = {"alg": "ed25519", "at": at, "prev": prev, "seq": seq, "statement": stmt}
+        sig = base64.b64encode(priv.sign(_canonical(payload).encode())).decode()
+        rec = {"alg": "ed25519", "at": at, "prev": prev, "seq": seq,
+               "statement": stmt, "pub": pub_b64, "sig": sig}
+        try:
+            with open(WITNESS_LOG, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except Exception as exc:  # noqa: BLE001
+            self._fail(500, f"witness write failed: {exc}")
+            return
+        print(f"attest: seq {seq} count {stmt['audit_count']} head {stmt['audit_head'][:12]}… key {fp}", flush=True)
+        witness = dict(rec)
+        witness["pubkey"] = pub_b64
+        witness["pubkey_pem"] = pub_pem
+        witness["key_fp"] = fp
+        witness["log"] = str(WITNESS_LOG)
+        self._json(200, json.dumps({"ok": True, "witness": witness}, ensure_ascii=False).encode())
+
+    def _attest_get(self) -> None:
+        rec = None
+        try:
+            if WITNESS_LOG.exists():
+                lines = [ln for ln in WITNESS_LOG.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if lines:
+                    rec = json.loads(lines[-1])
+            _, pub_b64, _, fp = self._witness()
+        except ImportError:
+            self._fail(503, "witness unavailable: pip install cryptography")
+            return
+        except Exception as exc:  # noqa: BLE001
+            self._fail(500, f"witness read failed: {exc}")
+            return
+        self._json(200, json.dumps({"ok": True, "exists": rec is not None, "last": rec,
+                                    "key_fp": fp, "log": str(WITNESS_LOG)}).encode())
 
     def _fail(self, code: int, msg: str) -> None:
         data = (msg + "\n").encode()

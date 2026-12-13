@@ -191,7 +191,10 @@ studio and shares no code with it.
 - `proxy_server.py` — host-side server for the OS: static files plus
   `/proxy?url=<http(s) url>`, which does DNS/TCP/TLS and the upstream GET and
   returns the raw upstream response bytes. `make serve` runs it; the browser
-  page calls it same-origin, so no CORS.
+  page calls it same-origin, so no CORS. It also serves `/manifest` (SHA-256 of
+  everything it will serve) and `/attest` (Ed25519 witness signature over a
+  ledger+asset statement, appended to `~/.qms/attest.jsonl`), which together
+  back the `attest` session proof.
 
 ### Browser tabs (`site/qminsky_os.html`)
 
@@ -213,6 +216,36 @@ keeping separate navigation stacks.
 Workspace persistence saves the browser window and its active tab; a reload
 restores that window with the active tab. Other tabs and their histories are
 not restored yet (follow-up).
+
+### Session proofs (`attest`)
+
+`attest` — or the Audit app's "Create proof + download" button — produces one
+`.qmp` file that binds the entire audit ledger and the SHA-256 of every asset
+the host served, and has the **host** sign that binding with an Ed25519 witness
+key kept outside the page (`~/.qms/witness_ed25519.pem`):
+
+```bash
+attest      # downloads qminsky-session-<receipts>-<head8>.qmp (~30-40 KB)
+```
+
+Verify it anywhere with the standalone verifier, which imports no QMinSky code:
+
+```bash
+python3 tools/verify_session.py session.qmp \
+    --site http://127.0.0.1:8000 --anchor-log ~/.qms/attest.jsonl
+```
+
+The verifier re-links every receipt, re-derives both digests, checks the
+signature over the re-derived statement (so an edited receipt, dropped tail,
+replayed entry, swapped asset or changed site fails the signature itself),
+optionally compares the attested asset set with the live `/manifest`, and
+optionally checks the host witness log, which is signed and hash-chained with
+`prev`. Exit code is 0 only on `result: PROVEN`. Regression suite:
+`python3 tests/host/test_session_proof.py` (9 checks incl. every tamper class).
+
+The proof covers receipts 1..N at signing time; the `attest.created` receipt is
+N+1. It states what this browser ledger and the served code were at signing
+time — it is not a trusted timestamp authority and not a hardware attestation.
 
 ### pip and installed programs
 
@@ -812,6 +845,8 @@ claims timing or energy measurements on real hardware.
   identity, index/angle ranges, and a negative control.
 - `site/index.html`, `site/styles.css`, `site/app.js` — the studio.
 - `site/qmesh_studio.wasm`, `site/presets.json` — generated artifacts.
+- `site/attest_core.js` — builds the signed session-proof bundle in the page;
+  `tools/verify_session.py` — the standalone verifier (no project imports).
 
 ## Limits
 
