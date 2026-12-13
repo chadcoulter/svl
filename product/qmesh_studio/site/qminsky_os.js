@@ -2484,7 +2484,7 @@ const HELP = {
   qsim: 'scheduler: qsim | qsim many on|off | qsim many encoded on|off | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
-  qec: 'encoded control qubit: qec [shots] shows the repetition-code error curve · qec fault injects faults',
+  qec: 'encoded control qubit: qec [shots] · qec phase (Z-noise control) · qec shor [shots] ([[9,1,3]]) · qec fault',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -3083,6 +3083,32 @@ Object.assign(OS.commands, {
     if (typeof QGates === 'undefined') return [L('qec: qm_gates.js failed to load', 'err')];
     const sub = (tokens[1] || '').toLowerCase();
     const done = (async () => {
+      if (sub === 'shor' || sub === 'phase') {
+        const shots = Math.max(100, Math.min(20000, parseInt(tokens[2] || '4000', 10) || 4000));
+        if (sub === 'shor') {
+          sh.printLine(`Shor [[9,1,3]] · Pauli-frame Monte Carlo · ${shots} shots per point`, 'dim');
+          const exact = { 0.001: 0.000031, 0.01: 0.002963, 0.05: 0.061844 };
+          for (const p of [0.001, 0.01, 0.05]) {
+            const r = QGates.qecShorPoint(p, shots, (Date.now() ^ (p * 1e7)) | 0);
+            const want = exact[p];
+            const z = Math.abs(r.rate - want) / Math.max(r.sigma, Math.sqrt(want * (1 - want) / shots));
+            sh.printLine(`  p ${p.toFixed(3)}  logical ${(r.rate * 100).toFixed(4)}%  exact ${(want * 100).toFixed(4)}%  σ ${(r.sigma * 100).toFixed(4)}%  |z| ${z.toFixed(1)}`,
+              z < 4 ? 'ok' : 'warn');
+            await new Promise((r2) => setTimeout(r2, 16));
+          }
+          sh.printLine('  exact = enumeration over all 4^9 Pauli patterns (examples/qec_shor_harness.py)', 'dim');
+        } else {
+          sh.printLine(`repetition code under Z noise · ${shots} shots per point (negative control)`, 'dim');
+          for (const p of [0.01, 0.05, 0.10]) {
+            const r = QGates.qecPhasePoint(p, shots, (Date.now() ^ (p * 1e8)) | 0);
+            const want = 3 * p * (1 - p) * (1 - p) + p * p * p;
+            sh.printLine(`  p ${p.toFixed(2)}  logical ${(r.rate * 100).toFixed(3)}%  theory ${(want * 100).toFixed(3)}%`,
+              Math.abs(r.rate - want) < 4 * Math.sqrt(want * (1 - want) / shots) ? 'ok' : 'warn');
+          }
+          sh.printLine('  phase errors are invisible to the bit-flip code: this is why the Shor code exists', 'dim');
+        }
+        return;
+      }
       if (sub === 'fault') {
         const r = QGates.qecFault((Date.now() ^ 0x2545f491) | 0);
         const f = (x) => `syndrome ${x.syn.toString(2).padStart(2, '0')} · correction ${x.corr >= 0 ? 'q' + x.corr : 'none'} · logical ${x.out ? 'ERROR' : 'ok'}`;

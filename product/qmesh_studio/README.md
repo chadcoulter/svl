@@ -408,7 +408,15 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   bit-flip channel, matching to 2.2e-16 at p=0.01/0.05/0.20. The scheduler
   passes the reduced 2x2 density matrix of qubit 0 (not a pure slice), and at
   p=0 the encoded marginal equals the raw marginal exactly (0.205729 both);
-  at p=0.05 it maps 0.1971 -> 0.2015 (=0.99275*0.1971+0.00725*0.8029).
+  at p=0.05 it maps 0.1971 -> 0.2015 (=0.99275*0.1971+0.00725*0.8029). Phase errors are handled by a Shor
+  [[9,1,3]] decoder (`qec shor [shots]`): 6 Z-type and 2 X-type generators,
+  a weight-1 syndrome lookup and a GF(2) stabilizer-membership test on the
+  residual, sampled as a Pauli-frame Monte Carlo. Measured vs exact
+  enumeration (4^9 patterns): p=0.001 0.0000% vs 0.0031%, p=0.01 0.350% vs
+  0.296%, p=0.05 5.675% vs 6.184% (|z| 0.4/0.6/1.3); the 28-check oracle is
+  examples/qec_shor_harness.py (`make verify-shor`). `qec phase` shows the
+  bit-flip code failing under Z noise (24.6% vs theory 24.4% at p=0.1),
+  which is exactly what the Shor code fixes.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

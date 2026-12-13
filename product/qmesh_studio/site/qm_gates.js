@@ -476,6 +476,128 @@
     return { bit: u < p1 ? 1 : 0, p1, rho: out };
   }
 
+
+  // ------------------------------------------------------ Shor [[9,1,3]]
+  // Pauli-frame Monte Carlo: sample an error, compute the 8-bit syndrome
+  // (6 Z-type generators detect X errors, 2 X-type detect Z), look up the
+  // weight-1 correction, and test whether the residual lies in the
+  // stabilizer group (GF(2) span).  A residual outside the span is a logical
+  // failure.  This is the standard decoder model, no amplitudes involved.
+  const SHOR_Q = 9;
+  const SHOR_ZGENS = [0b000000011, 0b000000110, 0b000011000, 0b000110000, 0b011000000, 0b110000000];
+  const SHOR_XGENS = [0b000111111, 0b111111000];
+
+  function shorSyndrome(xm, zm) {
+    let s = 0;
+    for (let i = 0; i < 6; i++) if (parity(xm & SHOR_ZGENS[i])) s |= 1 << i;
+    for (let i = 0; i < 2; i++) if (parity(zm & SHOR_XGENS[i])) s |= 1 << (6 + i);
+    return s;
+  }
+
+  function parity(v) {
+    v ^= v >> 16; v ^= v >> 8; v ^= v >> 4; v ^= v >> 2; v ^= v >> 1;
+    return v & 1;
+  }
+
+  function shorTable() {
+    if (shorTable.cache) return shorTable.cache;
+    const t = new Map();
+    t.set(0, 0);
+    for (let i = 0; i < SHOR_Q; i++) {
+      // Y first so it owns its syndrome, then X and Z
+      for (const [xm, zm] of [[1 << i, 1 << i], [1 << i, 0], [0, 1 << i]]) {
+        const key = shorSyndrome(xm, zm);
+        if (!t.has(key)) t.set(key, xm | (zm << SHOR_Q));
+      }
+    }
+    shorTable.cache = t;
+    return t;
+  }
+
+  function shorBasis() {
+    if (shorBasis.cache) return shorBasis.cache;
+    const gens = [];
+    for (const g of SHOR_ZGENS) gens.push(g << SHOR_Q);   // zm high bits
+    for (const g of SHOR_XGENS) gens.push(g);             // xm low bits
+    const rows = [];
+    for (let g of gens) {
+      for (const r of rows) {
+        const hb = 31 - Math.clz32(r);
+        if ((g >> hb) & 1) g ^= r;
+      }
+      if (g) rows.push(g);
+    }
+    rows.sort((a, b) => b - a);
+    shorBasis.cache = rows;
+    return rows;
+  }
+
+  function inSpan(v, basis) {
+    let x = v;
+    for (const b of basis) {
+      const hb = 31 - Math.clz32(b);
+      if ((x >> hb) & 1) x ^= b;
+    }
+    return x === 0;
+  }
+
+  function qecShorPoint(pflip, shots, seed) {
+    let s = seed | 0;
+    const table = shorTable();
+    const basis = shorBasis();
+    let bad = 0;
+    const bits = [];
+    for (let n = 0; n < shots; n++) {
+      let xm = 0, zm = 0;
+      for (let q = 0; q < SHOR_Q; q++) {
+        s = xs31(s);
+        if ((s >>> 0) / 2147483648 < pflip) {
+          s = xs31(s);
+          const kind = (s >>> 0) % 3;
+          if (kind === 0) xm |= 1 << q;
+          else if (kind === 1) zm |= 1 << q;
+          else { xm |= 1 << q; zm |= 1 << q; }
+        }
+      }
+      const syn = shorSyndrome(xm, zm);
+      const corr = table.get(syn) || 0;
+      const rx = xm ^ (corr & ((1 << SHOR_Q) - 1));
+      const rz = zm ^ (corr >> SHOR_Q);
+      const residual = rx | (rz << SHOR_Q);
+      const fail = !inSpan(residual, basis);
+      if (fail) bad++;
+      bits.push(fail ? 1 : 0);
+    }
+    return { p: pflip, rate: bad / shots, shots, sigma: Math.sqrt(Math.max(1e-12, (bad / shots) * (1 - bad / shots) / shots)),
+      digest: hashOfBytes(Uint8Array.from(bits)) };
+  }
+
+  // Negative control: the repetition code has no defence against phase (Z)
+  // errors.  Prepare |+_L>, inject Z errors, read logical X.
+  function qecPhasePoint(pflip, shots, seed) {
+    let s = seed | 0;
+    let bad = 0;
+    for (let n = 0; n < shots; n++) {
+      const c = makeCircuit(5);
+      apply(c, 'h', 0);
+      apply(c, 'cnot', 0, 1);
+      apply(c, 'cnot', 0, 2);
+      for (let q = 0; q < 3; q++) {
+        s = xs31(s);
+        if ((s >>> 0) / 2147483648 < pflip) apply(c, 'z', q);
+      }
+      // logical X: H on each data qubit, then measure and XOR
+      apply(c, 'h', 0); apply(c, 'h', 1); apply(c, 'h', 2);
+      let out = 0;
+      for (let q = 0; q < 3; q++) {
+        s = xs31(s);
+        out ^= measure(c, q, (s >>> 0) / 2147483648);
+      }
+      if (out) bad++;
+    }
+    return { p: pflip, rate: bad / shots, shots };
+  }
+
   function sigma(p, n) { return Math.sqrt(Math.max(1e-12, p * (1 - p) / n)); }
 
   function qecPoint(pflip, shots, seed, bits) {
@@ -515,7 +637,7 @@
     localDemo, shareDemo, listen,
     teleport, payloadFromRegister,
     qecShot, qecCurve, qecPoint, qecFault, qecReadout,
-    qecChannel, qecReadoutMixed,
+    qecChannel, qecReadoutMixed, qecShorPoint, qecPhasePoint, shorSyndrome, shorTable, inSpan,
     _c: { makeCircuit, apply, measure, ampsOf, setAmps },
     hashOf, digest, fidelity,
     status: () => ({ tabId, lastDone: state.lastDone }),
