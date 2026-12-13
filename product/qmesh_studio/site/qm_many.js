@@ -22,6 +22,7 @@
   const EPOCH = 8;
   // policy weights — a fork changes these so the same state decides differently
   const POLICY_KEY = 'qminsky.policy.v1';
+  let dither = false;
   const policy = { prio: 1, mem: 1, wait: 1 };
   // the scheduler remembers the weights it learned, across reloads
   try {
@@ -110,9 +111,12 @@
       const mem = Math.min(1, Math.max(0, (Number(p.mem) || 0) / 8192));
       const last = p.lastTick == null ? tickId : p.lastTick;
       const wait = Math.min(1, Math.max(0, (tickId - last) / 16));
-      const phase = (p.pid * 0.6180339887498949 + prio * 0.37 * policy.prio +
+      let phase = (p.pid * 0.6180339887498949 + prio * 0.37 * policy.prio +
         mem * 0.29 * policy.mem + wait * 0.17 * policy.wait + step * 0.021 +
         ((p.pid % 7) * 0.013)) % 1;
+      // dither: shift the whole phase map by a per-tick pseudo-random offset so
+      // the entangled sampler's bias rotates instead of pinning the same bits.
+      if (dither) phase = (phase + 0.5 * (mix32(tickId ^ 0x51ed270b) / 4294967296)) % 1;
       return Math.floor(phase * 131072) % 131072;
     });
   }
@@ -1078,6 +1082,8 @@
     share: shareOn, sharedTick, shareState,
     snapshot, restore, snapshotTo, restoreFrom, forkFrom,
     policy: () => ({ prio: policy.prio, mem: policy.mem, wait: policy.wait }),
+    setDither: (on) => { dither = !!on; },
+    dither: () => dither,
     setPolicy: (t) => {
       if (!t) return;
       for (const k of ['prio', 'mem', 'wait']) {

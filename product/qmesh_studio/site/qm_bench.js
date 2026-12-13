@@ -163,12 +163,14 @@
   }
 
   // ---- fairness: persistent processes, fixed budget, who gets dispatched?
-  function fairness(n, ticks, seedsArr, sampler) {
+  function fairness(n, ticks, seedsArr, sampler, useDither) {
     const N = Math.max(2, Math.min(12, n || 11));
     const specs = jobSpecs(N);
     const freq = new Array(N).fill(0);
     let dispatchTicks = 0;
     const budget = Number(global.OS && OS.cpuBudget) || 4;
+    const prevDither = global.QMany && QMany.dither ? QMany.dither() : false;
+    if (global.QMany && QMany.setDither) QMany.setDither(!!useDither);
     const allowed = (idx) => {
       if (idx === 0) return false;
       let cpu = 0;
@@ -193,11 +195,12 @@
         for (let q = 0; q < r.bp; q++) if (r.bits[q]) freq[q] += 1;
       }
     }
+    if (global.QMany && QMany.setDither) QMany.setDither(prevDither);
     const vals = freq.map((f) => (dispatchTicks ? f / dispatchTicks : 0));
     const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
     const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / vals.length);
     return {
-      n: N, ticks, seeds: seedsArr, sampler, dispatchTicks,
+      n: N, ticks, seeds: seedsArr, sampler, dither: !!useDither, dispatchTicks,
       shares: vals, min: Math.min(...vals), max: Math.max(...vals), mean,
       cv: mean > 0 ? sd / mean : 0,
       starved: vals.filter((v) => v === 0).length,
@@ -207,8 +210,9 @@
   function fairAll(n, ticks, seedsArr) {
     const s = seedsArr || [1, 2, 3];
     return {
-      joint: fairness(n, ticks, s, 'joint'),
-      product: fairness(n, ticks, s, 'product'),
+      joint: fairness(n, ticks, s, 'joint', false),
+      dithered: fairness(n, ticks, s, 'joint', true),
+      product: fairness(n, ticks, s, 'product', false),
     };
   }
 

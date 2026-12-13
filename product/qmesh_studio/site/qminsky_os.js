@@ -3048,6 +3048,11 @@ Object.assign(OS.commands, {
           OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0; OS.ftNaiveSet = 0; OS.ftEncSet = 0;
           return [L(`decision fault rate ${OS.schedFault} · stats reset`, 'ok')];
         }
+        if (arg === 'dither') {
+          const on = (tokens[3] || 'on').toLowerCase() !== 'off';
+          if (QMany.setDither) QMany.setDither(on);
+          return [L(`phase dither ${on ? 'on' : 'off'}${on ? ' · bias rotates per tick' : ''}`, 'ok')];
+        }
         if (arg === 'sampler') {
           const m = (tokens[3] || '').toLowerCase();
           if (m !== 'joint' && m !== 'product') return [L('usage: qsim many sampler joint|product', 'warn')];
@@ -3259,6 +3264,7 @@ Object.assign(OS.commands, {
       return [
         L(`fairness · ${n} processes · ${seeds} seeds × 120 ticks · budget ${OS.cpuBudget}`, 'cyan'),
         line('joint', r.joint),
+        line('dithered', r.dithered),
         line('product', r.product),
         L('  pass rule: no starved process, every share ≥5%, cv ≤ 0.5', 'dim'),
       ];

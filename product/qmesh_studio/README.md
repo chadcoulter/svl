@@ -833,6 +833,17 @@ product 26% / 52% / 0.24; n=11 joint 1% / 94% / 1.21 vs product 11% / 40% /
 0.37 PASS; n=12 joint starves one process (0%) and reaches 95% on another
 (cv 1.32) while product stays 9% / 38% / 0.38 PASS. The joint sampler is
 reported, not scored, because it is the behaviour being documented.
+A cheaper mitigation was tried and only partly works: `qsim many dither on`
+adds a per-tick pseudo-random offset to the phase map so the entangled
+sampler's bias rotates instead of pinning the same bits (the dither is part of
+the recorded angle history, so replay is unaffected). Measured with
+`bench fair`: n=6 cv 0.59 → 0.29, n=11 1.21 → 0.72, n=12 1.32 → 0.75 with the
+starved process recovering (1/12 → 0/12). In the live loop over a 64-tick
+window it moved cv 1.03 → 0.77 but a process still sat at 0%, while the
+product sampler held cv 0.36 with min 13% / max 47%. Verdict: dither removes
+hard starvation at 12 processes but does not meet the 5% / cv 0.5 bar, so
+`sampler product` remains the only mode that passes the test and the joint
+sampler stays the documented default.
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.
