@@ -815,12 +815,16 @@ claims timing or energy measurements on real hardware.
 
 ## Limits
 
-Scheduler fairness: with 10 runnable processes the masked joint sampler is
-biased by the pid-derived phases, and some high-index bits were starved in a
-measured run (job8 appeared in every dispatch over 120 ticks while job6, job7
-and the trainer appeared in none). With 6 processes all bits are selected.
-The bias comes from the angle map, not from the mask (the mask renormalises
-correctly); it is a known open issue before claiming fairness at scale.
+Scheduler fairness was a real defect and is now fixed by a second sampler.
+The entangled state is sharply peaked: at 10 qubits its top basis state
+carries 9.2% of the probability and the top ten 44%, so masking it starves
+most bits (measured over 300 ticks with 11 processes: one process appeared in
+95% of dispatches, another in 1%, CV 0.95). `qsim many sampler product`
+samples the mean-field distribution instead — independent Bernoulli draws
+from the register's own marginals, restricted to feasible sets — and the same
+300-tick run gives 17%..38% per process, CV 0.29, no infeasible dispatches.
+`qsim many sampler joint` restores the entangled sampler, which is still the
+default because it is the one whose correlations the receipts describe.
 
 Real SO(4) only: no complex phases, no 8/16-mode scaling, no loss/noise/
 drift, no calibration. The "phase plate" preset is a real 0.90 rad rotation

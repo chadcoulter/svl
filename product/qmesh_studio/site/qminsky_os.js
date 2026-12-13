@@ -74,6 +74,7 @@ const OS = {
   schedProject: true,
   schedFault: 0,
   schedEncMode: 'bit',
+  schedSampler: 'joint',
   ftTicks: 0,
   ftNaive: 0,
   ftEnc: 0,
@@ -3044,6 +3045,13 @@ Object.assign(OS.commands, {
           OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0; OS.ftNaiveSet = 0; OS.ftEncSet = 0;
           return [L(`decision fault rate ${OS.schedFault} · stats reset`, 'ok')];
         }
+        if (arg === 'sampler') {
+          const m = (tokens[3] || '').toLowerCase();
+          if (m !== 'joint' && m !== 'product') return [L('usage: qsim many sampler joint|product', 'warn')];
+          OS.schedMode = 'qmany';
+          OS.schedSampler = m;
+          return [L(`sampler ${m === 'product' ? 'mean-field product (feasibility-projected)' : 'entangled joint'}`, 'ok')];
+        }
         if (arg === 'encmode') {
           const m = (tokens[3] || '').toLowerCase();
           if (m !== 'set' && m !== 'bit') return [L('usage: qsim many encmode set|bit', 'warn')];
@@ -5115,7 +5123,8 @@ function schedulerTick(tickId, force = false) {
         const tickList = runnable.map((p, i) => ({ pid: p.pid, name: p.name, priority: p.priority,
           mem: p.mem, lastTick: p.lastTick, work: p.work, ft: i === ftIndex }));
         const rec = QMany.tickMasked(tickList, tickId, project ? liveAllowed(tickList) : null,
-          (tickId * 2654435761) | 0, !project, !!OS.schedEncoded, Number(OS.schedFault) || 0, OS.schedEncMode || 'bit');
+          (tickId * 2654435761) | 0, !project, !!OS.schedEncoded, Number(OS.schedFault) || 0,
+          OS.schedEncMode || 'bit', OS.schedSampler || 'joint');
         recs = rec ? [rec] : [];
         OS.lastMulti = rec ? {
           tickId, passes: 1, recs, passLists: [], mode: 'qmany',

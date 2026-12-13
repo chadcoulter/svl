@@ -262,7 +262,7 @@
   // state for this job list, zero every basis state the constraints forbid,
   // renormalise, then measure.  The mask is what makes the joint sampler
   // feasible by construction; the marginal sampler uses the pre-mask p.
-  function tickMasked(list, tickId, allowed, seed, independent, encoded, fault, encMode) {
+  function tickMasked(list, tickId, allowed, seed, independent, encoded, fault, encMode, sampler) {
     if (!ready() || !list.length) return null;
     const bp = Math.min(MAXQ, list.length);
     const angles = anglesFor(list.slice(0, bp), tickId, tickId, 0);
@@ -278,16 +278,44 @@
     new Float32Array(state.mem.buffer, AMPS + 4, call1.amps.length).set(call1.amps);
     const p = call1.p;
     let bits = [];
-    if (independent) {
-      let s2 = (seed ^ 0x5bd1e995) | 0;
-      for (let q = 0; q < bp; q++) {
-        s2 = xs31(s2);
-        bits.push((s2 >>> 0) / 2147483648 < p[q] ? 1 : 0);
+    if (sampler === 'product' && allowed) {
+      // The entangled state is sharply peaked: at 10 qubits the top state
+      // carries ~9% and the top ten ~44%, so masking it starves most bits.
+      // Sample the mean-field distribution instead: independent Bernoulli
+      // draws from the register's own marginals, restricted to feasible sets.
+      const n = 1 << bp;
+      const w = new Float64Array(n);
+      let tot = 0;
+      for (let i = 1; i < n; i++) {
+        if (!allowed(i)) continue;
+        let ww = 1;
+        for (let q = 0; q < bp && ww > 0; q++) ww *= ((i >> q) & 1) ? p[q] : (1 - p[q]);
+        if (ww > 0) { w[i] = ww; tot += ww; }
       }
-      if (!bits.some(Boolean)) bits[0] = 1;
-    } else {
-      const m = measure(call1.amps, p, seed);
-      for (let q = 0; q < bp; q++) bits.push(m.bits(q));
+      if (tot > 0) {
+        const u = mix32(seed ^ 0x9e3779b9) / 4294967296;
+        let cum = 0, idx = -1;
+        for (let i = 1; i < n; i++) {
+          if (!w[i]) continue;
+          cum += w[i] / tot;
+          if (u <= cum) { idx = i; break; }
+        }
+        if (idx < 0) { for (let i = n - 1; i > 0; i--) if (w[i]) { idx = i; break; } }
+        for (let q = 0; q < bp; q++) bits.push((idx >> q) & 1);
+      }
+    }
+    if (!bits.length) {
+      if (independent) {
+        let s2 = (seed ^ 0x5bd1e995) | 0;
+        for (let q = 0; q < bp; q++) {
+          s2 = xs31(s2);
+          bits.push((s2 >>> 0) / 2147483648 < p[q] ? 1 : 0);
+        }
+        if (!bits.some(Boolean)) bits[0] = 1;
+      } else {
+        const m = measure(call1.amps, p, seed);
+        for (let q = 0; q < bp; q++) bits.push(m.bits(q));
+      }
     }
     let qFT = 0;
     for (let q = 0; q < bp; q++) if (list[q] && list[q].ft) { qFT = q; break; }
@@ -359,6 +387,7 @@
     for (const pq of p) { acc += pq / total; cum.push(acc); }
     const rec = {
       bank: 'Q', tick: tickId, pass: 0, bp, n: call1.amps.length,
+      sampler: sampler || 'joint',
       p, amps: call1.amps, angles: angles.slice(), bits, idx: bits.reduce((a, b, i) => a | (b << i), 0),
       dispatch, selected: dispatch.map((d) => d.name).join(' + '),
       selectedPid: dispatch.length ? dispatch[0].pid : null,
