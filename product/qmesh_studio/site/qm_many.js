@@ -25,7 +25,7 @@
   let dither = false;
   let temp = 1;
   let angleMode = 'phase';
-  let scoreAlpha = 2, scoreAge = 1;   // 'phase' = pid-dominated (original), 'priority' = priority-first
+  let scoreAlpha = 5, scoreAge = 3;   // 'phase' = pid-dominated (original), 'priority' = priority-first
   const policy = { prio: 1, mem: 1, wait: 1 };
   // the scheduler remembers the weights it learned, across reloads
   try {

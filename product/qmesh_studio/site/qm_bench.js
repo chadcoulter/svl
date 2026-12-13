@@ -142,18 +142,19 @@
       completed: Object.keys(doneAt).length, times };
   }
 
-  function compare(seeds, maxTicks) {
+  function compare(seeds, maxTicks, sampler) {
     const n = Math.max(1, seeds || 3);
+    const s = sampler || 'joint';
     const rows = { marginal: [], joint: [] };
     for (let i = 0; i < n; i++) {
       const seed = 1000 + i * 977;
       rows.marginal.push(run('marginal', maxTicks, seed));
-      const r = run('joint', maxTicks, seed);
+      const r = run('joint', maxTicks, seed, { sampler: s });
       rows.joint.push(r);
     }
     const avg = (xs, k) => +(xs.reduce((a, r) => a + r[k], 0) / xs.length).toFixed(2);
     return {
-      seeds: n,
+      seeds: n, sampler: s,
       marginal: { collisions: avg(rows.marginal, 'collisions'), misses: avg(rows.marginal, 'misses'),
         mean: avg(rows.marginal, 'mean'), max: avg(rows.marginal, 'max'), ticks: avg(rows.marginal, 'ticks') },
       joint: { collisions: avg(rows.joint, 'collisions'), misses: avg(rows.joint, 'misses'),
@@ -214,6 +215,7 @@
     const s = seedsArr || [1, 2, 3];
     return {
       joint: fairness(n, ticks, s, 'joint', false),
+      score: fairness(n, ticks, s, 'score', false),
       dithered: fairness(n, ticks, s, 'joint', true),
       product: fairness(n, ticks, s, 'product', false),
     };

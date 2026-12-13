@@ -3304,6 +3304,7 @@ Object.assign(OS.commands, {
       return [
         L(`fairness · ${n} processes · ${seeds} seeds × 120 ticks · budget ${OS.cpuBudget}`, 'cyan'),
         line('joint', r.joint),
+        line('score', r.score),
         line('dithered', r.dithered),
         line('product', r.product),
         L('  pass rule: no starved process, every share ≥5%, cv ≤ 0.5', 'dim'),
@@ -3313,13 +3314,13 @@ Object.assign(OS.commands, {
       return [L('bench: many-body kernel not loaded', 'err')];
     }
     const seeds = Math.max(1, Math.min(10, parseInt(tokens[1] || '3', 10) || 3));
-    const r = QBench.compare(seeds, 400);
+    const r = QBench.compare(seeds, 400, OS.schedSampler || 'score');
     const f = (x) => x.toFixed(2);
     const out = [
       L(`scheduler benchmark · 8 jobs · CPU budget 3 · ${seeds} seeds`, 'cyan'),
       L('  mode      collisions  misses  mean-tick  max-tick  ticks', 'dim'),
       L(`  marginal  ${f(r.marginal.collisions).padStart(10)}  ${f(r.marginal.misses).padStart(6)}  ${f(r.marginal.mean).padStart(9)}  ${f(r.marginal.max).padStart(8)}  ${f(r.marginal.ticks).padStart(5)}`, 'out'),
-      L(`  joint     ${f(r.joint.collisions).padStart(10)}  ${f(r.joint.misses).padStart(6)}  ${f(r.joint.mean).padStart(9)}  ${f(r.joint.max).padStart(8)}  ${f(r.joint.ticks).padStart(5)}`, 'ok'),
+      L(`  ${(r.sampler || 'joint').padEnd(9)} ${f(r.joint.collisions).padStart(10)}  ${f(r.joint.misses).padStart(6)}  ${f(r.joint.mean).padStart(9)}  ${f(r.joint.max).padStart(8)}  ${f(r.joint.ticks).padStart(5)}`, 'ok'),
     ];
     if (r.joint.collisions === 0 && r.joint.misses <= r.marginal.misses) {
       out.push(L('  mask projection: 0 infeasible dispatches; deadline misses not worse', 'ok'));

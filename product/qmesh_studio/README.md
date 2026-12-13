@@ -888,6 +888,16 @@ constraint mask decides which sets exist, and a high-priority process that
 needs two slots and an exclusive claim cannot be in every set - so the honest
 claim is "priority orders the queue and aging protects the tail", not "the
 shares are monotone in priority".
+All four samplers were then measured on the same 8-job benchmark (budget 3,
+five seeds): marginal 341.22 mean completion / 379.4 ticks / 293.8 collisions;
+joint 65.82 / 90.8 / 0; product 72.96 / 96.4 / 0; priority 79.86 / 119 / 0;
+score 81.74 / 92 / 0. Fairness at 11 and 12 processes: joint cv 1.21 / 1.32
+(one process starved at 12), score 0.62 / 0.56 with a 5% floor, product
+0.37 / 0.38 with a 9-11% floor and the only PASS. The default stays `joint`:
+it is both the fastest here and the one the receipts describe, while `score`
+buys priority ordering and a protected tail at a ~24% completion cost without
+clearing the fairness bar. Choosing between them is a policy decision, so it
+stays opt-in via `qsim many sampler score`.
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.
