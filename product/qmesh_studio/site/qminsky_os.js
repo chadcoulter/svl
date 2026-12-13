@@ -70,6 +70,8 @@ const OS = {
   dual: true,
   // 'legacy' = dual-bank marginal scheduler; 'qmany' = many-body register.
   schedMode: 'legacy',
+  schedEncoded: false,
+  schedNoise: 0.05,
   fsListeners: [],
   commands: {},
   startedAt: 0,
@@ -2479,7 +2481,7 @@ const HELP = {
   python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
   pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'scheduler: qsim | qsim many on|off | qsim field | qsim pin | qsim verify [seq] | qsim snap [path] | qsim restore [path|last] | qsim fork [path|last] [delta] | qsim multi on|off',
+  qsim: 'scheduler: qsim | qsim many on|off | qsim many encoded on|off | qsim many noise <p> | qsim field | qsim pin | qsim verify [seq] | qsim snap | qsim restore | qsim fork | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
   qec: 'encoded control qubit: qec [shots] shows the repetition-code error curve · qec fault injects faults',
@@ -3003,6 +3005,16 @@ Object.assign(OS.commands, {
       if (!QMany.ready()) return [L('qsim many: kernel not loaded (check qminsky_qmany.wasm)', 'err')];
       if (sub === 'many') {
         const arg = (tokens[2] || 'toggle').toLowerCase();
+        if (arg === 'encoded') {
+          OS.schedEncoded = (tokens[3] || 'on').toLowerCase() !== 'off';
+          schedulerTick(++OS.tickId, true);
+          return [L(`encoded decision qubit ${OS.schedEncoded ? 'on' : 'off'} · noise p ${OS.schedNoise}`, 'ok'),
+            L(OS.schedEncoded ? '  dispatch bit 0 now comes from the 5-qubit repetition code' : '  dispatch bit 0 is the raw register measurement', 'dim')];
+        }
+        if (arg === 'noise') {
+          OS.schedNoise = Math.max(0, Math.min(0.5, parseFloat(tokens[3] || '0.05')));
+          return [L(`encoded noise p ${OS.schedNoise}`, 'ok')];
+        }
         if (arg === 'on' || arg === 'off') OS.schedMode = arg === 'on' ? 'qmany' : 'legacy';
         else OS.schedMode = OS.schedMode === 'qmany' ? 'legacy' : 'qmany';
         const rec = schedulerTick(++OS.tickId, true);

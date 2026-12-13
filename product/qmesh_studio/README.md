@@ -395,7 +395,14 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   bijection, weight-1 errors are corrected, weight-2/3 fail and the law is
   exactly 3p^2-2p^3. This pass also fixed a real RNG bias in both engines:
   xs31 output is 31-bit but was divided by 2^32, so thresholds above 0.5 were
-  unreachable and every sampled probability was squashed into [0, 0.5).
+  unreachable and every sampled probability was squashed into [0, 0.5). The scheduler can now use the code: `qsim many encoded on` replaces the
+  raw measurement of dispatch bit 0 with the encoded readout of the
+  register qubit's conditional state (prepare a|000>+b|111>, inject faults at
+  `qsim many noise <p>`, extract/correct, measure logical Z). At p=0 it is an
+  identity readout (4,000 shots: 0/4,000 errors for |0_L>; 49.78% for a
+  balanced state); at p=0.05 it measured 0.95% and at p=0.20 10.9%, matching
+  3p^2-2p^3. The panel/report shows the syndrome, the correction and the
+  encoded bit each tick.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

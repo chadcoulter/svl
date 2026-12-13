@@ -173,8 +173,21 @@
     const m = measure(amps, p, seed);
     const bits = [];
     const dispatch = [];
+    let enc = null;
+    const encOn = (typeof OS !== 'undefined' && OS.schedEncoded && global.QGates &&
+      QGates.ready && QGates.ready() && QGates.qecReadout);
+    if (encOn) {
+      const a0 = amps[0] || 0;
+      const b0 = amps.length > 1 ? amps[1] : 0;
+      if (Math.hypot(a0, b0) > 1e-6) {
+        try {
+          enc = QGates.qecReadout(a0, b0,
+            (typeof OS !== 'undefined' ? OS.schedNoise : 0.05), seed ^ 0x5bd1e995);
+        } catch (e) { enc = null; }
+      }
+    }
     for (let q = 0; q < bp; q++) {
-      const bit = m.bits(q);
+      const bit = (q === 0 && enc) ? enc.bit : m.bits(q);
       bits.push(bit);
       if (bit) dispatch.push({ pid: list[q].pid, name: list[q].name, q, p: p[q] });
     }
@@ -200,6 +213,7 @@
       selectedPid: dispatch[0].pid, sel: m.idx,
       ones: bits.reduce((a, b) => a + b, 0),
       dt, H, Hm: hm, corr, hash,
+      enc,
       epoch: { start: state.epoch.start, step: state.epoch.step,
         angles: state.epoch.angles.map((a) => a.slice()) },
       // legacy-panel compatibility fields (the dual-bank view may be open)
@@ -313,6 +327,7 @@
       { text: `  epoch ${rec.epoch.start} · step ${rec.epoch.step}/${EPOCH} · H ${rec.H.toFixed(4)} bits · I ${rec.corr.toFixed(4)} bits`, cls: 'dim' },
       { text: `  measured |${bits}> · dispatch ${rec.dispatch.map((d) => d.name).join(', ')}`, cls: 'ok' },
       { text: `  state ${rec.hash.slice(0, 24)}… · calls ${state.calls} · ${state.totalMs.toFixed(1)} ms total`, cls: 'dim' },
+      ...(rec.enc ? [{ text: `  encoded decision · syndrome ${rec.enc.syn.toString(2).padStart(2, '0')} · correction ${rec.enc.corr >= 0 ? 'q' + rec.enc.corr : 'none'} · bit ${rec.enc.bit}`, cls: 'ok' }] : []),
       ...(share.on ? [{ text: `  shared · ${share.role} · ${peersCount()} window(s) · ${share.verified === false ? 'DIVERGENT' : (share.verified ? 'verified' : 'waiting')}`, cls: share.verified === false ? 'err' : 'dim' }] : []),
     ];
   }

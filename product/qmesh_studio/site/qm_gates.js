@@ -333,6 +333,40 @@
     return { out, syn, corr, errors };
   }
 
+
+  // Encoded readout of a pure qubit state a|0>+b|1>: prepare the logical
+  // state a|000>+b|111>, inject bit flips at rate pflip, extract/correct the
+  // syndrome, then measure logical Z on qubit 0.  At pflip=0 this is an
+  // identity readout; at pflip>0 it is the fault-tolerant path the scheduler
+  // uses for its decision qubit.
+  function qecReadout(a, b, pflip, seed) {
+    const nrm = Math.hypot(a, b) || 1;
+    let s = seed | 0;
+    const c = makeCircuit(5);
+    const st = new Float32Array(32);
+    st[0] = a / nrm;
+    st[7] = b / nrm;
+    setAmps(c, st);
+    for (let i = 0; i < 3; i++) {
+      s = xs31(s);
+      if ((s >>> 0) / 2147483648 < pflip) apply(c, 'x', i);
+    }
+    apply(c, 'cnot', 0, 3);
+    apply(c, 'cnot', 1, 3);
+    apply(c, 'cnot', 1, 4);
+    apply(c, 'cnot', 2, 4);
+    s = xs31(s);
+    const m0 = measure(c, 3, (s >>> 0) / 2147483648);
+    s = xs31(s);
+    const m1 = measure(c, 4, (s >>> 0) / 2147483648);
+    const syn = m0 | (m1 << 1);
+    const corr = syn === 1 ? 0 : syn === 3 ? 1 : syn === 2 ? 2 : -1;
+    if (corr >= 0) apply(c, 'x', corr);
+    s = xs31(s);
+    const bit = measure(c, 0, (s >>> 0) / 2147483648);
+    return { bit, syn, corr };
+  }
+
   function sigma(p, n) { return Math.sqrt(Math.max(1e-12, p * (1 - p) / n)); }
 
   function qecPoint(pflip, shots, seed, bits) {
@@ -371,7 +405,7 @@
     load, ready, CHAN, tabId,
     localDemo, shareDemo, listen,
     teleport, payloadFromRegister,
-    qecShot, qecCurve, qecPoint, qecFault,
+    qecShot, qecCurve, qecPoint, qecFault, qecReadout,
     _c: { makeCircuit, apply, measure, ampsOf, setAmps },
     hashOf, digest, fidelity,
     status: () => ({ tabId, lastDone: state.lastDone }),
