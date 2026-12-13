@@ -82,6 +82,7 @@ const OS = {
   ftEncSet: 0,
   schedShare: {},
   schedTicks: 0,
+  schedHist: [],
   schedViolations: 0,
   schedMisses: 0,
   schedEncoded: false,
@@ -3210,6 +3211,7 @@ Object.assign(OS.commands, {
     OS.schedMisses = 0;
     OS.schedShare = {};
     OS.schedTicks = 0;
+    OS.schedHist = [];
     const base = OS.tickId;
     let made = 0;
     for (let i = 0; i < n; i++) {
@@ -3409,17 +3411,20 @@ Object.assign(OS.commands, {
   },
   top: (tokens, sh) => {
     const out = [L('PID  STATE   PRIO  MEM(KB) CPU TICK  NAME', 'cyan'), ...psLines().map((l) => L(l))];
-    const t = OS.schedTicks || 0;
+    const hist = Array.isArray(OS.schedHist) ? OS.schedHist : [];
+    const win = hist.length;
     const alive = OS.processes.filter((p) => p.state !== 'terminated');
-    if (t > 0 && alive.length) {
-      const rows = alive.map((p) => ({ name: p.name, pid: p.pid, n: OS.schedShare[p.pid] || 0 }))
+    if (win > 0 && alive.length) {
+      const counts = new Map();
+      for (const pids of hist) for (const pid of pids) counts.set(pid, (counts.get(pid) || 0) + 1);
+      const rows = alive.map((p) => ({ name: p.name, pid: p.pid, n: counts.get(p.pid) || 0 }))
         .sort((a, b) => b.n - a.n);
-      const shares = rows.map((r) => r.n / t);
+      const shares = rows.map((r) => r.n / win);
       const mean = shares.reduce((a, b) => a + b, 0) / shares.length;
       const sd = Math.sqrt(shares.reduce((a, b) => a + (b - mean) * (b - mean), 0) / shares.length);
-      out.push(L(`dispatch share · ${t} ticks · sampler ${OS.schedSampler || 'joint'} · cv ${(mean > 0 ? sd / mean : 0).toFixed(2)}`, 'cyan'));
+      out.push(L(`dispatch share · last ${win} ticks (lifetime ${OS.schedTicks || 0}) · sampler ${OS.schedSampler || 'joint'} · cv ${(mean > 0 ? sd / mean : 0).toFixed(2)}`, 'cyan'));
       for (const r of rows.slice(0, 12)) {
-        out.push(L(`  ${r.name.padEnd(10)} ${String(r.n).padStart(5)}  ${(r.n / t * 100).toFixed(1).padStart(5)}%`, r.n === 0 ? 'warn' : 'out'));
+        out.push(L(`  ${r.name.padEnd(10)} ${String(r.n).padStart(3)}/${String(win).padEnd(3)} ${(r.n / win * 100).toFixed(1).padStart(5)}%`, r.n === 0 ? 'warn' : 'out'));
       }
     }
     out.push(L('──────────────────────────────────────────────────────────────', 'dim'));
@@ -5223,6 +5228,9 @@ function schedulerTick(tickId, force = false) {
   }
   OS.schedTicks = (OS.schedTicks || 0) + 1;
   for (const pid of selected.keys()) OS.schedShare[pid] = (OS.schedShare[pid] || 0) + 1;
+  if (!Array.isArray(OS.schedHist)) OS.schedHist = [];
+  OS.schedHist.push(Array.from(selected.keys()));
+  if (OS.schedHist.length > 64) OS.schedHist.shift();
   const cost = liveSetCost(runnable, selected);
   const overcommit = cost.clash || cost.cpu > (Number(OS.cpuBudget) || 4);
   if (overcommit) OS.schedViolations++;

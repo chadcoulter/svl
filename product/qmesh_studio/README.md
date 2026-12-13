@@ -834,11 +834,16 @@ product 26% / 52% / 0.24; n=11 joint 1% / 94% / 1.21 vs product 11% / 40% /
 (cv 1.32) while product stays 9% / 38% / 0.38 PASS. The joint sampler is
 reported, not scored, because it is the behaviour being documented.
 The same statistic is now visible where dispatch happens: `top` prints the
-dispatch share of every process and the coefficient of variation over the
-window it has seen. Measured live with 11 processes over ~200 ticks: joint
-sampler 91.3% for job8 against 1.5% for job6 (cv 0.96); product sampler 39.1%
-against 11.4% (cv 0.33). `top` also no longer crashes on an undefined pass
-entry when the many-body path sets no pass lists (a bug found by this test).
+dispatch share of every process over a sliding window of the last 64 ticks
+(and the lifetime tick count beside it), with the coefficient of variation.
+The window matters because the joint sampler's bias moves with the epoch
+phase: one 64-tick window showed job4 93.8% and job5 1.6% (cv 0.96, lifetime
+205 ticks), a different window showed job8 91.3% — averaging over the whole
+run hides both. Switching to `sampler product` and running 120 more ticks
+moved the window to cv 0.33 while the lifetime counter still read 339, which
+is exactly the before/after an operator needs. `top` also no longer crashes on
+an undefined pass entry when the many-body path sets no pass lists (found by
+this test).
 
 Real SO(4) only: no complex phases, no 8/16-mode scaling, no loss/noise/
 drift, no calibration. The "phase plate" preset is a real 0.90 rad rotation
