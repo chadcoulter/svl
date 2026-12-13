@@ -7,10 +7,16 @@ so a leaked accounts file cannot be replayed. The plaintext token is printed
 once and the operator hands it to the user (or opens the page once as
 /qminsky_os.html?token=<token> to set the cookie).
 
+Passwords are optional and stored as salted scrypt hashes, never plaintext.
+When an account has a password hash, the host proxy accepts /login with the
+account label as the username and sets an HttpOnly session cookie. Accounts
+without a password hash stay token-only.
+
 Usage:
     python3 tools/qms_accounts.py init
     python3 tools/qms_accounts.py add --label alice --requests-per-min 60 \
         --scans-per-hour 2 --anchors-per-hour 5 --proxy-mb-per-day 50
+    python3 tools/qms_accounts.py set-password --label alice
     python3 tools/qms_accounts.py list
     python3 tools/qms_accounts.py disable --label alice
     python3 tools/qms_accounts.py enable --label alice
@@ -20,6 +26,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import json
 import os
@@ -27,6 +34,9 @@ import secrets
 import sys
 import tempfile
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from qms_password import hash_password, password_policy_error  # noqa: E402
 
 DEFAULT_FILE = os.environ.get("QMS_ACCOUNTS_FILE", os.path.expanduser("~/.qms/accounts.json"))
 DEFAULT_QUOTAS = {
@@ -91,6 +101,16 @@ def cmd_add(path: Path, args) -> int:
     if any(a.get("label") == args.label for a in data["accounts"]):
         print(f"account {args.label!r} already exists", file=sys.stderr)
         return 1
+    password = None
+    if args.password_stdin:
+        password = sys.stdin.readline().rstrip("\n")
+    elif args.password is not None:
+        password = args.password
+    if password is not None:
+        err = password_policy_error(password)
+        if err:
+            print(err, file=sys.stderr)
+            return 1
     tok = args.token or secrets.token_urlsafe(32)
     quotas = dict(DEFAULT_QUOTAS)
     for key in DEFAULT_QUOTAS:
@@ -108,12 +128,43 @@ def cmd_add(path: Path, args) -> int:
         "quotas": quotas,
         "created": args.created or "",
     }
+    if password is not None:
+        account["password_hash"] = hash_password(password)
     data["accounts"].append(account)
     save(path, data)
     print(f"added {account['label']} ({account['id']})")
     print(f"token: {tok}")
     print("store this token now; only its SHA-256 is kept on disk")
+    print("password: set (scrypt hash only)" if password is not None
+          else "password: not set (token-only account; use set-password to add one)")
     print("quotas: " + json.dumps(quotas))
+    return 0
+
+
+def cmd_set_password(path: Path, args) -> int:
+    data = load(path)
+    a = find(data, args.label)
+    if args.password_stdin:
+        password = sys.stdin.readline().rstrip("\n")
+    elif args.password is not None:
+        password = args.password
+    else:
+        try:
+            password = getpass.getpass(f"new password for {args.label}: ")
+            again = getpass.getpass("repeat password: ")
+        except (EOFError, KeyboardInterrupt):
+            print("\ncancelled", file=sys.stderr)
+            return 1
+        if password != again:
+            print("passwords do not match", file=sys.stderr)
+            return 1
+    err = password_policy_error(password)
+    if err:
+        print(err, file=sys.stderr)
+        return 1
+    a["password_hash"] = hash_password(password)
+    save(path, data)
+    print(f"password updated for {a['label']} (scrypt hash only)")
     return 0
 
 
@@ -122,12 +173,12 @@ def cmd_list(path: Path, args) -> int:
     if not data["accounts"]:
         print("(no accounts)")
         return 0
-    print(f"{'label':<16} {'id':<12} {'enabled':<8} {'req/min':>8} {'scan/h':>7} {'anchor/h':>9} {'collab/min':>10} {'MB/day':>7}")
+    print(f"{'label':<16} {'id':<12} {'enabled':<8} {'req/min':>8} {'scan/h':>7} {'anchor/h':>9} {'collab/min':>10} {'MB/day':>7} {'password':<9}")
     for a in data["accounts"]:
         q = {**DEFAULT_QUOTAS, **(a.get("quotas") or {})}
         print(f"{a['label']:<16} {a['id']:<12} {str(a.get('enabled', True)):<8} "
-              f"{q['requests_per_min']:>8} {q['scans_per_hour']:>7} {q['anchors_per_hour']:>9} "
-              f"{q['collab_per_min']:>10} {q['proxy_mb_per_day']:>7}")
+              f"{q['requests_per_min']:>8} {q['scans_per_hour']:>7} {q['anchors_per_hour']:>9} {q['collab_per_min']:>10} {q['proxy_mb_per_day']:>7} "
+              f"{'yes' if a.get('password_hash') else 'no':<9}")
     return 0
 
 
@@ -169,6 +220,10 @@ def main() -> int:
     add = sub.add_parser("add")
     add.add_argument("--label", required=True)
     add.add_argument("--token", default="", help="use this token instead of generating one")
+    add.add_argument("--password", default=None,
+                     help="password for this account (min 8; prefer --password-stdin or set-password)")
+    add.add_argument("--password-stdin", action="store_true",
+                     help="read the password from stdin (one line)")
     add.add_argument("--requests-per-min", type=int, default=None)
     add.add_argument("--proxy-mb-per-day", type=int, default=None)
     add.add_argument("--scans-per-hour", type=int, default=None)
@@ -176,6 +231,12 @@ def main() -> int:
     add.add_argument("--collab-per-min", type=int, default=None)
     add.add_argument("--created", default="")
     sub.add_parser("list")
+    setp = sub.add_parser("set-password")
+    setp.add_argument("--label", required=True)
+    setp.add_argument("--password", default=None,
+                     help="new password (min 8; prefer --password-stdin or interactive prompt)")
+    setp.add_argument("--password-stdin", action="store_true",
+                     help="read the new password from stdin (one line)")
     for name in ("disable", "enable", "rotate", "rm"):
         p = sub.add_parser(name)
         p.add_argument("--label", required=True)
@@ -185,6 +246,8 @@ def main() -> int:
         return cmd_init(args.file, args)
     if args.cmd == "add":
         return cmd_add(args.file, args)
+    if args.cmd == "set-password":
+        return cmd_set_password(args.file, args)
     if args.cmd == "list":
         return cmd_list(args.file, args)
     if args.cmd == "disable":

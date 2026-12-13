@@ -1118,6 +1118,22 @@ rolling counters at startup, so a restart does not reset quotas. Clients can
 read their identity and usage from `/whoami`; the desktop shows the signed-in
 account in the top bar when the server provides one.
 
+Password login and sign-out: when `--accounts-file` is set, `/qminsky_os.html`
+serves the `#loginGate` sign-in panel instead of the desktop; `POST /login`
+takes `{username, password}`, verifies a scrypt hash (n=16384, r=8, p=1,
+16-byte salt, 32-byte key) and sets an HttpOnly, SameSite=Strict `qms_token`
+cookie with a 30-day Max-Age. `POST /logout` clears the session; `/whoami`
+reports `mode` as `password` (fresh login), `account` (cookie), `token`
+(bearer) or `open`. Ten bad attempts per IP per minute return 429 with
+`Retry-After`, and a wrong password is delayed 250 ms before the 401. Sessions
+are in-memory, so a proxy restart signs everyone out. Accounts are
+created/enabled with `tools/qms_accounts.py add --password-stdin` and passwords
+changed with `set-password --label … --password-stdin`; the accounts file
+stores only scrypt hashes and stays 0600. Token-only accounts keep working with
+`X-QMS-Token` or the bootstrap cookie, but get 401 on the password form; in
+`open` mode (no accounts/token) the gate is skipped and `/whoami` reports
+`mode: open`.
+
 Multi-session collaboration: two browsers (or two accounts) share a room
 through the host relay, not BroadcastChannel (which only spans one profile).
 `GET /collab/stream?room=…&sid=…&since=…` is an SSE stream authorized by the
@@ -1167,4 +1183,18 @@ account disabled", or "account quota reached: anchors_per_hour 1/1 — retry in
 3559s". `tests/host/test_app_transports.py` drives the real bootstrap with a
 cookie jar and asserts `/whoami`, `/proxy`, `/anchors` POST/GET work with the
 cookie alone while `/scan` without it is refused.
+
+Remote desktop through the host bridge: the Remote Desktop app opens a
+WebSocket to `/vnc?host=…&port=…` on the SSH bridge (:8001). The bridge
+authenticates to the real VNC server with type 2 (DES) when the app supplies a
+password and type 1 otherwise, using `qms_vnc_auth.py`; it then presents the
+SVL wasm client a synthetic type-1 handshake carrying the real ServerInit and
+consumes the client's chosen/ClientInit, so the browser never sees the type-2
+challenge. The bridge was verified against a fake type-2 server: a correct
+password relays framebuffer updates and a wrong password returns `VNC auth
+failed`. Known limitation: `vnc2.wasm` does not publish framebuffer dimensions
+from the synthetic ServerInit (it returns err=1 with a 0×0 framebuffer), so the
+in-OS pane stays blank even though the bridge relays updates; a plain-RFB
+renderer or a wasm build with a working handshake path is the follow-up. The
+bridge's auth does not depend on the wasm display.
 

@@ -28,6 +28,7 @@ import base64
 import http.client
 import json
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,11 @@ except ImportError:  # pragma: no cover - HTTP mode still works without the brid
 
 HERE = Path(__file__).resolve().parent
 SITE = HERE / "site"
+
+# Password verification lives in qms_password.py next to this server.
+sys.path.insert(0, str(HERE))
+from qms_password import verify_password  # noqa: E402
+from qms_vnc_auth import VNCError, vnc_server_init  # noqa: E402
 
 # ---- host-service guardrails -----------------------------------------------
 # The page talks to /proxy, /img, /scan and /api/hop with same-origin fetches,
@@ -140,6 +146,20 @@ ACCOUNTS = []               # list of account dicts from the accounts file
 ACCOUNT_INDEX = {}          # token sha256 -> account
 ACCOUNTS_MTIME = None
 USAGE = {}                  # account id -> {req: deque, scan: deque, anchor: deque, collab: deque, bytes: {day: n}}
+
+# ---- username/password login ------------------------------------------------
+# /login verifies a scrypt password hash from the accounts file and mints an
+# HttpOnly session cookie. Sessions are in memory (a restart logs out) so a
+# leaked accounts file cannot be used to forge them; the account token remains
+# the bearer credential for automation. Failed logins are rate-limited per IP.
+LOGIN_COOKIE = "qms_token"
+LOGIN_SESSION_TTL = 30 * 24 * 3600
+LOGIN_MAX_ATTEMPTS = 10
+LOGIN_WINDOW = 60.0
+SESSIONS = {}               # token sha256 -> {account id, label, expires}
+SESSIONS_LOCK = threading.Lock()
+LOGIN_FAILURES = {}         # client ip -> deque of monotonic failure times
+LOGIN_LOCK = threading.Lock()
 
 # ---- collaboration relay ---------------------------------------------------
 # Real-time rooms for the multiplayer apps. SSE carries events down (one
@@ -604,12 +624,12 @@ async def _ssh_handler(ws) -> None:
 
 
 async def _vnc_handler(ws) -> None:
-    """TCP<->WebSocket relay for the SVL RFB client app.
+    """Host-side VNC bridge, including optional type-2 password auth.
 
-    The browser has no raw TCP, so the host owns the connection to the real
-    VNC server and relays binary frames both ways.  JSON control frames are
-    the same contract as the SSH bridge: {"t":"close"} ends the session and
-    {"t":"exit","code":n} reports it.
+    The browser sees a no-auth type-1 handshake; the bridge authenticates to
+    the real server (type 2 when the app sent a password) and relays the real
+    ServerInit and framebuffer traffic.  The SVL wasm client has no VNC auth
+    crypto, so it must never see the type-2 challenge/SecurityResult.
     """
     try:
         qs = parse_qs(urlsplit(ws.request.path).query)
@@ -618,13 +638,59 @@ async def _vnc_handler(ws) -> None:
     except Exception:
         await ws.send(json.dumps({"t": "error", "msg": "bad VNC target"}))
         return
+
+    password = None
+    try:
+        first = await ws.recv()
+        if isinstance(first, str):
+            try:
+                obj = json.loads(first)
+            except Exception:
+                obj = None
+            if obj and obj.get("t") == "auth":
+                raw_pw = obj.get("password") or None
+                if isinstance(raw_pw, str):
+                    password = raw_pw.encode() or None
+                elif isinstance(raw_pw, (bytes, bytearray)):
+                    password = bytes(raw_pw) or None
+                else:
+                    password = None
+                first = await ws.recv()
+            else:
+                await ws.send(json.dumps({"t": "error", "msg": "unexpected VNC control frame"}))
+                return
+        # The client's RFB version is consumed here; the bridge performs its
+        # own handshake and never forwards it to the real server.
+        if not isinstance(first, (bytes, bytearray)):
+            await ws.send(json.dumps({"t": "error", "msg": "expected RFB version"}))
+            return
+    except Exception:
+        return
+
     try:
         reader, writer = await asyncio.open_connection(host, port)
     except Exception as exc:
         await ws.send(json.dumps({"t": "error", "msg": f"VNC connect failed: {exc}"}))
         return
-    loop = asyncio.get_running_loop()
-    state = {"close": False}
+
+    try:
+        server_init = await vnc_server_init(reader, writer, password)
+    except Exception as exc:
+        try:
+            writer.close()
+        except Exception:
+            pass
+        await ws.send(json.dumps({"t": "error", "msg": f"VNC auth failed: {exc}"}))
+        return
+
+    # The wasm client only knows type 1; present a synthetic no-auth
+    # handshake whose ServerInit is the real one.
+    await ws.send(b"RFB 003.008\n" + bytes([1, 1]) + server_init)
+
+    state = {"close": False, "reader": None}
+    discard = 2  # browser's chosen + ClientInit; the bridge sent its own
+    ready = asyncio.Event()
+    buffered = bytearray()
 
     async def _vnc_reader():
         try:
@@ -632,6 +698,9 @@ async def _vnc_handler(ws) -> None:
                 data = await reader.read(65536)
                 if not data:
                     break
+                if not ready.is_set():
+                    buffered.extend(data)
+                    continue
                 await ws.send(data)
         except Exception as exc:
             print("vnc reader error:", exc, flush=True)
@@ -642,10 +711,29 @@ async def _vnc_handler(ws) -> None:
                 pass
 
     async def _vnc_writer():
+        nonlocal discard
         try:
             while True:
                 msg = await ws.recv()
-                if isinstance(msg, bytes):
+                if isinstance(msg, (bytes, bytearray)):
+                    if discard > 0:
+                        n = min(discard, len(msg))
+                        discard -= n
+                        msg = msg[n:]
+                        if discard > 0:
+                            continue
+                        # The browser's chosen/ClientInit are consumed; the
+                        # real session is ready.  Flush any server data that
+                        # arrived early, then tell the browser it can send.
+                        ready.set()
+                        if buffered:
+                            await ws.send(bytes(buffered))
+                            buffered.clear()
+                        await ws.send(json.dumps({"t": "ready"}))
+                        if msg:
+                            writer.write(msg)
+                            await writer.drain()
+                        continue
                     writer.write(msg)
                     await writer.drain()
                 else:
@@ -665,6 +753,7 @@ async def _vnc_handler(ws) -> None:
                 pass
 
     rt = asyncio.create_task(_vnc_reader())
+    state["reader"] = rt
     wt = asyncio.create_task(_vnc_writer())
     done, pending = await asyncio.wait({rt, wt}, return_when=asyncio.FIRST_COMPLETED)
     for t in pending:
@@ -832,6 +921,13 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         if not supplied:
             return None
         load_accounts()
+        sess = self._session_for(supplied)
+        if sess is not None:
+            acct = next((a for a in ACCOUNTS if a.get("id") == sess.get("account")), None)
+            if acct is not None:
+                if not acct.get("enabled", True):
+                    return {"kind": "disabled", "account": acct, "label": acct.get("label")}
+                return {"kind": "account", "account": acct, "label": acct.get("label")}
         acct = ACCOUNT_INDEX.get(token_sha256(supplied))
         if acct is not None:
             if not acct.get("enabled", True):
@@ -926,6 +1022,116 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         day = time.strftime("%Y-%m-%d")
         st["bytes"][day] = st["bytes"].get(day, 0) + int(n)
         append_usage({"ts": time.time(), "account": acct["id"], "bytes": int(n)})
+
+    def _session_for(self, supplied: str | None) -> dict | None:
+        if not supplied:
+            return None
+        th = token_sha256(supplied)
+        now = time.time()
+        with SESSIONS_LOCK:
+            sess = SESSIONS.get(th)
+            if sess is None:
+                return None
+            if sess["expires"] <= now:
+                SESSIONS.pop(th, None)
+                return None
+            return dict(sess)
+
+    def _login_allowed(self) -> bool:
+        now = time.monotonic()
+        with LOGIN_LOCK:
+            dq = LOGIN_FAILURES.setdefault(self._client_key(), collections.deque())
+            while dq and now - dq[0] > LOGIN_WINDOW:
+                dq.popleft()
+            return len(dq) < LOGIN_MAX_ATTEMPTS
+
+    def _record_login_failure(self) -> None:
+        now = time.monotonic()
+        with LOGIN_LOCK:
+            dq = LOGIN_FAILURES.setdefault(self._client_key(), collections.deque())
+            dq.append(now)
+            while dq and now - dq[0] > LOGIN_WINDOW:
+                dq.popleft()
+
+    def _clear_login_failures(self) -> None:
+        with LOGIN_LOCK:
+            LOGIN_FAILURES.pop(self._client_key(), None)
+
+    def _login_post(self) -> None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 4096:
+            self._fail(413, "login body too large")
+            return
+        raw = self.rfile.read(length) if length else b""
+        try:
+            req = json.loads(raw.decode("utf-8"))
+        except Exception:  # noqa: BLE001
+            self._fail(400, "body must be JSON")
+            return
+        if not isinstance(req, dict):
+            self._fail(400, "body must be a JSON object")
+            return
+        username = str(req.get("username") or req.get("label") or "").strip()
+        password = str(req.get("password") or "")
+        if not username or not password:
+            self._fail(400, "username and password are required")
+            return
+        if not self._login_allowed():
+            body = json.dumps({"ok": False, "error": "too many attempts"}).encode()
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Retry-After", "60")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        load_accounts()
+        acct = next((a for a in ACCOUNTS if str(a.get("label") or "").lower() == username.lower()), None)
+        if acct is None or not acct.get("enabled", True) or not verify_password(password, acct.get("password_hash")):
+            self._record_login_failure()
+            time.sleep(0.25)
+            self._json(401, json.dumps({"ok": False, "error": "invalid username or password"}).encode())
+            return
+        assert acct is not None
+        token = secrets.token_urlsafe(32)
+        with SESSIONS_LOCK:
+            SESSIONS[token_sha256(token)] = {
+                "account": acct.get("id"),
+                "label": acct.get("label"),
+                "expires": time.time() + LOGIN_SESSION_TTL,
+            }
+        self._clear_login_failures()
+        body = json.dumps({
+            "ok": True,
+            "authenticated": True,
+            "mode": "password",
+            "account": {"id": acct.get("id"), "label": acct.get("label")},
+        }).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Set-Cookie",
+            f"{LOGIN_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={LOGIN_SESSION_TTL}",
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _logout_post(self) -> None:
+        supplied = self._supplied_token()
+        if supplied:
+            with SESSIONS_LOCK:
+                SESSIONS.pop(token_sha256(supplied), None)
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Set-Cookie", f"{LOGIN_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def _whoami(self) -> None:
         ident = self._identify()
@@ -1296,10 +1502,16 @@ class ProxyHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self):  # noqa: N802 (http.server naming)
         path = self.path.split("?", 1)[0]
+        if path == "/logout":
+            self._logout_post()
+            return
+        if path == "/login":
+            self._fail(405, "POST /login is required")
+            return
         if path in PROTECTED_PATHS:
             if not self._gate(path):
                 return
-        elif (PROXY_TOKEN or TOKENS or ACCOUNTS_FILE) and path in ("/", "/qminsky_os.html") and not self._authorized():
+        elif path in ("/", "/qminsky_os.html"):
             qs = parse_qs(urlsplit(self.path).query)
             supplied = (qs.get("token") or [""])[0]
             ident = self._identify(supplied) if supplied else None
@@ -1312,8 +1524,14 @@ class ProxyHandler(SimpleHTTPRequestHandler):
                 self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
-            self._fail(401, "open /qminsky_os.html?token=<QMS_PROXY_TOKEN> once")
-            return
+            if ACCOUNTS_FILE:
+                # No credential yet: serve the desktop shell so its boot gate
+                # can show the username/password form and call /login (which
+                # sets the same HttpOnly cookie). Host services stay gated.
+                pass
+            elif PROXY_TOKEN or TOKENS:
+                self._fail(401, "open /qminsky_os.html?token=<QMS_PROXY_TOKEN> once")
+                return
         if path == "/whoami":
             self._whoami()
             return
@@ -1345,6 +1563,12 @@ class ProxyHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if path == "/login":
+            self._login_post()
+            return
+        if path == "/logout":
+            self._logout_post()
+            return
         if path in PROTECTED_PATHS and not self._gate(path):
             return
         length = int(self.headers.get("Content-Length") or 0)

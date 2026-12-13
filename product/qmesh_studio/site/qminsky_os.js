@@ -8840,14 +8840,18 @@ function makeVncApp(opts = {}) {
   let img32 = null;
   let fbW = 0;
   let fbH = 0;
+  let fbW0 = 0;
+  let fbH0 = 0;
   let statusEl = null;
   let bodyHostEl = null;
   let bodyPortEl = null;
+  let bodyPassEl = null;
+  let password = '';
+  let awaitBridgeReady = false;
   let versionBytes = null;
   let wasmLoading = null;
   let mouseDown = 0;
   let serverBuf = new Uint8Array(0);
-  let hsChosen = false;
   let hsInit = false;
 
   const ensureWasm = () => {
@@ -8895,7 +8899,16 @@ function makeVncApp(opts = {}) {
     if (!ex || !canvas) return;
     const w = ex.vnc_vnc_fb_w();
     const h = ex.vnc_vnc_fb_h();
-    if (!w || !h) return;
+    if (!w || !h) {
+      // The wasm may not publish the ServerInit dimensions until the first
+      // framebuffer update; request one using the dimensions from the
+      // synthetic handshake so the server sends pixels.
+      if (fbW0 && fbH0 && !furSent) {
+        furSent = true;
+        send(new Uint8Array([3, 0, 0, 0, 0, 0, 0, (fbW0 >> 8) & 255, fbW0 & 255, (fbH0 >> 8) & 255, fbH0 & 255]));
+      }
+      return;
+    }
     if (fbW !== w || fbH !== h) {
       fbW = w;
       fbH = h;
@@ -8946,6 +8959,14 @@ function makeVncApp(opts = {}) {
   const connect = async () => {
     host = (bodyHostEl && bodyHostEl.value) || '127.0.0.1';
     port = (bodyPortEl && bodyPortEl.value) || '5900';
+    password = (bodyPassEl && bodyPassEl.value) || '';
+    hsInit = false;
+    serverBuf = new Uint8Array(0);
+    awaitBridgeReady = false;
+    furSent = false;
+    fbW = 0;
+    fbH = 0;
+    connected = false;
     statusEl.textContent = 'loading client…';
     try {
       await ensureWasm();
@@ -8959,14 +8980,28 @@ function makeVncApp(opts = {}) {
     ws = new WebSocket(url);
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => {
-      connected = true;
-      statusEl.textContent = `connected: ${host}:${port}`;
+      statusEl.textContent = `connecting to ${host}:${port}…`;
+      // The bridge accepts an optional JSON auth frame before the RFB
+      // version; it uses the VNC type-2 password and presents a no-auth
+      // type-1 handshake to this wasm client.
+      if (password) send(JSON.stringify({t: 'auth', password}));
       send(versionBytes);
     };
     ws.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
         let obj = null;
         try { obj = JSON.parse(ev.data); } catch (e) { return; }
+        if (obj && obj.t === 'ready') {
+          awaitBridgeReady = false;
+          connected = true;
+          statusEl.textContent = `connected: ${host}:${port}`;
+          if (fbW0 && fbH0 && !furSent) {
+            furSent = true;
+            send(new Uint8Array([3, 0, 0, 0, 0, 0, 0, (fbW0 >> 8) & 255, fbW0 & 255, (fbH0 >> 8) & 255, fbH0 & 255]));
+          }
+          render();
+          return;
+        }
         if (obj && obj.t === 'error') disconnect('error: ' + obj.msg);
         else if (obj && obj.t === 'exit') disconnect(`session closed (exit ${obj.code})`);
         return;
@@ -8985,52 +9020,41 @@ function makeVncApp(opts = {}) {
         return feedServer(serverBuf);
       };
       let reply = 0;
-      window.__vncdbg = window.__vncdbg || [];
-      window.__vncdbg.push('MSG len=' + data.length + ' serverBuf=' + serverBuf.length + ' hsChosen=' + hsChosen + ' hsInit=' + hsInit);
       if (!hsInit) {
-        // Handshake (harness model): feed the cumulative stream INCLUDING the
-        // client's chosen type, the server's 4-byte SecurityResult and the
-        // client's ClientInit.  The app sends the chosen + ClientInit to the
-        // server directly (the wasm does not emit them in the full-stream path)
-        // and feeds the full stream to the wasm in one go.  The SecurityResult
-        // is fed to the wasm but NOT sent to the server (it is server->client).
         const merged = new Uint8Array(serverBuf.length + data.length);
         merged.set(serverBuf, 0);
         merged.set(data, serverBuf.length);
         serverBuf = merged;
-        if (!hsChosen && serverBuf.length >= 14) {
+        if (serverBuf.length >= 14) {
           const n = serverBuf[12];
-          if (13 + n <= serverBuf.length) {
-            let chosen = 0;
-            for (let i = 13; i < 13 + n; i++) if (serverBuf[i] === 2) { chosen = 2; break; }
-            hsChosen = chosen;
-            send(new Uint8Array([chosen])); // client->server: chosen security type
-          }
-        }
-        if (hsChosen) {
-          const secEnd = 12 + 1 + serverBuf[12];
-          if (serverBuf.length >= secEnd + 28) {
-            // The fb_server/harness omit the 4-byte SecurityResult and send the
-            // ServerInit right after the list; a real VNC-auth server sends it.
-            // Detect which by peeking: a SecurityResult is 00 00 00 00/01,
-            // otherwise the stream is already at the ServerInit (width!=0).
-            const secBytes = serverBuf.slice(secEnd, secEnd + 4);
-            const hasSec = secBytes.length === 4 && secBytes[0] === 0 && secBytes[1] === 0 && secBytes[2] === 0 && (secBytes[3] === 0 || secBytes[3] === 1);
-            const siStart = hasSec ? secEnd + 4 : secEnd;
-            // full = banner + security list + chosen + ClientInit 1 + ServerInit 28
-            // (no SecurityResult -- the wasm parser desyncs if it is included)
-            const full = new Uint8Array(secEnd + 30);
-            full.set(serverBuf.slice(0, secEnd), 0);   // banner + security list
-            full[secEnd] = hsChosen;                   // chosen security type
-            full[secEnd + 1] = hsChosen;               // ClientInit (client->server)
-            full.set(serverBuf.slice(siStart, siStart + 28), secEnd + 2); // ServerInit
-            window.__vncdbg.push('FULL hasSec=' + hasSec + ' len=' + full.length);
-            reply = feedServer(full);
-            window.__vncdbg.push('FULL len=' + full.length + ' bytes=' + Array.from(full.slice(0, 20)).join(',') + '... tail=' + Array.from(full.slice(-10)).join(','));
-            send(new Uint8Array([hsChosen])); // ClientInit (client->server)
-            if (reply && reply.length) send(reply);
-            hsInit = true;
+          const siStart = 12 + 1 + n;
+          if (serverBuf.length >= siStart + 28 && n === 1 && serverBuf[13] === 1) {
+            // The bridge authenticates to the real server (type 2 when a
+            // password was supplied) and presents this synthetic type-1
+            // handshake.  Build the wasm's cumulative stream as banner/list
+            // + ClientInit(0) + ServerInit(28): the harness stream omits
+            // both the chosen type and the server's SecurityResult, and
+            // including either desyncs the parser.  The bridge consumes the
+            // client's chosen/ClientInit and sends "ready" before frames flow.
+            const full = new Uint8Array(siStart + 29);
+            full.set(serverBuf.slice(0, siStart), 0);   // banner + security list
+            full[siStart] = 0;                         // ClientInit (shared desktop)
+            full.set(serverBuf.slice(siStart, siStart + 28), siStart + 1);
+            fbW0 = (full[siStart + 1] << 8) | full[siStart + 2];
+            fbH0 = (full[siStart + 3] << 8) | full[siStart + 4];
             serverBuf = full;
+            const reply = feedServer(full);
+            send(new Uint8Array([1, 0]));              // chosen 1 + ClientInit 0
+            // The wasm's reply to the synthetic stream is not a real client
+            // frame; forwarding it would corrupt the RFB stream, so it is
+            // dropped here.  The bridge consumes the chosen/ClientInit and
+            // the real server sees only genuine framebuffer traffic.
+            awaitBridgeReady = true;
+            hsInit = true;
+            return;
+          }
+          if (n !== 1 || serverBuf[13] !== 1) {
+            disconnect('unsupported VNC security (host bridge expects type 1)');
             return;
           }
         }
@@ -9054,9 +9078,10 @@ function makeVncApp(opts = {}) {
     mount(body, win) {
       body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
         <div style="display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex:0 0 auto;flex-wrap:wrap">
-          <span style="font-weight:600">🖥 VNC</span>
+          <span style="font-weight:600">🖥 Remote Desktop</span>
           <input class="input" data-host value="${esc(host)}" placeholder="host" aria-label="VNC host" style="flex:0 1 160px" />
           <input class="input" data-port value="${esc(port)}" placeholder="port" aria-label="VNC port" style="flex:0 1 90px" />
+          <input class="input" data-password type="password" placeholder="password" aria-label="VNC password" style="flex:0 1 140px" />
           <button class="btn primary" data-connect>Connect</button>
           <span class="dim" data-status style="font-size:12px">loading…</span>
         </div>
@@ -9065,13 +9090,15 @@ function makeVncApp(opts = {}) {
         </div>
         <div style="display:flex;gap:6px;padding:8px;border-top:1px solid var(--line);flex:0 0 auto">
           <button class="btn ghost" data-close>Disconnect</button>
-          <span class="app-hint">SVL RFB client (vnc2.wasm) · binary frames via the host bridge</span>
+          <span class="app-hint">SVL RFB client (vnc2.wasm) · VNC password auth via the host bridge</span>
         </div>
       </div>`;
       const bodyHost = body.querySelector('[data-host]');
       const bodyPort = body.querySelector('[data-port]');
+      const bodyPass = body.querySelector('[data-password]');
       bodyHostEl = bodyHost;
       bodyPortEl = bodyPort;
+      bodyPassEl = bodyPass;
       statusEl = body.querySelector('[data-status]');
       canvas = body.querySelector('[data-canvas]');
       ctx = canvas.getContext('2d');
@@ -11764,6 +11791,117 @@ async function loadIdentityChip() {
   } catch (e) { /* identity endpoint not served (static dev server) */ }
 }
 
+/* ---- host sign-in gate (username/password when the proxy runs accounts) ---- */
+let authGateOpen = false;
+
+function loginErrorMessage(status) {
+  if (status === 429) return 'Too many sign-in attempts. Wait a moment and try again.';
+  if (status === 403) return 'That account is disabled or not allowed.';
+  if (status === 401) return 'Invalid username or password.';
+  if (status === 400) return 'Sign-in needs a username and password.';
+  return 'Sign in failed (HTTP ' + status + ').';
+}
+
+function setAuthGate(open) {
+  if (authGateOpen === open) return;
+  authGateOpen = open;
+  const gate = document.getElementById('loginGate');
+  const desktop = document.getElementById('desktop');
+  if (gate) gate.hidden = !open;
+  if (desktop) desktop.inert = open;
+  document.body.classList.toggle('gate-open', open);
+  if (open) {
+    const err = document.getElementById('loginError');
+    if (err) { err.hidden = true; err.textContent = ''; }
+    const user = document.getElementById('loginUser');
+    if (user) setTimeout(() => { try { user.focus(); } catch (e) {} }, 30);
+  }
+}
+
+async function submitLogin(event) {
+  event.preventDefault();
+  if (!authGateOpen) return;
+  const user = document.getElementById('loginUser');
+  const pass = document.getElementById('loginPass');
+  const btn = document.getElementById('loginSubmit');
+  const err = document.getElementById('loginError');
+  if (!user || !pass || !btn) return;
+  btn.disabled = true;
+  const label = btn.textContent;
+  btn.textContent = 'Signing in…';
+  if (err) { err.hidden = true; err.textContent = ''; }
+  try {
+    const r = await fetch('/login', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: user.value, password: pass.value })
+    });
+    try { await r.json(); } catch (e) { /* error body may not be JSON */ }
+    if (r.ok) {
+      setAuthGate(false);
+      await loadIdentityChip();
+      if (OS.ready && typeof renderTaskbar === 'function') renderTaskbar();
+      return;
+    }
+    if (err) {
+      err.textContent = loginErrorMessage(r.status);
+      err.hidden = false;
+    }
+  } catch (e) {
+    if (err) { err.textContent = 'Cannot reach the host sign-in service.'; err.hidden = false; }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
+  }
+}
+
+function installLoginGate() {
+  const gate = document.getElementById('loginGate');
+  if (!gate || gate.dataset.wired === '1') return;
+  gate.dataset.wired = '1';
+  const form = document.getElementById('loginForm');
+  if (form) form.addEventListener('submit', submitLogin);
+  document.addEventListener('keydown', (e) => {
+    if (!authGateOpen) return;
+    const t = e.target;
+    if (t && t.closest && t.closest('#loginGate')) return;
+    e.preventDefault();
+    e.stopPropagation();
+  }, true);
+}
+
+async function checkAuthGate() {
+  if (authGateOpen) return;
+  let r;
+  try {
+    r = await fetch('/whoami', { cache: 'no-store', credentials: 'same-origin' });
+  } catch (e) {
+    return; // static/dev server or no host: leave the desktop open
+  }
+  if (!r.ok) return;
+  let j;
+  try { j = await r.json(); } catch (e) { return; }
+  if (!j) return;
+  if (j.authenticated) return;
+  installLoginGate();
+  if (j.mode === 'accounts') {
+    const foot = document.getElementById('loginFoot');
+    if (foot) foot.textContent = 'Host accounts';
+    setAuthGate(true);
+    return;
+  }
+  if (j.mode === 'token') {
+    const form = document.getElementById('loginForm');
+    if (form) form.hidden = true;
+    const sub = document.getElementById('loginGateSub');
+    if (sub) sub.textContent = 'This desktop requires a host token. Open it once with ?token=… or ask your administrator.';
+    const foot = document.getElementById('loginFoot');
+    if (foot) foot.textContent = 'Token mode';
+    setAuthGate(true);
+  }
+}
+
 async function boot() {
   const t0 = performance.now();
   window.__bootMarks = [];
@@ -11773,6 +11911,7 @@ async function boot() {
     bootEl.removeAttribute('aria-hidden');
   }
   setBoot(0.04, 'reading qminsky control plane…', 'qminsky_qsim_batch.wasm · qminsky_grover256.wasm');
+  checkAuthGate();
   bootMark('start');
   // Warm the SVL/WASM browser engine after the desktop is up, not during
   // boot: compiling browser.wasm is synchronous on the main thread and would
@@ -11847,6 +11986,7 @@ async function boot() {
   window.addEventListener('beforeunload', saveWorkspace);
   restoreWorkspace();
   loadIdentityChip();
+  checkAuthGate();
 
   OS.ready = true;
   OS.running = true;

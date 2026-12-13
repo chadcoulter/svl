@@ -44,10 +44,12 @@ def free_port():
     return port
 
 
-def call(url, method="GET", token=None, body=None, timeout=10):
+def call(url, method="GET", token=None, body=None, timeout=10, cookie=None):
     req = urllib.request.Request(url, method=method)
     if token:
         req.add_header("X-QMS-Token", token)
+    if cookie:
+        req.add_header("Cookie", cookie)
     data = None
     if body is not None:
         data = json.dumps(body).encode()
@@ -133,8 +135,9 @@ def main():
             check("whoami identifies the account", code == 200 and body.get("account", {}).get("label") == "alice", body)
             check("whoami reports quotas", body.get("account", {}).get("quotas", {}).get("requests_per_min") == 4, body.get("account"))
 
-            code, _, _ = call(base + "/qminsky_os.html")
-            check("html without a token is 401 in accounts mode", code == 401, code)
+            code, body, _ = call(base + "/qminsky_os.html")
+            check("html without a token is served for the in-OS gate",
+                  code == 200 and 'id="loginGate"' in body, code)
 
             code, _, _ = call(base + "/anchors", token=alice_tok)
             check("anchors GET counts as a request", code == 200, code)
