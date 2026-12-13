@@ -2495,6 +2495,8 @@ const HELP = {
   qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec space [shots] · qec phase · qec shor [shots] · qec fault',
   bench: 'scheduler benchmark: marginal vs constraint-projected joint dispatch [seeds]',
   spawn: 'spawn N scheduled jobs [N] [units]',
+  learn: 'tune the angle weights on measured outcomes, gate on a held-out seed set',
+  policy: 'show the current angle weights',
   work: 'list scheduled jobs, violations and misses',
   budget: 'set the CPU slot budget [n]',
   top: 'process table and the last scheduler decisions',
@@ -3104,6 +3106,28 @@ Object.assign(OS.commands, {
       ...qsimBranchRows(rec, runnableProcesses()),
       L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'),
     ];
+  },
+  learn: (tokens, sh) => {
+    if (typeof QLearn === 'undefined' || typeof QBench === 'undefined') {
+      return [L('learn: qm_learn.js/qm_bench.js failed to load', 'err')];
+    }
+    const done = (async () => {
+      await new Promise((r) => setTimeout(r, 30));
+      const o = QLearn.run();
+      const r = o.result;
+      sh.printLine(`policy learning · ${o.ms} ms · train ${r.seeds[0]}-${r.seeds[r.seeds.length - 1]} · ${r.ledger.length} accepted`, 'dim');
+      sh.printLine(`  theta ${JSON.stringify(o.theta)}`, 'out');
+      sh.printLine(`  train objective ${r.base.objective} → ${r.best.objective}`, 'dim');
+      sh.printLine(`  held-out ${o.hold.seeds.length} seeds · ${o.hold.before.mean} → ${o.hold.after.mean} · gain ${o.hold.gain}% · ${o.hold.wins}/${o.hold.seeds.length} faster`, o.keep ? 'ok' : 'warn');
+      sh.printLine(`  blind ${o.blind.seeds.length} seeds · ${o.blind.before.mean} → ${o.blind.after.mean} · gain ${o.blind.gain}% · ${o.blind.wins}/${o.blind.seeds.length} faster`, o.blind.gain > 0 ? 'ok' : 'warn');
+      sh.printLine(`  replay ${o.replay.ok ? 'MATCH' : 'MISMATCH'} · ${o.keep ? 'policy kept' : 'reverted to fixed weights'}`,
+        o.replay.ok && o.keep ? 'ok' : 'warn');
+    })();
+    return { __tpAsync: true, done };
+  },
+  policy: () => {
+    if (typeof QMany === 'undefined') return [L('policy: qmany module missing', 'err')];
+    return [L(`policy ${JSON.stringify(QMany.policy())}`, 'dim')];
   },
   spawn: (tokens) => {
     const specs = [

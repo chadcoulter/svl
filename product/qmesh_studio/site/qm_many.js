@@ -91,8 +91,14 @@
   // Angles are integer u in [0, 131072): the kernel applies Ry(2*pi*u/131072).
   // Workload-dependent and evolving: priority, memory, wait, pid and step.
   function anglesFor(list, tickId, startTick, step) {
+    // Normalise against the strongest priority in this tick.  Dividing by a
+    // fixed constant saturated every urgent job at 1, which made the priority
+    // weight dead on real workloads (and hid it from the policy learner).
+    let top = 0;
+    for (const p of list) top = Math.max(top, Number(p.priority) || 0);
+    top = top > 0 ? top : 1;
     return list.map((p) => {
-      const prio = Math.min(1, Math.max(0, (Number(p.priority) || 5) / 10));
+      const prio = Math.min(1, Math.max(0, (Number(p.priority) || 0) / top));
       const mem = Math.min(1, Math.max(0, (Number(p.mem) || 0) / 8192));
       const last = p.lastTick == null ? tickId : p.lastTick;
       const wait = Math.min(1, Math.max(0, (tickId - last) / 16));
@@ -1002,6 +1008,12 @@
     share: shareOn, sharedTick, shareState,
     snapshot, restore, snapshotTo, restoreFrom, forkFrom,
     policy: () => ({ prio: policy.prio, mem: policy.mem, wait: policy.wait }),
+    setPolicy: (t) => {
+      if (!t) return;
+      for (const k of ['prio', 'mem', 'wait']) {
+        if (Number.isFinite(Number(t[k]))) policy[k] = Math.max(0.05, Math.min(4, Number(t[k])));
+      }
+    },
     tamperNext: () => { share.tamperNext = true; },
     last: () => state.last,
     stats: () => ({ calls: state.calls, totalMs: state.totalMs, epoch: state.epoch, history: state.history.length }),

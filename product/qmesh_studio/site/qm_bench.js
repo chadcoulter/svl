@@ -18,7 +18,9 @@
   const BUDGET = 3;
   const MAX_TICKS = 400;
 
-  function jobs() {
+  function jobs(opts) {
+    const base = (opts && opts.base) || 120;
+    const step = (opts && opts.step) || 10;
     return [
       { name: 'editor', units: 20, cpu: 1, claim: null, deadline: 120 },
       { name: 'build', units: 20, cpu: 2, claim: 'gpu', deadline: 130 },
@@ -28,7 +30,8 @@
       { name: 'sync', units: 20, cpu: 1, claim: 'net', deadline: 150 },
       { name: 'train', units: 20, cpu: 2, claim: null, deadline: 160 },
       { name: 'audit', units: 20, cpu: 1, claim: null, deadline: 160 },
-    ].map((j, i) => ({ ...j, pid: i + 1, left: j.units, done: 0 }));
+    ].map((j, i) => ({ ...j, pid: i + 1, left: j.units, done: 0,
+      deadline: base + i * step }));
   }
 
   function rng(seed) {
@@ -65,8 +68,8 @@
     };
   }
 
-  function run(mode, maxTicks, seed) {
-    const state = jobs();
+  function run(mode, maxTicks, seed, opts) {
+    const state = jobs(opts);
     const rand = rng(seed ^ 0x9e3779b9);
     let collisions = 0;
     let wasted = 0;

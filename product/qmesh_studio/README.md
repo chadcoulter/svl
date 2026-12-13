@@ -459,6 +459,27 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   p=0.20, 17-23% naive vs 9.3-10.3% encoded; p=0 gave 0/0. Constraint
   violations stayed 0 in those runs because an encoded decision that would
   break the budget or duplicate a claim falls back to the measured bit.
+Policy learning closes the feedback loop: `learn` searches the three angle
+  weights against measured completion on seeds 101-110 (45-point grid plus a
+  local refinement), then reports two seed sets it never trained on — 8
+  held-out seeds (4242-4245, 5001-5004) for the accept/reject decision and 8
+  blind seeds (7001-7008) printed as confirmation. Measured: train objective
+  66.38 → 60.06; held-out 66.05 → 61.26 (−7.3%, 6/8 seeds faster); blind
+  65.44 → 61.37 (−6.2%, 8/8 faster); a third untouched set (8001-8006) gave
+  67.8 → 61.0 (−10.1%) on loose deadlines and 65.9 → 60.6 with misses
+  6.0 → 5.7 on tight ones. The tuned weights {prio 0.25, mem 2.125, wait 0.5}
+  are kept only if the held-out gain is at least 3%, otherwise the fixed
+  weights are restored; `policy` prints the current weights and `bench`
+  re-measures under them (joint 60.24 mean, 0 collisions — the 64.6 quoted
+  above was measured before the normalisation fix below). Each accepted step
+  is recorded and re-scored (`replay MATCH`; a tampered recorded value fails).
+  This pass also found why the weights looked dead: priority was divided by a
+  fixed constant, so every urgent job saturated at 1 and `policy.prio` had no
+  effect at all. Normalising against the strongest priority in the tick made
+  the knob live; only then did the search have anything to tune. Caveat: this
+  is the 8-job synthetic benchmark with a mean-completion objective — the
+  learner is not yet wired into the live job loop, and it does not tune epoch
+  length, the constraint mask or the decoder.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr
