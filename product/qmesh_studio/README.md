@@ -459,6 +459,21 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   p=0.20, 17-23% naive vs 9.3-10.3% encoded; p=0 gave 0/0. Constraint
   violations stayed 0 in those runs because an encoded decision that would
   break the budget or duplicate a claim falls back to the measured bit.
+Fault tolerance now covers the whole decision, not one bit: `qsim many
+  encmode set` runs three measurement shots per bit of the dispatch set and
+  majority-votes each of them, so every dispatched job's bit carries the
+  repetition code. Measured over 2,000 live ticks with 9 active bits at
+  p=0.05: per-bit 5.06% → 0.65% (theory 5.0 -> 0.725) and whole-set error
+  (any bit wrong) 38.3% → 5.65%; at p=0.10 9.72% -> 2.58% and 59.7% → 21.3%;
+  at p=0.20 19.7% -> 10.7% and 87.1% -> 63.8%; p=0 gave 0/0 on both. The
+  joint draw was checked independently: P(2 of 3 votes flip) 0.0289/0.0074/
+  0.1036 against theory 0.028/0.00725/0.104. `qsim many encmode bit` restores
+  the single-bit path and `qsim many ft` prints whichever mode is active.
+  This is repetition coding on the measured set — the same law, applied to
+  every bit — not a stronger code; a real quantum improvement needs a code
+  that fits the 12-qubit register, which repetition does not (9 bits × 3 =
+  27 qubits). Under it a corrupted set that breaks the budget still falls
+  back to the ideal measurement, so encoded decisions stay feasible.
 Policy learning closes the feedback loop: `learn` searches the three angle
   weights against measured completion on seeds 101-110 (45-point grid plus a
   local refinement), then reports two seed sets it never trained on — 8

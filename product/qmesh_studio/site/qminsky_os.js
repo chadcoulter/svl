@@ -73,9 +73,12 @@ const OS = {
   cpuBudget: 4,
   schedProject: true,
   schedFault: 0,
+  schedEncMode: 'bit',
   ftTicks: 0,
   ftNaive: 0,
   ftEnc: 0,
+  ftNaiveSet: 0,
+  ftEncSet: 0,
   schedViolations: 0,
   schedMisses: 0,
   schedEncoded: false,
@@ -3037,13 +3040,28 @@ Object.assign(OS.commands, {
         }
         if (arg === 'fault') {
           OS.schedFault = Math.max(0, Math.min(0.5, parseFloat(tokens[3] || '0.05') || 0));
-          OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0;
+          OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0; OS.ftNaiveSet = 0; OS.ftEncSet = 0;
           return [L(`decision fault rate ${OS.schedFault} · stats reset`, 'ok')];
+        }
+        if (arg === 'encmode') {
+          const m = (tokens[3] || '').toLowerCase();
+          if (m !== 'set' && m !== 'bit') return [L('usage: qsim many encmode set|bit', 'warn')];
+          OS.schedMode = 'qmany';
+          OS.schedEncMode = m;
+          OS.ftTicks = 0; OS.ftNaiveSet = 0; OS.ftEncSet = 0;
+          return [L(`encoded coverage: ${m === 'set' ? 'whole dispatch set (3 shots per bit)' : 'one decision bit'}`, 'ok')];
         }
         if (arg === 'ft') {
           const t = OS.ftTicks || 0;
           const pct = (n) => (t ? (n / t * 100).toFixed(3) + '%' : '—');
-          return [L(`ft dispatch · ticks ${t} · naive flips ${pct(OS.ftNaive)} · encoded flips ${pct(OS.ftEnc)} · p ${OS.schedFault} · encoded ${OS.schedEncoded ? 'on' : 'off'}`, 'dim')];
+          const setMode = (OS.schedEncMode || 'bit') === 'set';
+          const head = `ft dispatch · ticks ${t} · p ${OS.schedFault} · encoded ${OS.schedEncoded ? 'on' : 'off'} · coverage ${setMode ? 'set' : 'bit'}`;
+          if (setMode) {
+            return [L(head, 'dim'),
+              L(`  per decision (any of ${OS.lastRec && OS.lastRec.ft && OS.lastRec.ft.mode === 'set' ? OS.lastRec.ft.bp : '—'} bits wrong) · naive ${pct(OS.ftNaiveSet)} · encoded ${pct(OS.ftEncSet)}`, 'dim')];
+          }
+          return [L(head, 'dim'),
+            L(`  per decision (one bit) · naive flips ${pct(OS.ftNaive)} · encoded flips ${pct(OS.ftEnc)}`, 'dim')];
         }
         if (arg === 'project') {
           OS.schedProject = (tokens[3] || 'on').toLowerCase() !== 'off';
@@ -5061,7 +5079,7 @@ function schedulerTick(tickId, force = false) {
         const tickList = runnable.map((p, i) => ({ pid: p.pid, name: p.name, priority: p.priority,
           mem: p.mem, lastTick: p.lastTick, work: p.work, ft: i === ftIndex }));
         const rec = QMany.tickMasked(tickList, tickId, project ? liveAllowed(tickList) : null,
-          (tickId * 2654435761) | 0, !project, !!OS.schedEncoded, Number(OS.schedFault) || 0);
+          (tickId * 2654435761) | 0, !project, !!OS.schedEncoded, Number(OS.schedFault) || 0, OS.schedEncMode || 'bit');
         recs = rec ? [rec] : [];
         OS.lastMulti = rec ? {
           tickId, passes: 1, recs, passLists: [], mode: 'qmany',
@@ -5105,8 +5123,14 @@ function schedulerTick(tickId, force = false) {
   OS.lastRec2 = recs[1] || null;
   if (recs[0] && recs[0].ft) {
     OS.ftTicks = (OS.ftTicks || 0) + 1;
-    if (recs[0].ft.naive !== recs[0].ft.ideal) OS.ftNaive = (OS.ftNaive || 0) + 1;
-    if (recs[0].ft.enc !== recs[0].ft.ideal) OS.ftEnc = (OS.ftEnc || 0) + 1;
+    const f = recs[0].ft;
+    if (f.mode === 'set') {
+      if (f.naiveErr > 0) OS.ftNaiveSet = (OS.ftNaiveSet || 0) + 1;
+      if (f.encErr > 0) OS.ftEncSet = (OS.ftEncSet || 0) + 1;
+    } else {
+      if (f.naive !== f.ideal) OS.ftNaive = (OS.ftNaive || 0) + 1;
+      if (f.enc !== f.ideal) OS.ftEnc = (OS.ftEnc || 0) + 1;
+    }
   }
   const selected = new Map();
   for (const r of recs) {

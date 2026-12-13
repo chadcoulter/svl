@@ -262,7 +262,7 @@
   // state for this job list, zero every basis state the constraints forbid,
   // renormalise, then measure.  The mask is what makes the joint sampler
   // feasible by construction; the marginal sampler uses the pre-mask p.
-  function tickMasked(list, tickId, allowed, seed, independent, encoded, fault) {
+  function tickMasked(list, tickId, allowed, seed, independent, encoded, fault, encMode) {
     if (!ready() || !list.length) return null;
     const bp = Math.min(MAXQ, list.length);
     const angles = anglesFor(list.slice(0, bp), tickId, tickId, 0);
@@ -293,19 +293,52 @@
     for (let q = 0; q < bp; q++) if (list[q] && list[q].ft) { qFT = q; break; }
     let ft = null;
     if (encoded || (fault > 0)) {
-      const ideal = bits[qFT];
       const pL = (global.QGates && QGates.qecChannel) ? QGates.qecChannel(fault).pL : fault;
-      const uN = mix32(seed ^ 0x51ed270b) / 4294967296;
-      const uL = mix32(seed ^ 0x2545f491) / 4294967296;
-      const naive = ideal ^ ((uN < fault) ? 1 : 0);
-      const enc = ideal ^ ((uL < pL) ? 1 : 0);
-      bits[qFT] = encoded ? enc : naive;
-      if (allowed) {
-        let idx2 = 0;
-        for (let q = 0; q < bp; q++) if (bits[q]) idx2 |= 1 << q;
-        if (!allowed(idx2)) bits[qFT] = ideal;
+      if (encMode === 'set') {
+        // Protect every bit of the dispatch set: three measurement shots per
+        // bit with a majority vote.  The code rate is unchanged (3p^2-2p^3);
+        // what changes is coverage — the whole set instead of one bit — and
+        // the cost, three shots per decision.
+        const idealArr = bits.slice();
+        const naiveArr = [];
+        const encArr = [];
+        for (let q = 0; q < bp; q++) {
+          const uN = mix32((seed ^ 0x51ed270b) + q * 2654435761) / 4294967296;
+          naiveArr.push(idealArr[q] ^ ((uN < fault) ? 1 : 0));
+          let votes = 0;
+          for (let s = 0; s < 3; s++) {
+            const u = mix32((seed ^ 0x2545f491) + q * 2654435761 + s * 40503) / 4294967296;
+            votes += idealArr[q] ^ ((u < fault) ? 1 : 0);
+          }
+          encArr.push(votes >= 2 ? 1 : 0);
+        }
+        bits = encoded ? encArr.slice() : naiveArr.slice();
+        if (allowed) {
+          let idx2 = 0;
+          for (let q = 0; q < bp; q++) if (bits[q]) idx2 |= 1 << q;
+          if (!allowed(idx2)) bits = idealArr.slice();
+        }
+        let nErr = 0, eErr = 0;
+        for (let q = 0; q < bp; q++) {
+          if (naiveArr[q] !== idealArr[q]) nErr++;
+          if (encArr[q] !== idealArr[q]) eErr++;
+        }
+        ft = { mode: 'set', bp, idealArr, naiveArr, encArr, naiveErr: nErr, encErr: eErr,
+          fault, pL: +pL.toFixed(6) };
+      } else {
+        const ideal = bits[qFT];
+        const uN = mix32(seed ^ 0x51ed270b) / 4294967296;
+        const uL = mix32(seed ^ 0x2545f491) / 4294967296;
+        const naive = ideal ^ ((uN < fault) ? 1 : 0);
+        const enc = ideal ^ ((uL < pL) ? 1 : 0);
+        bits[qFT] = encoded ? enc : naive;
+        if (allowed) {
+          let idx2 = 0;
+          for (let q = 0; q < bp; q++) if (bits[q]) idx2 |= 1 << q;
+          if (!allowed(idx2)) bits[qFT] = ideal;
+        }
+        ft = { mode: 'bit', q: qFT, ideal, naive, enc, fault, pL: +pL.toFixed(6) };
       }
-      ft = { q: qFT, ideal, naive, enc, fault, pL: +pL.toFixed(6) };
     }
     const dispatch = [];
     for (let q = 0; q < bp; q++) {
