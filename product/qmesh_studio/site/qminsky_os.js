@@ -655,7 +655,7 @@ function pickBackupFile() {
 
 function sanitizeFS(fs) {
   const src = fs && typeof fs === 'object' ? fs : {};
-  const out = { files: {}, dirs: ['/'], nextId: Number(src.nextId) || 1, rev: Number(src.rev) || 0 };
+  const out = { files: {}, dirs: ['/'], nextId: Number(src.nextId) || 1, rev: Number(src.rev) || 0, deleted: {} };
   const addDir = (d) => {
     const p = normalizePath(d, '/');
     const parts = p.split('/').filter(Boolean);
@@ -671,7 +671,43 @@ function sanitizeFS(fs) {
     out.files[p] = src.files[raw];
     addDir(p.slice(0, p.lastIndexOf('/')) || '/');
   }
+  // Deletion tombstones: a merged save must not resurrect a file that another
+  // tab still carries in its stale copy.  A tombstone is (path -> ms); a file
+  // newer than its tombstone survives (it was edited after the delete).
+  for (const raw of Object.keys(src.deleted || {})) {
+    const p = normalizePath(raw, '/');
+    const ts = Number(src.deleted[raw]) || 0;
+    if (p !== '/' && ts > 0 && !out.files[p]) out.deleted[p] = ts;
+  }
   return out;
+}
+
+function markDeleted(p, ts) {
+  if (!OS.fs.deleted) OS.fs.deleted = {};
+  OS.fs.deleted[normalizePath(p, '/')] = ts;
+}
+
+function applyTombstones(fs) {
+  if (!fs || !fs.files || !fs.deleted) return false;
+  let changed = false;
+  for (const [p, ts] of Object.entries(fs.deleted)) {
+    const meta = fs.files[p];
+    if (meta && (Number(ts) || 0) >= (Number(meta.updated) || 0)) {
+      delete fs.files[p];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+const TOMBSTONE_TTL_MS = 7 * 24 * 3600 * 1000;
+
+function pruneTombstones() {
+  if (!OS.fs.deleted) return;
+  const cut = Date.now() - TOMBSTONE_TTL_MS;
+  for (const [p, ts] of Object.entries(OS.fs.deleted)) {
+    if ((Number(ts) || 0) < cut) delete OS.fs.deleted[p];
+  }
 }
 
 function defaultFS() {
@@ -708,6 +744,7 @@ function initFSSync() {
         if (rev <= (OS.fs.rev || 0)) return;
         try {
           OS.fs = sanitizeFS(data.fs);
+          applyTombstones(OS.fs);
           notifyFSListeners();
         } catch (e) {
           console.warn('qminsky: cross-tab filesystem message invalid', e);
@@ -724,6 +761,7 @@ function initFSSync() {
       const parsed = JSON.parse(event.newValue);
       if (parsed && parsed.files && parsed.dirs && (Number(parsed.rev) || 0) > (OS.fs.rev || 0)) {
         OS.fs = sanitizeFS(parsed);
+        applyTombstones(OS.fs);
         notifyFSListeners();
       }
     } catch (e) {
@@ -742,9 +780,19 @@ function mergeWithStorage() {
   let remote;
   try { remote = JSON.parse(raw); } catch (e) { return; }
   if (!remote || !remote.files || !Array.isArray(remote.dirs)) return;
+  if (!OS.fs.deleted) OS.fs.deleted = {};
+  for (const [p, ts] of Object.entries(remote.deleted || {})) {
+    const np = normalizePath(p, '/');
+    if ((Number(ts) || 0) > (Number(OS.fs.deleted[np]) || 0)) OS.fs.deleted[np] = Number(ts);
+  }
   let changed = false;
   for (const [p, meta] of Object.entries(remote.files)) {
     const np = normalizePath(p, '/');
+    const tomb = Number(OS.fs.deleted[np]) || 0;
+    if (tomb && tomb >= (Number(meta.updated) || 0)) {
+      if (OS.fs.files[np]) { delete OS.fs.files[np]; changed = true; }
+      continue;
+    }
     const local = OS.fs.files[np];
     if (!local) { OS.fs.files[np] = meta; changed = true; }
     else if ((Number(meta.updated) || 0) > (Number(local.updated) || 0)) {
@@ -752,6 +800,7 @@ function mergeWithStorage() {
       changed = true;
     }
   }
+  if (applyTombstones(OS.fs)) changed = true;
   for (const d of remote.dirs) {
     const nd = normalizePath(d, '/');
     if (!OS.fs.dirs.includes(nd)) { OS.fs.dirs.push(nd); changed = true; }
@@ -764,6 +813,8 @@ function mergeWithStorage() {
 
 function saveFS() {
   mergeWithStorage();
+  applyTombstones(OS.fs);
+  pruneTombstones();
   const prevRev = OS.fs.rev || 0;
   try {
     OS.fs.rev = prevRev + 1;
@@ -861,6 +912,7 @@ function writeFileRaw(path, content, append = false) {
   const oldDirs = OS.fs.dirs.slice();
   const oldRev = OS.fs.rev || 0;
   const text = append ? String(old ? old.content : '') + String(content) : String(content);
+  if (OS.fs.deleted && OS.fs.deleted[p]) delete OS.fs.deleted[p];
   OS.fs.files[p] = { content: text, updated: Date.now() };
   ensureDirNoSave(p.slice(0, p.lastIndexOf('/')) || '/');
   if (!saveFS()) {
@@ -925,6 +977,7 @@ function removePath(path) {
   if (!hadFile && !hadDir) return false;
   const oldFiles = fsClone(OS.fs.files);
   const oldDirs = OS.fs.dirs.slice();
+  const oldDeleted = fsClone(OS.fs.deleted || {});
   const oldRev = OS.fs.rev || 0;
   const ts = Date.now();
   const prefix = '/.trash/' + ts + '__';
@@ -945,11 +998,12 @@ function removePath(path) {
       orig: f,
     };
   }
-  for (const f of files) delete OS.fs.files[f];
+  for (const f of files) { markDeleted(f, ts); delete OS.fs.files[f]; }
   OS.fs.dirs = OS.fs.dirs.filter((d) => d !== p && !d.startsWith(p + '/'));
   if (!saveFS()) {
     OS.fs.files = oldFiles;
     OS.fs.dirs = oldDirs;
+    OS.fs.deleted = oldDeleted;
     OS.fs.rev = oldRev;
     return false;
   }
@@ -965,13 +1019,17 @@ function purgePath(path) {
   if (!hadFile && !hadDir) return false;
   const oldFiles = fsClone(OS.fs.files);
   const oldDirs = OS.fs.dirs.slice();
+  const oldDeleted = fsClone(OS.fs.deleted || {});
   const oldRev = OS.fs.rev || 0;
   const prefix = p + '/';
-  for (const f of Object.keys(OS.fs.files)) if (f === p || f.startsWith(prefix)) delete OS.fs.files[f];
+  const gone = Object.keys(OS.fs.files).filter((f) => f === p || f.startsWith(prefix));
+  const now = Date.now();
+  for (const f of gone) { markDeleted(f, now); delete OS.fs.files[f]; }
   OS.fs.dirs = OS.fs.dirs.filter((d) => d !== p && !d.startsWith(prefix));
   if (!saveFS()) {
     OS.fs.files = oldFiles;
     OS.fs.dirs = oldDirs;
+    OS.fs.deleted = oldDeleted;
     OS.fs.rev = oldRev;
     return false;
   }

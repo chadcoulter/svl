@@ -33,7 +33,7 @@ from svl.compiler_wasm import compile_file_to_wasm  # noqa: E402
 
 SVL_SOURCE = os.path.join(HERE, "gitsvl.svl")
 
-R_END, R_OBJ, R_TEXT, R_ERR, R_ENTRY, R_COMMIT, R_TENTRY, R_DIFF, R_RAW = range(9)
+R_END, R_OBJ, R_TEXT, R_ERR, R_ENTRY, R_COMMIT, R_TENTRY, R_DIFF, R_RAW, R_DLINE, R_DIFFMETA, R_IGNORE = range(12)
 
 
 class Reply:
@@ -47,6 +47,9 @@ class Reply:
         self.commits: list[dict] = []
         self.tree_entries: list[dict] = []
         self.diffs: list[tuple[str, str, bytes]] = []
+        self.dlines: list[tuple[str, bytes]] = []
+        self.diff_meta: dict | None = None
+        self.ignored: list[bytes] = []
 
 
 class GitKernel:
@@ -122,6 +125,22 @@ def parse_reply(data: bytes) -> Reply:
         elif tag == R_RAW:
             n, i = _u32(data, i)
             r.raw += data[i:i + n]
+            i += n
+        elif tag == R_DLINE:
+            kind = chr(data[i])
+            i += 1
+            n, i = _u32(data, i)
+            r.dlines.append((kind, data[i:i + n]))
+            i += n
+        elif tag == R_DIFFMETA:
+            oldn, i = _u32(data, i)
+            newn, i = _u32(data, i)
+            r.diff_meta = {"old": oldn, "new": newn, "fallback": bool(data[i])}
+            i += 1
+        elif tag == R_IGNORE:
+            n, i = _u32(data, i)
+            r.ignore = getattr(r, 'ignore', [])
+            r.ignore.append(data[i:i + n])
             i += n
         elif tag == R_ERR:
             n, i = _u32(data, i)
@@ -233,6 +252,27 @@ def pack_index(entries: list[dict]) -> bytes:
         out += bytes.fromhex(e["oid"])
         out += s32_be(len(e["path"]))
         out += e["path"]
+    return bytes(out)
+
+
+def pack_tag(oid_hex: str, tsel: int, name: bytes, tagger: bytes, message: bytes) -> bytes:
+    out = bytearray(bytes.fromhex(oid_hex))
+    out.append(tsel)
+    out += len(name).to_bytes(4, "big") + name
+    out += len(tagger).to_bytes(4, "big") + tagger
+    out += len(message).to_bytes(4, "big") + message
+    return bytes(out)
+
+
+def pack_diff(old: bytes, new: bytes) -> bytes:
+    return len(old).to_bytes(4, "big") + old + len(new).to_bytes(4, "big") + new
+
+
+def pack_ignore(patterns: bytes, paths: list[bytes]) -> bytes:
+    out = bytearray(len(patterns).to_bytes(4, "big") + patterns)
+    out += len(paths).to_bytes(4, "big")
+    for p in paths:
+        out += len(p).to_bytes(4, "big") + p
     return bytes(out)
 
 
@@ -492,6 +532,101 @@ class Suite:
             want.append((int(mode, 8), name.encode(), oid))
         self.check("tree-list entries", got == want, f"{got} != {want}")
 
+    def test_tag(self) -> None:
+        print("annotated tags vs git tag -a")
+        repo = os.path.join(self.tmp, "tag")
+        shutil.rmtree(repo, ignore_errors=True)
+        os.makedirs(repo)
+        git("init", "-q", cwd=repo)
+        open(os.path.join(repo, "a.txt"), "wb").write(b"alpha\n")
+        git("add", "-A", cwd=repo)
+        commit = git("commit-tree", git("write-tree", cwd=repo).strip(), "-m", "c", cwd=repo).strip()
+        tagger = b"root <root@qminsky.local> 1700000000 +0000"
+        env = {"GIT_COMMITTER_NAME": "root", "GIT_COMMITTER_EMAIL": "root@qminsky.local"}
+        git("tag", "-a", "v1", "-m", "release one", commit, cwd=repo, env=env)
+        want = git("rev-parse", "v1", cwd=repo).strip()
+        rep = self.k.call("tag_main", pack_tag(commit, 1, b"v1", tagger, b"release one\n"))
+        got = rep.objects[0][0] if rep.objects else ""
+        self.check("annotated tag oid", got == want, f"{got} != {want}")
+        body = rep.objects[0][1] if rep.objects else b""
+        want_body = subprocess.run(["git", "cat-file", "tag", want], cwd=repo,
+                                   capture_output=True).stdout
+        self.check("annotated tag body", body == want_body, f"{body!r} != {want_body!r}")
+
+    def test_diff(self) -> None:
+        print("line diff vs LCS (ops reconstruct the new text)")
+        cases = [
+            (b"", b""),
+            (b"", b"one\ntwo\n"),
+            (b"one\ntwo\n", b""),
+            (b"a\nb\nc\n", b"a\nb\nc\n"),
+            (b"a\nb\nc\n", b"a\nB\nc\n"),
+            (b"a\nb\nc\n", b"a\nX\nb\nc\n"),
+            (b"a\nb\nc\n", b"a\nc\n"),
+            (b"one\ntwo", b"one\ntwo\n"),
+            (b"x\ny\nz\n", b"z\ny\nx\n"),
+            (bytes(range(40)) + b"\n" + b"tail", b"head\n" + bytes(range(40)) + b"\n"),
+        ]
+        for old, new in cases:
+            rep = self.k.call("diff_main", pack_diff(old, new))
+            rebuilt = b"".join(line + b"\n" for kind, line in rep.dlines if kind in " +")
+            want = new
+            if old or new:
+                # every emitted line carries a newline; the last line may not
+                if new and not new.endswith(b"\n"):
+                    want = new + b"\n"
+                rebuilt = rebuilt
+            self.check(f"diff reconstruct {len(old)}->{len(new)}", rebuilt == want,
+                       f"{rebuilt!r} != {want!r}")
+            ol = new.splitlines()
+            nl = old.splitlines()
+            # LCS length on line lists must explain the +/- counts
+            m, n = len(nl), len(ol)
+            dp = [[0] * (n + 1) for _ in range(m + 1)]
+            for r in range(m - 1, -1, -1):
+                for c in range(n - 1, -1, -1):
+                    dp[r][c] = 1 + dp[r + 1][c + 1] if nl[r] == ol[c] else max(dp[r + 1][c], dp[r][c + 1])
+            lcs = dp[0][0]
+            minus = sum(1 for k, _ in rep.dlines if k == "-")
+            plus = sum(1 for k, _ in rep.dlines if k == "+")
+            self.check(f"diff counts {len(old)}->{len(new)}", minus == m - lcs and plus == n - lcs,
+                       f"-{minus}/+{plus} vs lcs {lcs} of {m}/{n}")
+        # a big input falls back but still reconstructs
+        big_old = b"".join(b"line %d\n" % i for i in range(1200))
+        big_new = big_old.replace(b"line 600\n", b"LINE 600\n")
+        rep = self.k.call("diff_main", pack_diff(big_old, big_new))
+        self.check("diff fallback flagged", rep.diff_meta and rep.diff_meta["fallback"] is True,
+                   str(rep.diff_meta))
+        rebuilt = b"".join(line + b"\n" for kind, line in rep.dlines if kind in " +")
+        self.check("diff fallback reconstructs", rebuilt == big_new)
+
+    def test_ignore(self) -> None:
+        print("gitignore matcher vs git check-ignore")
+        repo = os.path.join(self.tmp, "ignore")
+        shutil.rmtree(repo, ignore_errors=True)
+        os.makedirs(os.path.join(repo, "build"), exist_ok=True)
+        os.makedirs(os.path.join(repo, "dir"), exist_ok=True)
+        os.makedirs(os.path.join(repo, "a", "b"), exist_ok=True)
+        patterns = b"# comment\n*.log\n!keep.log\nbuild/\n/rootonly\ndir/*.tmp\n**/deep\n"
+        open(os.path.join(repo, ".gitignore"), "wb").write(patterns)
+        paths = [b"x.log", b"keep.log", b"sub/y.log", b"build/out.bin", b"a/build/z",
+                 b"rootonly", b"sub/rootonly", b"dir/a.tmp", b"dir/sub/a.tmp",
+                 b"a/b/deep", b"deep", b"src/main.c", b"dir/a.txt"]
+        for p in paths:
+            full = os.path.join(repo, os.fsdecode(p))
+            os.makedirs(os.path.dirname(full) or repo, exist_ok=True)
+            open(full, "wb").write(b"x")
+        git("init", "-q", cwd=repo)
+        want = set()
+        for p in paths:
+            r = subprocess.run(["git", "check-ignore", "-q", "--no-index", os.fsdecode(p)],
+                               cwd=repo, capture_output=True)
+            if r.returncode == 0:
+                want.add(p)
+        rep = self.k.call("ignore_main", pack_ignore(patterns, paths))
+        got = set(rep.ignore)
+        self.check("gitignore set", got == want, f"{sorted(got)} != {sorted(want)}")
+
     def test_negative_controls(self) -> None:
         print("negative controls (mutated kernel must fail)")
         src = open(SVL_SOURCE).read()
@@ -517,6 +652,9 @@ class Suite:
         self.test_index()
         self.test_status()
         self.test_object_readers()
+        self.test_tag()
+        self.test_diff()
+        self.test_ignore()
         self.test_negative_controls()
         print(f"\n{self.checks - self.failures}/{self.checks} checks passed")
         print("RESULT OK" if self.failures == 0 else "RESULT FAIL")

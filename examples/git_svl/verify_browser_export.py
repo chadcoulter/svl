@@ -1,34 +1,39 @@
 #!/usr/bin/env python3
-"""Verify a git repository created by the QMinsky OS SVL git core.
+"""Verify a git repository created by the QMinSky OS SVL git core.
 
 The OS VFS is text-only, so the kernel's objects are stored as base64 of the
-canonical git object body (`<type> <len>\\0` header removed, zlib removed).
-This script rebuilds a byte-exact real git repository from an exported VFS
-snapshot, then asks git itself to validate it.
+canonical git object ("<type> <len>\\0" + body, zlib omitted).  This script
+rebuilds a byte-exact real git repository from an exported VFS snapshot, then
+asks git itself to validate it.
 
 Usage:
-    python3 examples/git_svl/verify_browser_export.py vfs.json [--keep]
-
-vfs.json: {"files": {"/repo/a.txt": "content", "/repo/.git/...": "base64"}, ...}
+    python3 examples/git_svl/verify_browser_export.py vfs.json \
+        --repo /g3 --commits 5 --paths a.txt,.gitignore --removed b.txt \
+        --content a.txt=a2 [--keep]
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import zlib
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("vfs")
     ap.add_argument("--repo", default="/gitdemo", help="repo root inside the VFS")
+    ap.add_argument("--commits", type=int, default=2)
+    ap.add_argument("--paths", default="", help="comma-separated paths in HEAD's tree")
+    ap.add_argument("--removed", default="", help="comma-separated paths that must be gone")
+    ap.add_argument("--content", action="append", default=[], help="path=text checks against HEAD")
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     data = json.load(open(args.vfs))
@@ -38,38 +43,29 @@ def main() -> int:
 
     work = tempfile.mkdtemp(prefix="gitsvl_export_")
     repo = os.path.join(work, "repo")
-    os.makedirs(os.path.join(repo, ".git", "objects"), exist_ok=True)
-    os.makedirs(os.path.join(repo, ".git", "refs", "heads"), exist_ok=True)
+    gitdir = os.path.join(repo, ".git")
+    os.makedirs(os.path.join(gitdir, "objects"), exist_ok=True)
 
-    # worktree files + .git control files
+    files_in_git = {}
     for path, content in files.items():
         if not path.startswith(prefix):
             continue
         rel = path[len(prefix):]
-        if rel == ".git" or rel.startswith(".git/"):
+        if rel.startswith(".git/"):
+            files_in_git[rel[len(".git/"):]] = content
             continue
         dest = os.path.join(repo, rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         open(dest, "wb").write(content.encode())
 
-    gitdir = os.path.join(repo, ".git")
-    for rel in ("HEAD", "config", "description"):
-        if prefix + ".git/" + rel in files:
-            open(os.path.join(gitdir, rel), "w").write(files[prefix + ".git/" + rel])
-    for path, content in files.items():
-        if not path.startswith(prefix + ".git/refs/"):
-            continue
-        rel = path[len(prefix + ".git/"):]
+    for rel, content in files_in_git.items():
         dest = os.path.join(gitdir, rel)
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         open(dest, "w").write(content)
 
-    # objects: base64 of the canonical uncompressed object
-    # ("<type> <len>\0" + body); a loose object file is zlib(canonical).
-    counts = {"commit": 0, "tree": 0, "blob": 0}
-    import hashlib
-    for path, content in files.items():
-        m = re.search(r"/\.git/objects/([0-9a-f]{2})/([0-9a-f]{38})$", path)
+    counts = {"commit": 0, "tree": 0, "blob": 0, "tag": 0}
+    for rel, content in files_in_git.items():
+        m = re.fullmatch(r"objects/([0-9a-f]{2})/([0-9a-f]{38})", rel)
         if not m:
             continue
         oid = m.group(1) + m.group(2)
@@ -83,8 +79,7 @@ def main() -> int:
         os.makedirs(os.path.dirname(out), exist_ok=True)
         open(out, "wb").write(zlib.compress(canon))
 
-    # index: base64 of the v2 index file the kernel built
-    idx = files.get(prefix + ".git/index")
+    idx = files_in_git.get("index")
     if idx:
         open(os.path.join(gitdir, "index"), "wb").write(base64.b64decode(idx.strip()))
 
@@ -107,24 +102,62 @@ def main() -> int:
     fsck = subprocess.run(["git", "fsck", "--strict", "--no-progress"], cwd=repo, env=env,
                           capture_output=True, text=True)
     check("git fsck --strict", fsck.returncode == 0, (fsck.stdout + fsck.stderr).strip())
+
+    head_text = (files.get(prefix + ".git/HEAD", "") or "").strip()
+    m = re.match(r"ref: (refs/heads/.+)$", head_text)
+    branch = m.group(1).split("/")[-1] if m else None
+    expected_head = (files.get(prefix + ".git/" + (m.group(1) if m else ""), "") or "").strip()
     head = git("rev-parse", "HEAD").strip()
-    expected_head = (files.get(prefix + ".git/refs/heads/master", "") or "").strip()
     check("HEAD matches the OS ref", head == expected_head, f"{head} != {expected_head}")
-    log = git("log", "--format=%H %s").strip().splitlines()
-    check("git log walks both commits", len(log) == 2, str(log))
-    check("log subjects", [l.split(" ", 1)[1] for l in log] == ["second commit", "first commit"], str(log))
-    tree = git("ls-tree", "-r", "HEAD").strip().splitlines()
-    paths = [l.split("\t", 1)[1] for l in tree]
-    check("ls-tree -r paths", paths == ["a.txt", "c.txt", "dir/b.txt"], str(paths))
+
+    def refs_under(kind):
+        base = prefix + ".git/refs/" + kind + "/"
+        return {p[len(base):]: (c or "").strip() for p, c in files.items() if p.startswith(base)}
+
+    os_branches = refs_under("heads")
+    git_branches = {}
+    for line in git("for-each-ref", "refs/heads", "--format=%(refname:short) %(objectname)").strip().splitlines():
+        name, oid = line.split()
+        git_branches[name] = oid
+    check("branch refs", branch in os_branches and git_branches == os_branches,
+          f"{git_branches} != {os_branches}")
+
+    os_tags = refs_under("tags")
+    got_tags = git("tag").split()
+    check("tag names", set(os_tags) == set(got_tags), f"{sorted(os_tags)} != {got_tags}")
+    for name, oid in os_tags.items():
+        resolved = git("rev-parse", name).strip()
+        check(f"tag {name} resolves", resolved == oid, f"{resolved} != {oid}")
+        canon = base64.b64decode(files_in_git[f"objects/{oid[:2]}/{oid[2:]}"].strip())
+        typ = canon.split(b" ", 1)[0].decode()
+        if typ == "tag":
+            check(f"tag {name} is annotated", git("cat-file", "-t", name).strip() == "tag")
+            body = git("cat-file", "tag", name)
+            target = re.search(r"^object ([0-9a-f]{40})", body, re.M)
+            check(f"tag {name} peels to a commit",
+                  bool(target) and git("rev-parse", name + "^{commit}").strip() == target.group(1))
+
     status = git("status", "--porcelain").strip()
-    check("worktree clean vs index", status == "", status)
-    tracked = git("ls-files", "-s").strip().splitlines()
-    check("index has 3 entries", len(tracked) == 3, str(tracked))
-    blob = git("cat-file", "-p", "HEAD:a.txt")
-    check("HEAD:a.txt content", blob == "hello2\n", repr(blob))
+    check("worktree clean vs index (ignored files hidden)", status == "", status)
+
+    want_paths = [p for p in args.paths.split(",") if p]
+    if want_paths:
+        tree = git("ls-tree", "-r", "HEAD").strip().splitlines()
+        got_paths = [line.split("\t", 1)[1] for line in tree]
+        check("HEAD tree paths", sorted(got_paths) == sorted(want_paths), f"{got_paths} != {want_paths}")
+    for p in [x for x in args.removed.split(",") if x]:
+        check(f"removed path {p} absent",
+              not os.path.exists(os.path.join(repo, p)) and
+              p not in git("ls-tree", "-r", "--name-only", "HEAD"))
+    for spec in args.content:
+        path, _, want = spec.partition("=")
+        got = git("cat-file", "-p", "HEAD:" + path)
+        check(f"HEAD:{path} content", got == want + "\n" or got == want, repr(got))
+
+    log = git("log", "--format=%H %s").strip().splitlines()
+    check(f"git log has {args.commits} commit(s)", len(log) == args.commits, str(log))
     commit = git("cat-file", "-p", "HEAD")
     check("commit author", "author root <root@qminsky.local>" in commit, commit[:120])
-    check("commit parent", "parent " + log[1].split()[0] in commit, commit[:200])
 
     print("RESULT OK" if failures == 0 else "RESULT FAIL")
     if args.keep or failures:

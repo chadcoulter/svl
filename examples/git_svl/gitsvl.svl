@@ -24,6 +24,9 @@ module gitsvl {
   const R_TENTRY: int = 6
   const R_DIFF: int = 7
   const R_RAW: int = 8
+  const R_DLINE: int = 9
+  const R_DIFFMETA: int = 10
+  const R_IGNORE: int = 11
 
   // ---------------------------------------------------------- host imports
   extern "c" func req_byte(i: int) type int
@@ -60,6 +63,12 @@ module gitsvl {
 
   // ------------------------------------------------------------ SHA-1
   func sha1(msg: int, len: int, out: int) type void {
+    sha1_range(msg, 0, len, out, 0)
+  }
+
+  // SHA-1 over buf[off .. off+len); the block filler reads from the range so
+  // line hashing does not allocate a copy per line.
+  func sha1_range(buf: int, off: int, len: int, out: int, outoff: int) type void {
     let w: int = zeros(80)
     let block: int = zeros(64)
     let h0: int = 1732584193
@@ -74,7 +83,7 @@ module gitsvl {
       while i < 64 {
         let idx: int = bl * 64 + i
         if idx < len then {
-          block[i] = msg[idx] & 255
+          block[i] = buf[off + idx] & 255
         } else {
           block[i] = 0
         }
@@ -156,7 +165,7 @@ module gitsvl {
       let v: int = hs[o]
       let j2: int = 0
       while j2 < 4 {
-        out[o * 4 + j2] = lshr(v, 24 - 8 * j2) & 255
+        out[outoff + o * 4 + j2] = lshr(v, 24 - 8 * j2) & 255
         j2 += 1
       }
       o += 1
@@ -279,6 +288,12 @@ module gitsvl {
       buf_set(tmp, 2, 101)  // e
       buf_set(tmp, 3, 101)  // e
       return 4
+    }
+    if tsel == 4 then {
+      buf_set(tmp, 0, 116)  // t
+      buf_set(tmp, 1, 97)   // a
+      buf_set(tmp, 2, 103)  // g
+      return 3
     }
     buf_set(tmp, 0, 99)     // c
     buf_set(tmp, 1, 111)    // o
@@ -1116,6 +1131,446 @@ module gitsvl {
     }
     emit_byte(R_END)
     free(buf)
+    return 0
+  }
+
+  // --------------------------------------------------------------- op: tag
+  // Annotated tag object: "object <hex>\ntype <t>\ntag <name>\ntagger
+  // <ident>\n\n<message>".  tsel: 1 commit, 2 tree, 3 blob.
+  func tag_main() type int {
+    let total: int = req_len()
+    let payload: int = zeros(total + 8)
+    let i: int = 0
+    while i < total {
+      payload[i] = req_byte(i) & 255
+      i += 1
+    }
+    let tsel: int = payload[20] & 255
+    let nlen: int = u32_at(payload, 21)
+    let noff: int = 25
+    let glen: int = u32_at(payload, noff + nlen)
+    let goff: int = noff + nlen + 4
+    let mlen: int = u32_at(payload, goff + glen)
+    let moff: int = goff + glen + 4
+    let body: int = zeros(7 + 40 + 6 + 7 + 8 + nlen + 8 + glen + 2 + mlen + 32)
+    let o: int = 0
+    o = put_word(body, o, 111, 98, 106, 101, 99, 116, 32)   // "object "
+    i = 0
+    while i < 20 {
+      o = o + put_hex(body, o, payload[i] & 255)
+      i += 1
+    }
+    body[o] = 10
+    o += 1
+    o = put_word(body, o, 116, 121, 112, 101, 32, 0, 0)     // "type " + slack
+    o = o - 2
+    if tsel == 2 then {
+      o = put_word(body, o, 116, 114, 101, 101, 0, 0, 0)
+      o = o - 3
+    } else {
+      if tsel == 3 then {
+        o = put_word(body, o, 98, 108, 111, 98, 0, 0, 0)
+        o = o - 3
+      } else {
+        o = put_word(body, o, 99, 111, 109, 109, 105, 116, 0)
+        o = o - 1
+      }
+    }
+    body[o] = 10
+    o += 1
+    o = put_word(body, o, 116, 97, 103, 32, 0, 0, 0)        // "tag "
+    o = o - 3
+    i = 0
+    while i < nlen {
+      body[o + i] = payload[noff + i] & 255
+      i += 1
+    }
+    o = o + nlen
+    body[o] = 10
+    o += 1
+    o = put_word(body, o, 116, 97, 103, 103, 101, 114, 32)  // "tagger "
+    i = 0
+    while i < glen {
+      body[o + i] = payload[goff + i] & 255
+      i += 1
+    }
+    o = o + glen
+    body[o] = 10
+    body[o + 1] = 10
+    o += 2
+    i = 0
+    while i < mlen {
+      body[o + i] = payload[moff + i] & 255
+      i += 1
+    }
+    o = o + mlen
+    let oid: int = zeros(20)
+    object_oid(4, body, o, oid)
+    emit_obj(oid, body, o)
+    emit_byte(R_END)
+    free(payload)
+    free(body)
+    free(oid)
+    return 0
+  }
+
+  // ------------------------------------------------------------ line diff
+  func count_lines_at(buf: int, off: int, n: int) type int {
+    if n <= 0 then { return 0 }
+    let c: int = 0
+    let i: int = 0
+    while i < n {
+      if (buf[off + i] & 255) == 10 then { c += 1 }
+      i += 1
+    }
+    if (buf[off + n - 1] & 255) != 10 then { c += 1 }
+    return c
+  }
+
+  func split_lines_at(buf: int, off: int, n: int, starts: int, lens: int, hashes: int) type int {
+    let count: int = count_lines_at(buf, off, n)
+    let li: int = 0
+    let start: int = 0
+    let i: int = 0
+    while i < n {
+      if (buf[off + i] & 255) == 10 then {
+        starts[li] = start
+        lens[li] = i - start
+        li += 1
+        start = i + 1
+      }
+      i += 1
+    }
+    if start < n then {
+      starts[li] = start
+      lens[li] = n - start
+      li += 1
+    }
+    li = 0
+    while li < count {
+      sha1_range(buf, off + starts[li], lens[li], hashes, li * 20)
+      li += 1
+    }
+    return count
+  }
+
+  func hash_eq(a: int, ao: int, b: int, bo: int) type int {
+    let i: int = 0
+    while i < 20 {
+      if (a[ao + i] & 255) != (b[bo + i] & 255) then { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  func emit_dline(kind: int, buf: int, off: int, len: int) type void {
+    emit_byte(R_DLINE)
+    emit_byte(kind)
+    emit_u32(len)
+    emit_bytes_at(buf, off, len)
+  }
+
+  // Request: u32 olen, old bytes, u32 nlen, new bytes.
+  func diff_main() type int {
+    let total: int = req_len()
+    let payload: int = zeros(total + 8)
+    let i: int = 0
+    while i < total {
+      payload[i] = req_byte(i) & 255
+      i += 1
+    }
+    let olen: int = u32_at(payload, 0)
+    let ooff: int = 4
+    let nlen: int = u32_at(payload, ooff + olen)
+    let noff: int = ooff + olen + 4
+    let on: int = count_lines_at(payload, ooff, olen)
+    let nn: int = count_lines_at(payload, noff, nlen)
+    let ostarts: int = zeros(on + 2)
+    let olens: int = zeros(on + 2)
+    let ohashes: int = zeros(20 * on + 8)
+    let nstarts: int = zeros(nn + 2)
+    let nlens: int = zeros(nn + 2)
+    let nhashes: int = zeros(20 * nn + 8)
+    split_lines_at(payload, ooff, olen, ostarts, olens, ohashes)
+    split_lines_at(payload, noff, nlen, nstarts, nlens, nhashes)
+    let cells: int = (on + 1) * (nn + 1)
+    let fallback: int = 0
+    if cells > 400000 then { fallback = 1 }
+    emit_byte(R_DIFFMETA)
+    emit_u32(on)
+    emit_u32(nn)
+    emit_byte(fallback)
+    let col: int = nn + 1
+    if fallback == 1 then {
+      i = 0
+      while i < on {
+        emit_dline(45, payload, ooff + ostarts[i], olens[i])
+        i += 1
+      }
+      i = 0
+      while i < nn {
+        emit_dline(43, payload, noff + nstarts[i], nlens[i])
+        i += 1
+      }
+    } else {
+      let dp: int = zeros(cells + 8)
+      let r: int = on - 1
+      while r >= 0 {
+        let c: int = nn - 1
+        while c >= 0 {
+          if hash_eq(ohashes, r * 20, nhashes, c * 20) == 1 then {
+            dp[r * col + c] = 1 + dp[(r + 1) * col + (c + 1)]
+          } else {
+            let down: int = dp[(r + 1) * col + c]
+            let right: int = dp[r * col + (c + 1)]
+            if down >= right then {
+              dp[r * col + c] = down
+            } else {
+              dp[r * col + c] = right
+            }
+          }
+          c -= 1
+        }
+        r -= 1
+      }
+      let a: int = 0
+      let b: int = 0
+      while a < on && b < nn {
+        if hash_eq(ohashes, a * 20, nhashes, b * 20) == 1 then {
+          emit_dline(32, payload, ooff + ostarts[a], olens[a])
+          a += 1
+          b += 1
+        } else {
+          if dp[(a + 1) * col + b] >= dp[a * col + (b + 1)] then {
+            emit_dline(45, payload, ooff + ostarts[a], olens[a])
+            a += 1
+          } else {
+            emit_dline(43, payload, noff + nstarts[b], nlens[b])
+            b += 1
+          }
+        }
+      }
+      while a < on {
+        emit_dline(45, payload, ooff + ostarts[a], olens[a])
+        a += 1
+      }
+      while b < nn {
+        emit_dline(43, payload, noff + nstarts[b], nlens[b])
+        b += 1
+      }
+      free(dp)
+    }
+    emit_byte(R_END)
+    free(payload)
+    free(ostarts)
+    free(olens)
+    free(ohashes)
+    free(nstarts)
+    free(nlens)
+    free(nhashes)
+    return 0
+  }
+
+  // --------------------------------------------------------- .gitignore
+  // Glob with gitignore semantics: '?'/'*' never cross '/', '**' does.
+  func glob_match(pbuf: int, poff: int, plen: int, sbuf: int, soff: int, slen: int) type int {
+    let pi: int = 0
+    let si: int = 0
+    let star: int = -1
+    let sstar: int = 0
+    let dstar: int = 0
+    while si < slen {
+      let matched: int = 0
+      if pi < plen then {
+        let pc: int = pbuf[poff + pi] & 255
+        if pc == 42 then {
+          let dd: int = 0
+          if pi + 1 < plen then {
+            if (pbuf[poff + pi + 1] & 255) == 42 then { dd = 1 }
+          }
+          star = pi
+          sstar = si
+          dstar = dd
+          pi = pi + 1 + dd
+          matched = 1
+        } else {
+          let sc: int = sbuf[soff + si] & 255
+          if pc == 63 && sc != 47 then {
+            pi += 1
+            si += 1
+            matched = 1
+          } else {
+            if pc == sc then {
+              pi += 1
+              si += 1
+              matched = 1
+            }
+          }
+        }
+      }
+      if matched == 0 then {
+        if star < 0 then { return 0 }
+        if sstar >= slen then { return 0 }
+        if dstar == 0 && (sbuf[soff + sstar] & 255) == 47 then { return 0 }
+        sstar += 1
+        si = sstar
+        pi = star + 1
+        if dstar == 1 then { pi = star + 2 }
+      }
+    }
+    while pi < plen && (pbuf[poff + pi] & 255) == 42 {
+      pi += 1
+    }
+    if pi == plen then { return 1 }
+    return 0
+  }
+
+  func basename_off(buf: int, off: int, len: int) type int {
+    let i: int = len - 1
+    while i >= 0 {
+      if (buf[off + i] & 255) == 47 then { return i + 1 }
+      i -= 1
+    }
+    return 0
+  }
+
+  func has_slash(buf: int, off: int, len: int) type int {
+    let i: int = 0
+    while i < len {
+      if (buf[off + i] & 255) == 47 then { return 1 }
+      i += 1
+    }
+    return 0
+  }
+
+  // One pattern vs one path.  Directory-only patterns match the path and each
+  // ancestor; slash-bearing patterns are anchored at the repository root;
+  // plain patterns match the basename at any depth.
+  func pattern_match(pbuf: int, poff: int, plen: int, pathbuf: int, pathoff: int, pathlen: int) type int {
+    let dir_only: int = 0
+    if plen > 0 then {
+      if (pbuf[poff + plen - 1] & 255) == 47 then {
+        dir_only = 1
+        plen -= 1
+      }
+    }
+    if plen == 0 then { return 0 }
+    let anchored: int = 0
+    if (pbuf[poff] & 255) == 47 then {
+      anchored = 1
+      poff += 1
+      plen -= 1
+    }
+    if has_slash(pbuf, poff, plen) == 1 then { anchored = 1 }
+    if dir_only == 1 then {
+      let pat_slash: int = has_slash(pbuf, poff, plen)
+      let i: int = 0
+      while i <= pathlen {
+        if i == pathlen || (pathbuf[pathoff + i] & 255) == 47 then {
+          if pat_slash == 1 then {
+            if glob_match(pbuf, poff, plen, pathbuf, pathoff, i) == 1 then { return 1 }
+          } else {
+            let bo: int = basename_off(pathbuf, pathoff, i)
+            if glob_match(pbuf, poff, plen, pathbuf, pathoff + bo, i - bo) == 1 then { return 1 }
+          }
+        }
+        i += 1
+      }
+      return 0
+    }
+    if anchored == 1 then {
+      if glob_match(pbuf, poff, plen, pathbuf, pathoff, pathlen) == 1 then { return 1 }
+      if plen >= 3 then {
+        if (pbuf[poff] & 255) == 42 && (pbuf[poff + 1] & 255) == 42 && (pbuf[poff + 2] & 255) == 47 then {
+          return glob_match(pbuf, poff + 3, plen - 3, pathbuf, pathoff, pathlen)
+        }
+      }
+      return 0
+    }
+    let boff: int = basename_off(pathbuf, pathoff, pathlen)
+    return glob_match(pbuf, poff, plen, pathbuf, pathoff + boff, pathlen - boff)
+  }
+
+  // Request: u32 glen, ignore-file bytes, u32 npath, then npath * (u32 len,
+  // path).  Emits R_IGNORE for each ignored path (last matching pattern wins,
+  // '!' negates).
+  func ignore_main() type int {
+    let total: int = req_len()
+    let payload: int = zeros(total + 8)
+    let i: int = 0
+    while i < total {
+      payload[i] = req_byte(i) & 255
+      i += 1
+    }
+    let glen: int = u32_at(payload, 0)
+    let goff: int = 4
+    let npath: int = u32_at(payload, goff + glen)
+    let poff: int = goff + glen + 4
+    let path_off: int = zeros(npath + 2)
+    let path_len: int = zeros(npath + 2)
+    let p: int = poff
+    i = 0
+    while i < npath {
+      path_off[i] = p + 4
+      path_len[i] = u32_at(payload, p)
+      p = p + 4 + path_len[i]
+      i += 1
+    }
+    let maxpat: int = 512
+    let pat_off: int = zeros(maxpat)
+    let pat_len: int = zeros(maxpat)
+    let pat_neg: int = zeros(maxpat)
+    let npat: int = 0
+    let off: int = 0
+    while off < glen && npat < maxpat {
+      let start: int = goff + off
+      let eol: int = find_byte(payload, goff + glen, start, 10)
+      if eol < 0 then { eol = goff + glen }
+      let ll: int = eol - start
+      if ll > 0 && (payload[start] & 255) != 35 then {
+        let neg: int = 0
+        if (payload[start] & 255) == 33 then {
+          neg = 1
+          start += 1
+          ll -= 1
+        }
+        while ll > 0 && (payload[start + ll - 1] & 255) == 13 { ll -= 1 }
+        while ll > 0 && (payload[start + ll - 1] & 255) == 32 { ll -= 1 }
+        if ll > 0 then {
+          pat_off[npat] = start
+          pat_len[npat] = ll
+          pat_neg[npat] = neg
+          npat += 1
+        }
+      }
+      off = eol - goff + 1
+    }
+    let k: int = 0
+    while k < npath {
+      let matched: int = 0
+      let neg: int = 0
+      let q: int = 0
+      while q < npat {
+        if pattern_match(payload, pat_off[q], pat_len[q], payload, path_off[k], path_len[k]) == 1 then {
+          matched = 1
+          neg = pat_neg[q]
+        }
+        q += 1
+      }
+      if matched == 1 && neg == 0 then {
+        emit_byte(R_IGNORE)
+        emit_u32(path_len[k])
+        emit_bytes_at(payload, path_off[k], path_len[k])
+      }
+      k += 1
+    }
+    emit_byte(R_END)
+    free(payload)
+    free(path_off)
+    free(path_len)
+    free(pat_off)
+    free(pat_len)
+    free(pat_neg)
     return 0
   }
 }

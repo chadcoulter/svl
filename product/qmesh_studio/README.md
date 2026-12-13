@@ -332,17 +332,23 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   against a local upstream: JSON 200/26, chunked 200/19 (`chunk one chunk
   two`), empty 200/0, 404/4, example.com 200/577. GET only; redirects are not
   followed and the terminal body display caps at 4 KB.
-- `git` shell command (SVL git core + host VFS store): `git init`, `git add -A`,
-  `git commit -m`, `git status`, `git log [--oneline]`, `git show`, `git
-  ls-files`, `git ls-tree`, `git cat-file -t|-p <rev>`, `git rev-parse`. Verified
-  in a real browser (780×437) through the terminal: two commits
-  (`5779918 second commit` on top of `4642131 first commit`, root tree
-  `4818577`), status reporting modified/untracked then clean. The same VFS
-  exported to a real repository passes `git fsck --strict`, and
-  `git log`/`ls-tree -r`/`git status --porcelain` agree with the OS. Objects
-  are base64 of the canonical uncompressed object because the OS VFS is
-  text-only; packs, tags, non-checked-out branches, content diffs and
-  `.gitignore` are not implemented (see `examples/git_svl/README.md`).
+- `git` shell command (SVL git core + host VFS store): `git init`, `git add
+  [-A|-f]`, `git rm`, `git commit -m`, `git status`, `git branch`, `git
+  checkout`/`switch`, fast-forward `git merge`, `git tag [-a]`, `git log
+  [--oneline]`, `git show [--stat]`, `git diff [--stat|--cached|--name-status]`,
+  `git ls-files`, `git ls-tree`, `git cat-file -t|-p`, `git rev-parse`.
+  Verified in a real browser (780×437) through the terminal: a repository with
+  8 commits, two branches, a fast-forward merge, an annotated tag and a
+  lightweight tag, a staged deletion via `git rm`, and a root `.gitignore`
+  hiding `*.log`/`build/`; `git diff`, `--stat`, `--cached` and `--name-status`
+  print unified hunks. The same VFS exported to a real repository passes
+  `git fsck --strict`; HEAD, branch and tag refs, the annotated tag peel,
+  `git log`/`ls-tree -r` and `git status --porcelain` agree with the OS, and
+  deleted paths are gone. Kernel checks: 88 (hash-object/tag -a/write-tree/
+  commit-tree/check-ignore oracles plus LCS diff). Objects are base64 of the
+  canonical uncompressed object because the OS VFS is text-only; packs,
+  three-way merge, rebase, rename detection, `add -p`, submodules and symlink/
+  exec modes are not implemented (see `examples/git_svl/README.md`).
 - The demo plateau is capacity, not block size: at 400 steps d64/L4 b32
   reaches 3.5505 (b16 3.6482, worse); a 320-char cyclic corpus gives NaN
   val (short-val edge case, unrelated to the Tanakh path).

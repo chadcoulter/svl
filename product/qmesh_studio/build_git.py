@@ -33,7 +33,8 @@ REQUIRED = {
     "gitsvl_sha1_main", "gitsvl_blob_main", "gitsvl_tree_main",
     "gitsvl_commit_main", "gitsvl_parse_commit_main", "gitsvl_index_main",
     "gitsvl_parse_index_main", "gitsvl_status_main", "gitsvl_catfile_main",
-    "gitsvl_tree_list_main",
+    "gitsvl_tree_list_main", "gitsvl_tag_main", "gitsvl_diff_main",
+    "gitsvl_ignore_main",
 }
 
 
