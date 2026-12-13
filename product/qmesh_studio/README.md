@@ -384,7 +384,18 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   channel; another window logs it and acknowledges (digest agreement), which
   is the honest limit: a classical simulator cannot split an entangled pair
   across pages without shipping amplitudes, so reconstruction stays in the
-  window that owns the kernel and other windows audit the record.
+  window that owns the kernel and other windows audit the record. Encoded control qubit: `qec [shots]` runs a
+  3-qubit repetition code on a 5-qubit circuit (data 0..2, syndrome ancillas
+  3/4) with a seeded bit-flip channel, syndrome extraction, correction and a
+  logical Z readout; `qec fault` injects one and two faults. Verified at
+  6,000 shots/point: p=0.01 0.000% vs theory 0.030%, p=0.05 0.950% vs 0.725%,
+  p=0.10 2.750% vs 2.800% (|z| 1.3 / 2.1 / 0.2), and the fault demo corrects
+  a single error while two errors produce a logical failure. The NumPy
+  reference (examples/qec_harness.py, 15/15) checks the syndrome table is a
+  bijection, weight-1 errors are corrected, weight-2/3 fail and the law is
+  exactly 3p^2-2p^3. This pass also fixed a real RNG bias in both engines:
+  xs31 output is 31-bit but was divided by 2^32, so thresholds above 0.5 were
+  unreachable and every sampled probability was squashed into [0, 0.5).
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

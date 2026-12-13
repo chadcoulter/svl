@@ -2482,6 +2482,7 @@ const HELP = {
   qsim: 'scheduler: qsim | qsim many on|off | qsim field | qsim pin | qsim verify [seq] | qsim snap [path] | qsim restore [path|last] | qsim fork [path|last] [delta] | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
+  qec: 'encoded control qubit: qec [shots] shows the repetition-code error curve · qec fault injects faults',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -3059,6 +3060,40 @@ Object.assign(OS.commands, {
       ...qsimBranchRows(rec, runnableProcesses()),
       L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'),
     ];
+  },
+  qec: (tokens, sh) => {
+    if (typeof QGates === 'undefined') return [L('qec: qm_gates.js failed to load', 'err')];
+    const sub = (tokens[1] || '').toLowerCase();
+    const done = (async () => {
+      if (sub === 'fault') {
+        const r = QGates.qecFault((Date.now() ^ 0x2545f491) | 0);
+        const f = (x) => `syndrome ${x.syn.toString(2).padStart(2, '0')} · correction ${x.corr >= 0 ? 'q' + x.corr : 'none'} · logical ${x.out ? 'ERROR' : 'ok'}`;
+        sh.printLine(`qec fault · single error on q1 → ${f(r.one)}`, r.one.out ? 'err' : 'ok');
+        sh.printLine(`qec fault · errors on q0 and q2 → ${f(r.two)} (expected failure)`, 'warn');
+        return;
+      }
+      const shots = Math.max(100, Math.min(50000, parseInt(tokens[1] || '4000', 10) || 4000));
+      sh.printLine(`qec · 3-qubit repetition · ${shots} shots per point · ideal syndrome`, 'dim');
+      const bits = [];
+      const rows = [];
+      for (const p of [0.01, 0.05, 0.10]) {
+        const row = QGates.qecPoint(p, shots, (Date.now() ^ 0x9e3779b9) | 0, bits);
+        rows.push(row);
+        sh.printLine(`  p ${row.p.toFixed(2)}  bare ${(row.bare * 100).toFixed(2)}%  encoded ${(row.encoded * 100).toFixed(3)}%  theory ${(row.theory * 100).toFixed(3)}%  σ ${(row.sigma * 100).toFixed(3)}%  |z| ${row.z.toFixed(1)}`,
+          row.z < 4 ? 'ok' : 'warn');
+        await new Promise((r) => setTimeout(r, 16));
+      }
+      const digest = QGates.hashOf(Uint8Array.from(bits));
+      sh.printLine(`  digest ${digest}`, 'dim');
+      try {
+        if (typeof QMSAudit !== 'undefined' && QMSAudit.append) {
+          QMSAudit.append('qec.run', { kind: 'qminsky.qec', shots,
+            points: rows.map((r) => ({ p: r.p, encoded: r.encoded, theory: r.theory })) },
+            [], [{ stream: 'outcomes', sha256: digest, bytes: bits.length }]);
+        }
+      } catch (e) { /* audit optional */ }
+    })();
+    return { __tpAsync: true, done };
   },
   teleport: (tokens, sh) => {
     if (typeof QGates === 'undefined') return [L('teleport: qm_gates.js failed to load', 'err')];

@@ -143,7 +143,7 @@
   function measure(amps, p, seed) {
     let norm = 0;
     for (const a of amps) norm += a * a;
-    const u = (xs31(seed) >>> 0) / 4294967296;
+    const u = (xs31(seed) >>> 0) / 2147483648;
     let cum = 0;
     let idx = amps.length - 1;
     if (norm > 0) {
@@ -711,6 +711,7 @@
               <button class="qm-btn" data-snap>Snapshot</button>
               <button class="qm-btn" data-fork>Fork</button>
               <button class="qm-btn" data-tele>Teleport</button>
+              <button class="qm-btn" data-qec>QEC fault</button>
             </div>
           </div>
           <div class="qm-many-body">
@@ -781,6 +782,11 @@
           const r = await QGates.shareDemo(3000);
           if (r.error) { this.note('teleport: ' + r.error, 'err'); return; }
           this.note(`teleport ${r.ok ? 'OK' : 'MISMATCH'} · k ${r.k} · ${(r.digest || '').slice(0, 12)}…`, r.ok ? 'ok' : 'err');
+        });
+        body.querySelector('[data-qec]').addEventListener('click', () => {
+          if (typeof QGates === 'undefined') { this.note('qec: qm_gates.js failed to load', 'err'); return; }
+          const r = QGates.qecFault((Date.now() ^ 0x2545f491) | 0);
+          this.note(`qec · syndrome ${r.one.syn.toString(2).padStart(2, '0')} · corrected q${r.one.corr} · logical ${r.one.out ? 'ERROR' : 'ok'}`, r.one.out ? 'err' : 'ok');
         });
         body.querySelector('[data-share]').addEventListener('click', async () => {
           const was = QMany.shareState().on;

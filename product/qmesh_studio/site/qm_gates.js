@@ -149,9 +149,9 @@
     const bits = [];
     for (let i = 0; i < k; i++) {
       s = xs31(s);
-      const m = measure(c, i, (s >>> 0) / 4294967296);
+      const m = measure(c, i, (s >>> 0) / 2147483648);
       s = xs31(s);
-      const a = measure(c, k + i, (s >>> 0) / 4294967296);
+      const a = measure(c, k + i, (s >>> 0) / 2147483648);
       bits.push([m, a]);
     }
     for (let i = 0; i < k; i++) {
@@ -293,10 +293,86 @@
     return true;
   }
 
+
+  // ------------------------------------------------------------- QEC
+  // 3-qubit repetition code on the logical |+_L> = (|000>+|111>)/sqrt2.
+  // Five qubits: data 0..2, syndrome ancillas 3 (Z0Z1) and 4 (Z1Z2).
+  // Noise is a seeded bit-flip channel applied to the data qubits after
+  // encoding; syndrome extraction and correction are ideal (noiseless
+  // ancillas), which is exactly the regime where p_L = 3p^2 - 2p^3 holds.
+  function qecShot(pflip, seed, force) {
+    let s = seed | 0;
+    const c = makeCircuit(5);
+    // |0_L> = |000> on qubits 0..2; 3 and 4 are the syndrome ancillas.
+    const errors = [];
+    if (force) {
+      for (const q of force) { apply(c, 'x', q); errors.push(q); }
+    } else {
+      for (let i = 0; i < 3; i++) {
+        s = xs31(s);
+        if ((s >>> 0) / 2147483648 < pflip) { apply(c, 'x', i); errors.push(i); }
+      }
+    }
+    apply(c, 'cnot', 0, 3);
+    apply(c, 'cnot', 1, 3);
+    apply(c, 'cnot', 1, 4);
+    apply(c, 'cnot', 2, 4);
+    s = xs31(s);
+    const m0 = measure(c, 3, (s >>> 0) / 2147483648);
+    s = xs31(s);
+    const m1 = measure(c, 4, (s >>> 0) / 2147483648);
+    const syn = m0 | (m1 << 1);
+    const corr = syn === 1 ? 0 : syn === 3 ? 1 : syn === 2 ? 2 : -1;
+    if (corr >= 0) apply(c, 'x', corr);
+    // logical Z: XOR of the three data measurements (all should be 0)
+    let out = 0;
+    for (let q = 0; q < 3; q++) {
+      s = xs31(s);
+      out ^= measure(c, q, (s >>> 0) / 2147483648);
+    }
+    return { out, syn, corr, errors };
+  }
+
+  function sigma(p, n) { return Math.sqrt(Math.max(1e-12, p * (1 - p) / n)); }
+
+  function qecPoint(pflip, shots, seed, bits) {
+    let s = seed | 0;
+    let bad = 0;
+    for (let i = 0; i < shots; i++) {
+      s = xs31(s);
+      const r = qecShot(pflip, s, null);
+      if (r.out) bad++;
+      if (bits) bits.push(r.out);
+    }
+    const rate = bad / shots;
+    const theory = 3 * pflip * pflip - 2 * pflip * pflip * pflip;
+    return { p: pflip, bare: pflip, encoded: rate, theory,
+      sigma: sigma(theory, shots), shots, z: Math.abs(rate - theory) / sigma(theory, shots) };
+  }
+
+  function qecCurve(shots, ps, seed) {
+    const rows = [];
+    const bits = [];
+    let s = seed | 0;
+    for (const pflip of ps) {
+      s = xs31(s);
+      rows.push(qecPoint(pflip, shots, s, bits));
+    }
+    return { rows, digest: hashOfBytes(Uint8Array.from(bits)) };
+  }
+
+  function qecFault(seed) {
+    const one = qecShot(0, seed, [1]);
+    const two = qecShot(0, seed + 1, [0, 2]);
+    return { one, two };
+  }
+
   global.QGates = {
     load, ready, CHAN, tabId,
     localDemo, shareDemo, listen,
     teleport, payloadFromRegister,
+    qecShot, qecCurve, qecPoint, qecFault,
+    _c: { makeCircuit, apply, measure, ampsOf, setAmps },
     hashOf, digest, fidelity,
     status: () => ({ tabId, lastDone: state.lastDone }),
   };
