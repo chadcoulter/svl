@@ -442,7 +442,16 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   basis state that breaks the budget, duplicates an exclusive claim, or
   dispatches nothing, then renormalises and measures. Caveat: this measures
   sampler quality under a strict overcommit rule; apps still do not implement
-  onTick, so it is a scheduler prototype, not the live OS loop.
+  onTick, so it is a scheduler prototype, not the live OS loop. The live loop now gates work: `spawn 8` creates job
+  processes with units, CPU cost, exclusive claims and a deadline; the
+  scheduler decrements a unit only for dispatched jobs, and an overcommitted
+  dispatch wastes the tick. With constraint projection off (independent
+  marginals) a run took 289 ticks, made 209 overcommitted dispatches and 2
+  deadline misses (mean completion 117.9); with projection on it took 200
+  ticks, 0 overcommitted ticks and 1 miss (mean 48.9). `work` lists jobs and
+  counters, `jobs`-style windows show live progress, and
+  `qsim many project on|off` toggles the mask. The generic app.onTick hook is
+  still unused; job units are advanced by the scheduler itself.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

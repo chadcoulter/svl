@@ -70,6 +70,10 @@ const OS = {
   dual: true,
   // 'legacy' = dual-bank marginal scheduler; 'qmany' = many-body register.
   schedMode: 'legacy',
+  cpuBudget: 4,
+  schedProject: true,
+  schedViolations: 0,
+  schedMisses: 0,
   schedEncoded: false,
   schedNoise: 0.05,
   fsListeners: [],
@@ -2481,11 +2485,14 @@ const HELP = {
   python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
   pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'scheduler: qsim | qsim many on|off | qsim many encoded on|off | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
+  qsim: 'scheduler: qsim | qsim many on|off | qsim many project on|off | qsim many encoded on|off | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
   qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec space [shots] · qec phase · qec shor [shots] · qec fault',
   bench: 'scheduler benchmark: marginal vs constraint-projected joint dispatch [seeds]',
+  spawn: 'spawn N scheduled jobs [N] [units]',
+  work: 'list scheduled jobs, violations and misses',
+  budget: 'set the CPU slot budget [n]',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -3022,6 +3029,10 @@ Object.assign(OS.commands, {
           OS.schedNoise = Math.max(0, Math.min(0.5, parseFloat(tokens[3] || '0.05')));
           return [L(`encoded noise p ${OS.schedNoise}`, 'ok')];
         }
+        if (arg === 'project') {
+          OS.schedProject = (tokens[3] || 'on').toLowerCase() !== 'off';
+          return [L(`constraint projection ${OS.schedProject ? 'on' : 'off'} · budget ${OS.cpuBudget}`, 'ok')];
+        }
         if (arg === 'on' || arg === 'off') OS.schedMode = arg === 'on' ? 'qmany' : 'legacy';
         else OS.schedMode = OS.schedMode === 'qmany' ? 'legacy' : 'qmany';
         const rec = schedulerTick(++OS.tickId, true);
@@ -3079,6 +3090,52 @@ Object.assign(OS.commands, {
       ...qsimBranchRows(rec, runnableProcesses()),
       L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'),
     ];
+  },
+  spawn: (tokens) => {
+    const specs = [
+      { cpu: 1, claim: null }, { cpu: 2, claim: 'gpu' }, { cpu: 1, claim: 'net' }, { cpu: 1, claim: null },
+      { cpu: 2, claim: 'gpu' }, { cpu: 1, claim: 'net' }, { cpu: 2, claim: null }, { cpu: 1, claim: null },
+    ];
+    const n = Math.max(1, Math.min(10, parseInt(tokens[1] || '8', 10) || 8));
+    const units = Math.max(1, Math.min(999, parseInt(tokens[2] || '20', 10) || 20));
+    for (const w of [...OS.windows]) {
+      if (w.app && w.app.name === 'job') closeWindow(w);
+    }
+    for (const p of [...OS.processes]) {
+      if (p.work) { p.state = 'terminated'; p.work = null; }
+    }
+    OS.schedViolations = 0;
+    OS.schedMisses = 0;
+    const base = OS.tickId;
+    let made = 0;
+    for (let i = 0; i < n; i++) {
+      const spec = { ...specs[i % specs.length], units, deadline: base + 80 + i * 10 };
+      const win = launch('job', { spec, force: true, persist: false });
+      if (!win) continue;
+      const p = win.app.proc;
+      p.name = 'job' + (i + 1);
+      p.work = { units, left: units, done: 0, cpu: spec.cpu, claim: spec.claim,
+        deadline: spec.deadline, missed: false };
+      made++;
+    }
+    return [L(`spawned ${made} jobs · ${units} units · cpu budget ${OS.cpuBudget}`, 'ok')];
+  },
+  work: () => {
+    const list = OS.processes.filter((p) => p.work);
+    if (!list.length) return [L('no jobs · spawn 8', 'dim')];
+    const out = [L('JOB      DONE/UNITS  LEFT  CPU  CLAIM  DEADLINE  STATE', 'cyan')];
+    for (const p of list) {
+      const w = p.work;
+      const state = w.finished ? `done@${w.finished}` : (w.missed ? 'MISSED' : 'running');
+      out.push(L(`${p.name.padEnd(8)} ${String(w.done + '/' + w.units).padEnd(10)} ${String(w.left).padEnd(5)} ${String(w.cpu).padEnd(4)} ${String(w.claim || '-').padEnd(6)} ${String(w.deadline).padEnd(9)} ${state}`,
+        w.missed ? 'err' : (w.finished ? 'ok' : 'out')));
+    }
+    out.push(L(`violations ${OS.schedViolations} · misses ${OS.schedMisses} · budget ${OS.cpuBudget} · mode ${OS.schedMode}`, 'dim'));
+    return out;
+  },
+  budget: (tokens) => {
+    OS.cpuBudget = Math.max(1, Math.min(12, parseInt(tokens[1] || '4', 10) || 4));
+    return [L(`cpu budget ${OS.cpuBudget} slots`, 'ok')];
   },
   bench: (tokens, sh) => {
     if (typeof QBench === 'undefined') return [L('bench: qm_bench.js failed to load', 'err')];
@@ -4897,6 +4954,44 @@ function runnableProcesses() {
     .sort((a, b) => a.priority - b.priority || a.pid - b.pid);
 }
 
+function liveWork(p) {
+  return p.work || { cpu: 0, claim: null };
+}
+
+function liveAllowed(runnable) {
+  return (idx) => {
+    if (idx === 0) return false;
+    let cpu = 0;
+    const claims = new Set();
+    for (let q = 0; q < runnable.length; q++) {
+      if (!((idx >> q) & 1)) continue;
+      const w = liveWork(runnable[q]);
+      cpu += Number(w.cpu) || 1;
+      if (w.claim) {
+        if (claims.has(w.claim)) return false;
+        claims.add(w.claim);
+      }
+    }
+    return cpu <= (Number(OS.cpuBudget) || 4);
+  };
+}
+
+function liveSetCost(runnable, selected) {
+  let cpu = 0;
+  let clash = false;
+  const claims = new Set();
+  for (const p of runnable) {
+    if (!selected.has(p.pid)) continue;
+    const w = liveWork(p);
+    cpu += Number(w.cpu) || 1;
+    if (w.claim) {
+      if (claims.has(w.claim)) clash = true;
+      claims.add(w.claim);
+    }
+  }
+  return { cpu, clash };
+}
+
 function schedulerTick(tickId, force = false) {
   if (!OS.running || !OS.qsimEx) {
     OS.lastRec = null;
@@ -4916,11 +5011,27 @@ function schedulerTick(tickId, force = false) {
   let recs;
   try {
     if (OS.schedMode === 'qmany' && window.QMany && QMany.ready()) {
-      const multi = QMany.sharedTick(runnable, tickId);
-      recs = multi.recs;
-      OS.lastMulti = multi;
-      OS.lastDual = null;
-      OS.lastRec2 = null;
+      const sharing = QMany.shareState && QMany.shareState().on;
+      if (!sharing && runnable.length <= QMany.MAXQ) {
+        const project = OS.schedProject !== false;
+        const rec = QMany.tickMasked(runnable, tickId, project ? liveAllowed(runnable) : null,
+          (tickId * 2654435761) | 0, !project);
+        recs = rec ? [rec] : [];
+        OS.lastMulti = rec ? {
+          tickId, passes: 1, recs, passLists: [], mode: 'qmany',
+          selectedPids: rec.dispatch.map((d) => d.pid),
+          coveredPids: runnable.map((p) => p.pid),
+          dispatches: rec.dispatch.length,
+        } : null;
+        OS.lastDual = null;
+        OS.lastRec2 = null;
+      } else {
+        const multi = QMany.sharedTick(runnable, tickId);
+        recs = multi.recs;
+        OS.lastMulti = multi;
+        OS.lastDual = null;
+        OS.lastRec2 = null;
+      }
     } else if (OS.dual) {
       qminskyMultiPassTick(runnable, tickId);
       recs = OS.lastMulti ? OS.lastMulti.recs : [];
@@ -4955,6 +5066,15 @@ function schedulerTick(tickId, force = false) {
       selected.set(r.selectedPid, { rec: r, d: { pid: r.selectedPid, q: r.sel, p: r.p[r.sel] } });
     }
   }
+  const cost = liveSetCost(runnable, selected);
+  const overcommit = cost.clash || cost.cpu > (Number(OS.cpuBudget) || 4);
+  if (overcommit) OS.schedViolations++;
+  for (const p of runnable) {
+    if (p.work && p.work.left > 0 && tickId > p.work.deadline && !p.work.missed) {
+      p.work.missed = true;
+      OS.schedMisses++;
+    }
+  }
   for (const p of runnable) {
     const hit = selected.get(p.pid);
     if (hit) {
@@ -4962,6 +5082,11 @@ function schedulerTick(tickId, force = false) {
       p.ticks++;
       p.cpu = Math.round((Number(hit.d && hit.d.p) || 0) * 100);
       p.lastTick = tickId;
+      if (p.work && p.work.left > 0 && !overcommit) {
+        p.work.left -= 1;
+        p.work.done = (p.work.done || 0) + 1;
+        if (p.work.left === 0) p.work.finished = tickId;
+      }
       if (p.app && typeof p.app.onTick === 'function') {
         try {
           const keep = p.app.onTick(p, hit.rec);
@@ -9857,6 +9982,39 @@ appRegistry.set('qminsky', {
   name: 'qminsky', label: 'QMinSky', icon: '◆', kind: 'app', priority: 1, baseMem: 4096,
   desc: 'qsim · branch table · registers',
   create: makeQMinSky,
+});
+function makeJobApp(spec) {
+  const app = {
+    label: 'Job', icon: '▦', defaultWidth: 340, defaultHeight: 190, baseMem: 512,
+    mount(body) {
+      body.innerHTML = `<div style="padding:12px;font:11px var(--mono);color:var(--text)">
+        <div style="font-weight:600" data-job-name></div>
+        <div style="height:8px;background:#12242c;margin:8px 0;border-radius:4px;overflow:hidden">
+          <i style="display:block;height:100%;width:0;background:var(--cyan)"></i></div>
+        <div data-job-meta></div></div>`;
+      const p = app.proc;
+      const name = body.querySelector('[data-job-name]');
+      const fill = body.querySelector('i');
+      const meta = body.querySelector('[data-job-meta]');
+      const render = () => {
+        const w = p && p.work;
+        if (!w) return;
+        name.textContent = p.name;
+        fill.style.width = Math.round((1 - w.left / w.units) * 100) + '%';
+        meta.textContent = `${w.done}/${w.units} units · ${w.cpu} cpu${w.claim ? ' · ' + w.claim : ''} · deadline ${w.deadline}${w.finished ? ' · done @' + w.finished : (w.missed ? ' · MISSED' : '')}`;
+      };
+      render();
+      this.timer = setInterval(render, 250);
+    },
+    destroy() { if (this.timer) clearInterval(this.timer); },
+  };
+  return app;
+}
+
+appRegistry.set('job', {
+  name: 'job', label: 'Job', icon: '▦', kind: 'job', priority: 2, baseMem: 512,
+  desc: 'scheduled work unit',
+  create: (opts) => makeJobApp(opts && opts.spec),
 });
 appRegistry.set('qmany', {
   name: 'qmany', label: 'Control Plane', icon: '◈', kind: 'app', priority: 1, baseMem: 6144,
