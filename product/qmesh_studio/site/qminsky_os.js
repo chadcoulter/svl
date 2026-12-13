@@ -210,6 +210,7 @@ function qminskyTick(runnable, tickId, bank = QMIN) {
   const sh = Math.trunc((173 * bank.ctr[reg] + 419 * bank.ctl[reg]) * 128 / 6283) | 0;
   const seed = (bank.seed + (tickId | 0) * 0x9e3779b1 + 0x1234) | 0;
   const { p, amps, dt } = callQsim(bp, sh, seed);
+  if (window.QMSField && amps) window.QMSField.pushAmps(amps, bp);
   bank.calls++;
   bank.totalMs += dt;
 
@@ -2521,6 +2522,7 @@ const HELP = {
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
   mem: 'OS and qsim memory: mem',
+  field: 'live qsim wallpaper: field on|off|status',
   free: 'alias for mem',
   df: 'filesystem usage',
   sync: 'persist the filesystem to localStorage',
@@ -3549,6 +3551,23 @@ Object.assign(OS.commands, {
     ];
   },
   free: (tokens, sh) => OS.commands.mem(tokens, sh),
+  field: (tokens) => {
+    const F = window.QMSField;
+    const sub = (tokens[1] || 'status').toLowerCase();
+    if (!F) return [L('field: renderer not loaded (field_core.js)', 'err')];
+    if (sub === 'on' || sub === 'off') {
+      F.setEnabled(sub === 'on');
+      return [L(`field ${sub} · live qsim amplitudes drive the wallpaper`, 'ok')];
+    }
+    if (sub === 'status' || sub === 'stats') {
+      const s = F.stats();
+      return [
+        L(`field: ${s.enabled ? 'on' : 'off'} · webgl2 ${s.webgl2 ? 'yes' : 'no'} · ${s.fps} fps · ${s.canvas || '—'}`, 'ok'),
+        L(`live amps per tick: ${s.amps || 'none'} · shader errors: ${s.errors.length ? s.errors[0] : 'none'}`, 'dim'),
+      ];
+    }
+    return [L('usage: field on|off|status', 'dim')];
+  },
   df: (tokens, sh) => {
     const used = fsUsage();
     const total = 1024 * 1024;
@@ -11607,6 +11626,8 @@ async function boot() {
   bootEl.inert = true;
   bootEl.setAttribute('aria-hidden', 'true');
   setStatus('running', 'ok');
+  // Live qsim wallpaper: the scheduler's own amplitudes drive the desktop.
+  try { if (window.QMSField) window.QMSField.init(document.getElementById('osField')); } catch (e) { console.warn('field init failed', e); }
   shell.printLine('');
   shell.printLine(`QMinSky OS booted in ${(performance.now() - t0).toFixed(0)} ms. Type help, qgrep quantum, qsim, or open an app from the Start menu.`, 'ok');
   notify(t('notify.boot'), t('notify.bootBody'), 'ok');

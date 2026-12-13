@@ -158,6 +158,13 @@ studio and shares no code with it.
   snake, a live QMinSky panel (qsim branch table + register trace), a
   2-qubit QNN lab, a Seed app (deterministic four-branch derivation), and a
   `qnn` shell command that trains the QNN asynchronously.
+- `site/field_core.js` — the live desktop field: a WebGL2 wallpaper whose
+  filament field is energized by the scheduler's own qsim basis amplitudes
+  (`qminskyTick` pushes every 2^bp batch, so the desktop bends with what the
+  register machine measures). Every audit receipt fires a ripple. `field
+  on|off|status` toggles it and the choice persists in localStorage. It renders
+  at an adaptive resolution (0.34–0.72 × CSS pixels) to stay smooth on software
+  GL, and degrades to the plain desktop when WebGL2 is unavailable.
 - `site/qminsky_seed.wasm` — SHA-256 core plus the four-branch seed arithmetic,
   built from `qminsky_seed.svl` (with `examples/sha256.svl`) by `build_seed.py`.
   The app feeds UTF-8 bytes in through array handles and reads back 16 ints

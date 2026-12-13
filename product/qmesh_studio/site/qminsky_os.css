@@ -148,6 +148,20 @@ a { color: var(--cyan); }
   pointer-events: none;
 }
 
+/* live qsim field wallpaper */
+.os-field {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 700ms ease;
+  image-rendering: auto;
+}
+.os-field.on { opacity: 1; }
+
 /* ---------- topbar ---------- */
 .topbar {
   position: relative;

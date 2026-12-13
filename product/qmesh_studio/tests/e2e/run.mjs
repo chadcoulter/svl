@@ -671,6 +671,28 @@ async function main() {
       assert(m2 && Number(m2[1]) > Number(m1[1]), 'call counter did not advance');
     });
 
+    await scenario('live field is wired to the qsim and toggles', async () => {
+      await openApp('terminal');
+      const send = async (line) => cdp.evaluate(`(() => {
+        const i = document.querySelector('.terminal-input');
+        if (!i) return false;
+        i.focus();
+        i.value = ${JSON.stringify(line)};
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+        i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        return true;
+      })()`);
+      await send('field status');
+      await waitFor(cdp, `document.querySelector('.terminal-output').innerText.includes('webgl2 yes')`, 10000, 'field status');
+      const s = await cdp.evaluate('JSON.stringify(window.QMSField && QMSField.stats())');
+      const st = JSON.parse(s);
+      assert(st && st.amps >= 2, 'field has no live amplitudes: ' + s);
+      await send('field off');
+      await waitFor(cdp, `!document.getElementById('osField').classList.contains('on')`, 5000, 'field off');
+      await send('field on');
+      await waitFor(cdp, `document.getElementById('osField').classList.contains('on')`, 5000, 'field on');
+    });
+
     if (WITH_QNN) {
       await scenario('qnn trains to completion', async () => {
         await openApp('qnn');
