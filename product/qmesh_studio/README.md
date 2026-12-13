@@ -179,6 +179,12 @@ studio and shares no code with it.
   HTTP/1.1 client (`examples/http_client/http_client.svl`). The wasm owns the
   protocol (request build, status parse, Content-Length/chunked framing, body
   copy/compare); the adapter supplies the byte stream from `/proxy`.
+- `site/git_core.js` + `site/git_svl.wasm` — the `git` shell command and the
+  SVL git core (`examples/git_svl/gitsvl.svl`). The wasm owns SHA-1, blob/tree/
+  commit serialization and ordering, the v2 index, commit parsing and the
+  status comparison; the adapter owns the VFS object store (base64 of the
+  canonical uncompressed object), refs and rendering. Built by
+  `build_git.py`; `make verify-git` runs the kernel-vs-git harness.
 - `proxy_server.py` — host-side server for the OS: static files plus
   `/proxy?url=<http(s) url>`, which does DNS/TCP/TLS and the upstream GET and
   returns the raw upstream response bytes. `make serve` runs it; the browser
@@ -326,6 +332,17 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   against a local upstream: JSON 200/26, chunked 200/19 (`chunk one chunk
   two`), empty 200/0, 404/4, example.com 200/577. GET only; redirects are not
   followed and the terminal body display caps at 4 KB.
+- `git` shell command (SVL git core + host VFS store): `git init`, `git add -A`,
+  `git commit -m`, `git status`, `git log [--oneline]`, `git show`, `git
+  ls-files`, `git ls-tree`, `git cat-file -t|-p <rev>`, `git rev-parse`. Verified
+  in a real browser (780×437) through the terminal: two commits
+  (`5779918 second commit` on top of `4642131 first commit`, root tree
+  `4818577`), status reporting modified/untracked then clean. The same VFS
+  exported to a real repository passes `git fsck --strict`, and
+  `git log`/`ls-tree -r`/`git status --porcelain` agree with the OS. Objects
+  are base64 of the canonical uncompressed object because the OS VFS is
+  text-only; packs, tags, non-checked-out branches, content diffs and
+  `.gitignore` are not implemented (see `examples/git_svl/README.md`).
 - The demo plateau is capacity, not block size: at 400 steps d64/L4 b32
   reaches 3.5505 (b16 3.6482, worse); a 320-char cyclic corpus gives NaN
   val (short-val edge case, unrelated to the Tanakh path).

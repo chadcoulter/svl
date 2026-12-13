@@ -1,0 +1,1121 @@
+// gitsvl.svl — a git core in SVL.
+//
+// SVL owns the parts of git that are pure computation over bytes:
+//   * SHA-1 and the git object hash ("<type> <len>\0" + content)
+//   * tree entry ordering/serialization (one directory per tree object)
+//   * commit serialization/parsing
+//   * the v2 index file (entry layout, padding, trailing SHA-1)
+//   * the status comparison of HEAD tree vs index vs worktree
+//
+// The host owns the object store (VFS reads/writes, base64 storage),
+// refs, the working directory, time/locale, and terminal rendering.  The
+// kernel does no I/O: the host supplies a request byte array and receives a
+// framed byte stream (OBJ/TEXT/ENTRY/COMMIT/TENTRY/DIFF records).
+//
+// Build: python3 product/qmesh_studio/build_git.py
+
+module gitsvl {
+  const R_END: int = 0
+  const R_OBJ: int = 1
+  const R_TEXT: int = 2
+  const R_ERR: int = 3
+  const R_ENTRY: int = 4
+  const R_COMMIT: int = 5
+  const R_TENTRY: int = 6
+  const R_DIFF: int = 7
+  const R_RAW: int = 8
+
+  // ---------------------------------------------------------- host imports
+  extern "c" func req_byte(i: int) type int
+  extern "c" func req_len() type int
+  extern "c" func emit_byte(b: int) type int
+
+  // ---------------------------------------------------------- primitives
+  func lshr(x: int, n: int) type int {
+    let m: int = 0
+    if n > 0 then {
+      if n < 32 then {
+        m = ((1 << n) - 1) << (32 - n)
+      }
+    }
+    let q: int = 0
+    if n < 32 then {
+      q = x >> n
+    }
+    if n == 0 then {
+      q = x
+    }
+    return q & ~m
+  }
+
+  func rotl(x: int, n: int) type int {
+    let r: int = n % 32
+    if r == 0 then { return x }
+    return (x << r) | lshr(x, 32 - r)
+  }
+
+  func byte_at(buf: int, i: int) type int {
+    return buf[i] & 255
+  }
+
+  // ------------------------------------------------------------ SHA-1
+  func sha1(msg: int, len: int, out: int) type void {
+    let w: int = zeros(80)
+    let block: int = zeros(64)
+    let h0: int = 1732584193
+    let h1: int = -271733879
+    let h2: int = -1732584194
+    let h3: int = 271733878
+    let h4: int = -1009589776
+    let nb: int = (len + 9 + 63) / 64
+    let bl: int = 0
+    while bl < nb {
+      let i: int = 0
+      while i < 64 {
+        let idx: int = bl * 64 + i
+        if idx < len then {
+          block[i] = msg[idx] & 255
+        } else {
+          block[i] = 0
+        }
+        i += 1
+      }
+      let off: int = len - bl * 64
+      if off >= 0 && off < 64 then {
+        block[off] = 128
+      }
+      if bl == nb - 1 then {
+        let j: int = 0
+        while j < 8 {
+          block[56 + j] = 0
+          j += 1
+        }
+        let hi: int = len / 536870912
+        let lo: int = (len - hi * 536870912) * 8
+        let k2: int = 0
+        while k2 < 4 {
+          block[59 - k2] = (hi / (1 << (8 * k2))) % 256
+          block[63 - k2] = (lo / (1 << (8 * k2))) % 256
+          k2 += 1
+        }
+      }
+      let t: int = 0
+      while t < 16 {
+        w[t] = (block[4 * t] << 24) | (block[4 * t + 1] << 16) | (block[4 * t + 2] << 8) | block[4 * t + 3]
+        t += 1
+      }
+      let q: int = 16
+      while q < 80 {
+        w[q] = rotl(w[q - 3] ^ w[q - 8] ^ w[q - 14] ^ w[q - 16], 1)
+        q += 1
+      }
+      let a: int = h0
+      let b: int = h1
+      let c: int = h2
+      let d: int = h3
+      let e: int = h4
+      let r: int = 0
+      while r < 80 {
+        let f: int = 0
+        let k: int = 0
+        if r < 20 then {
+          f = (b & c) | ((~b) & d)
+          k = 1518500249
+        } else {
+          if r < 40 then {
+            f = b ^ c ^ d
+            k = 1859775393
+          } else {
+            if r < 60 then {
+              f = (b & c) | (b & d) | (c & d)
+              k = -1894007588
+            } else {
+              f = b ^ c ^ d
+              k = -899497514
+            }
+          }
+        }
+        let temp: int = rotl(a, 5) + f + e + k + w[r]
+        e = d
+        d = c
+        c = rotl(b, 30)
+        b = a
+        a = temp
+        r += 1
+      }
+      h0 = h0 + a
+      h1 = h1 + b
+      h2 = h2 + c
+      h3 = h3 + d
+      h4 = h4 + e
+      bl += 1
+    }
+    let hs: int = [h0, h1, h2, h3, h4]
+    let o: int = 0
+    while o < 5 {
+      let v: int = hs[o]
+      let j2: int = 0
+      while j2 < 4 {
+        out[o * 4 + j2] = lshr(v, 24 - 8 * j2) & 255
+        j2 += 1
+      }
+      o += 1
+    }
+    free(w)
+    free(block)
+    free(hs)
+  }
+
+  // ------------------------------------------------------- request access
+  func req_u32(off: int) type int {
+    let a: int = req_byte(off) & 255
+    let b: int = req_byte(off + 1) & 255
+    let c: int = req_byte(off + 2) & 255
+    let d: int = req_byte(off + 3) & 255
+    return (a << 24) | (b << 16) | (c << 8) | d
+  }
+
+  // ------------------------------------------------------- emit helpers
+  func emit_u32(v: int) type void {
+    emit_byte(lshr(v, 24) & 255)
+    emit_byte(lshr(v, 16) & 255)
+    emit_byte(lshr(v, 8) & 255)
+    emit_byte(v & 255)
+  }
+
+  func emit_u16(v: int) type void {
+    emit_byte(lshr(v, 8) & 255)
+    emit_byte(v & 255)
+  }
+
+  func emit_hex_digit(d: int) type void {
+    if d < 10 then {
+      emit_byte(48 + d)
+    } else {
+      emit_byte(87 + d)
+    }
+  }
+
+  func emit_hex(buf: int, n: int) type void {
+    let i: int = 0
+    while i < n {
+      let b: int = buf[i] & 255
+      emit_hex_digit(lshr(b, 4) & 15)
+      emit_hex_digit(b & 15)
+      i += 1
+    }
+  }
+
+  func emit_bytes(buf: int, n: int) type void {
+    let i: int = 0
+    while i < n {
+      emit_byte(buf[i] & 255)
+      i += 1
+    }
+  }
+
+  func hex_digit_val(b: int) type int {
+    if b >= 48 then {
+      if b <= 57 then { return b - 48 }
+    }
+    if b >= 97 then {
+      if b <= 102 then { return b - 87 }
+    }
+    if b >= 65 then {
+      if b <= 70 then { return b - 55 }
+    }
+    return 0
+  }
+
+  func hex_to_bytes(src: int, soff: int, dst: int, doff: int) type void {
+    let i: int = 0
+    while i < 20 {
+      dst[doff + i] = ((hex_digit_val(src[soff + 2 * i] & 255) << 4) | hex_digit_val(src[soff + 2 * i + 1] & 255)) & 255
+      i += 1
+    }
+  }
+
+  // Emit an OBJ record: the host writes the bytes to the object store.
+  func emit_obj(oid: int, buf: int, len: int) type void {
+    emit_byte(R_OBJ)
+    emit_hex(oid, 20)
+    emit_byte(10)
+    emit_u32(len)
+    emit_bytes(buf, len)
+  }
+
+  func emit_text(buf: int, len: int) type void {
+    emit_byte(R_TEXT)
+    emit_u32(len)
+    emit_bytes(buf, len)
+  }
+
+  func emit_err(buf: int, len: int) type void {
+    emit_byte(R_ERR)
+    emit_u32(len)
+    emit_bytes(buf, len)
+  }
+
+  func emit_raw(buf: int, off: int, len: int) type void {
+    emit_byte(R_RAW)
+    emit_u32(len)
+    emit_bytes_at(buf, off, len)
+  }
+
+  // ------------------------------------------------------- object hash
+  // Build "<type> <len>\0" + content in a fresh buffer and SHA-1 it.
+  // tsel: 1 blob, 2 tree, 3 commit.
+  func type_prefix(tsel: int, tmp: int) type int {
+    if tsel == 1 then {
+      buf_set(tmp, 0, 98)   // b
+      buf_set(tmp, 1, 108)  // l
+      buf_set(tmp, 2, 111)  // o
+      buf_set(tmp, 3, 98)   // b
+      return 4
+    }
+    if tsel == 2 then {
+      buf_set(tmp, 0, 116)  // t
+      buf_set(tmp, 1, 114)  // r
+      buf_set(tmp, 2, 101)  // e
+      buf_set(tmp, 3, 101)  // e
+      return 4
+    }
+    buf_set(tmp, 0, 99)     // c
+    buf_set(tmp, 1, 111)    // o
+    buf_set(tmp, 2, 109)    // m
+    buf_set(tmp, 3, 109)    // m
+    buf_set(tmp, 4, 105)    // i
+    buf_set(tmp, 5, 116)    // t
+    return 6
+  }
+
+  func buf_set(b: int, i: int, v: int) type void {
+    b[i] = v & 255
+  }
+
+  func put_dec(buf: int, off: int, v: int) type int {
+    // decimal digits of a non-negative int32
+    if v == 0 then {
+      buf_set(buf, off, 48)
+      return 1
+    }
+    let tmp: int = zeros(12)
+    let n: int = 0
+    let x: int = v
+    while x > 0 {
+      tmp[n] = 48 + x % 10
+      x = x / 10
+      n += 1
+    }
+    let i: int = 0
+    while i < n {
+      buf_set(buf, off + i, tmp[n - 1 - i])
+      i += 1
+    }
+    free(tmp)
+    return n
+  }
+
+  func object_oid(tsel: int, content: int, clen: int, oid: int) type int {
+    let hdr: int = zeros(32)
+    let n: int = type_prefix(tsel, hdr)
+    buf_set(hdr, n, 32)
+    n += 1
+    let d: int = put_dec(hdr, n, clen)
+    n += d
+    buf_set(hdr, n, 0)
+    n += 1
+    let total: int = n + clen
+    let msg: int = zeros(total + 8)
+    let i: int = 0
+    while i < n {
+      msg[i] = hdr[i] & 255
+      i += 1
+    }
+    i = 0
+    while i < clen {
+      msg[n + i] = content[i] & 255
+      i += 1
+    }
+    sha1(msg, total, oid)
+    free(hdr)
+    free(msg)
+    return total
+  }
+
+  // ------------------------------------------------------ op: sha1 probe
+  func sha1_main() type int {
+    let n: int = req_len()
+    let msg: int = zeros(n + 8)
+    let i: int = 0
+    while i < n {
+      msg[i] = req_byte(i) & 255
+      i += 1
+    }
+    let oid: int = zeros(20)
+    sha1(msg, n, oid)
+    emit_byte(R_TEXT)
+    emit_u32(40)
+    emit_hex(oid, 20)
+    emit_byte(R_END)
+    free(msg)
+    free(oid)
+    return 0
+  }
+
+  // ------------------------------------------------------- op: blob hash
+  func blob_main() type int {
+    let n: int = req_len()
+    let content: int = zeros(n + 8)
+    let i: int = 0
+    while i < n {
+      content[i] = req_byte(i) & 255
+      i += 1
+    }
+    let oid: int = zeros(20)
+    object_oid(1, content, n, oid)
+    // the canonical blob body is the raw content
+    emit_obj(oid, content, n)
+    emit_byte(R_END)
+    free(content)
+    free(oid)
+    return 0
+  }
+
+  // ------------------------------------------------------- tree ordering
+  // git compares tree names as if a directory name carried a trailing '/'
+  // (base_name_compare).  Entries are (kind u8, namelen u16, name, oid20).
+  func entry_name(off: int) type int {
+    return off + 3
+  }
+
+  func entry_namelen(payload: int, off: int) type int {
+    return ((payload[off + 1] & 255) << 8) | (payload[off + 2] & 255)
+  }
+
+  func entry_kind(payload: int, off: int) type int {
+    return payload[off] & 255
+  }
+
+  func entry_cmp(payload: int, off1: int, off2: int) type int {
+    let n1: int = entry_namelen(payload, off1)
+    let n2: int = entry_namelen(payload, off2)
+    let o1: int = entry_name(off1)
+    let o2: int = entry_name(off2)
+    let m: int = n1
+    if n2 < m then { m = n2 }
+    let i: int = 0
+    while i < m {
+      let a: int = payload[o1 + i] & 255
+      let b: int = payload[o2 + i] & 255
+      if a < b then { return -1 }
+      if a > b then { return 1 }
+      i += 1
+    }
+    let c1: int = 0
+    if n1 > n2 then {
+      c1 = payload[o1 + n2] & 255
+    } else {
+      if entry_kind(payload, off1) == 2 then { c1 = 47 }
+    }
+    let c2: int = 0
+    if n2 > n1 then {
+      c2 = payload[o2 + n1] & 255
+    } else {
+      if entry_kind(payload, off2) == 2 then { c2 = 47 }
+    }
+    if c1 < c2 then { return -1 }
+    if c1 > c2 then { return 1 }
+    return 0
+  }
+
+  func sort_entries(payload: int, order: int, offs: int, n: int) type void {
+    let i: int = 0
+    while i < n {
+      order[i] = i
+      i += 1
+    }
+    i = 1
+    while i < n {
+      let cur: int = order[i]
+      let done: int = 0
+      let j: int = i - 1
+      while j >= 0 && done == 0 {
+        let prev: int = order[j]
+        if entry_cmp(payload, offs[prev], offs[cur]) <= 0 then {
+          done = 1
+        } else {
+          order[j + 1] = prev
+          j -= 1
+        }
+      }
+      order[j + 1] = cur
+      i += 1
+    }
+  }
+
+  func put_mode(buf: int, off: int, kind: int) type int {
+    if kind == 2 then {
+      buf[off] = 52
+      buf[off + 1] = 48
+      buf[off + 2] = 48
+      buf[off + 3] = 48
+      buf[off + 4] = 48
+      return 5
+    }
+    buf[off] = 49
+    buf[off + 1] = 48
+    buf[off + 2] = 48
+    if kind == 3 then {
+      buf[off + 3] = 55
+      buf[off + 4] = 53
+      buf[off + 5] = 53
+    } else {
+      if kind == 4 then {
+        buf[off + 3] = 50
+        buf[off + 4] = 48
+        buf[off + 5] = 48
+      } else {
+        buf[off + 3] = 54
+        buf[off + 4] = 52
+        buf[off + 5] = 52
+      }
+    }
+    return 6
+  }
+
+  // ------------------------------------------------------- op: build tree
+  // Request: u32 n, then n * (kind u8, namelen u16, name, oid20).
+  func tree_main() type int {
+    let n: int = req_u32(0)
+    let payload: int = zeros(req_len() + 8)
+    let i: int = 0
+    while i < req_len() {
+      payload[i] = req_byte(i) & 255
+      i += 1
+    }
+    let offs: int = zeros(n + 2)
+    let off: int = 4
+    i = 0
+    while i < n {
+      offs[i] = off
+      off = off + 3 + entry_namelen(payload, off) + 20
+      i += 1
+    }
+    let order: int = zeros(n + 2)
+    sort_entries(payload, order, offs, n)
+    let cap: int = req_len() + 16
+    let body: int = zeros(cap)
+    let blen: int = 0
+    i = 0
+    while i < n {
+      let e: int = offs[order[i]]
+      blen = blen + put_mode(body, blen, entry_kind(payload, e))
+      body[blen] = 32
+      blen += 1
+      let nl: int = entry_namelen(payload, e)
+      let no: int = entry_name(e)
+      let j: int = 0
+      while j < nl {
+        body[blen + j] = payload[no + j] & 255
+        j += 1
+      }
+      blen = blen + nl
+      body[blen] = 0
+      blen += 1
+      j = 0
+      while j < 20 {
+        body[blen + j] = payload[e + 3 + nl + j] & 255
+        j += 1
+      }
+      blen = blen + 20
+      i += 1
+    }
+    let oid: int = zeros(20)
+    object_oid(2, body, blen, oid)
+    emit_obj(oid, body, blen)
+    emit_byte(R_END)
+    free(payload)
+    free(offs)
+    free(order)
+    free(body)
+    free(oid)
+    return 0
+  }
+
+  // ----------------------------------------------------- op: build commit
+  // Request: tree20, u32 nparents, parents, u32 alen author, u32 clen
+  //          committer, u32 mlen message.
+  func commit_main() type int {
+    let total: int = req_len()
+    let payload: int = zeros(total + 8)
+    let i: int = 0
+    while i < total {
+      payload[i] = req_byte(i) & 255
+      i += 1
+    }
+    let npar: int = req_u32(20)
+    let poff: int = 24 + 20 * npar
+    let alen: int = req_u32(poff)
+    let aoff: int = poff + 4
+    let coff: int = aoff + alen
+    let clen: int = req_u32(coff)
+    let cloff: int = coff + 4
+    let mloff: int = cloff + clen
+    let mlen: int = req_u32(mloff)
+    let moff: int = mloff + 4
+    let body: int = zeros(6 + 40 + 1 + (7 + 40 + 1) * 8 + 8 + alen + 11 + clen + 1 + mlen + 16)
+    let o: int = 0
+    body[o] = 116
+    body[o + 1] = 114
+    body[o + 2] = 101
+    body[o + 3] = 101
+    body[o + 4] = 32
+    o += 5
+    i = 0
+    while i < 20 {
+      o = o + put_hex(body, o, payload[i] & 255)
+      i += 1
+    }
+    body[o] = 10
+    o += 1
+    let p: int = 0
+    while p < npar {
+      body[o] = 112
+      body[o + 1] = 97
+      body[o + 2] = 114
+      body[o + 3] = 101
+      body[o + 4] = 110
+      body[o + 5] = 116
+      body[o + 6] = 32
+      o += 7
+      i = 0
+      while i < 20 {
+        o = o + put_hex(body, o, payload[24 + 20 * p + i] & 255)
+        i += 1
+      }
+      body[o] = 10
+      o += 1
+      p += 1
+    }
+    o = put_word(body, o, 97, 117, 116, 104, 111, 114, 32)
+    i = 0
+    while i < alen {
+      body[o + i] = payload[aoff + i] & 255
+      i += 1
+    }
+    o = o + alen
+    body[o] = 10
+    o += 1
+    o = put_word(body, o, 99, 111, 109, 109, 105, 116, 116)
+    body[o] = 101
+    body[o + 1] = 114
+    body[o + 2] = 32
+    o += 3
+    i = 0
+    while i < clen {
+      body[o + i] = payload[cloff + i] & 255
+      i += 1
+    }
+    o = o + clen
+    body[o] = 10
+    body[o + 1] = 10
+    o += 2
+    i = 0
+    while i < mlen {
+      body[o + i] = payload[moff + i] & 255
+      i += 1
+    }
+    o = o + mlen
+    let oid: int = zeros(20)
+    object_oid(3, body, o, oid)
+    emit_obj(oid, body, o)
+    emit_byte(R_END)
+    free(payload)
+    free(body)
+    free(oid)
+    return 0
+  }
+
+  func put_hex(buf: int, off: int, b: int) type int {
+    let hi: int = lshr(b, 4) & 15
+    let lo: int = b & 15
+    if hi < 10 then { buf[off] = 48 + hi } else { buf[off] = 87 + hi }
+    if lo < 10 then { buf[off + 1] = 48 + lo } else { buf[off + 1] = 87 + lo }
+    return 2
+  }
+
+  func put_word(buf: int, off: int, a: int, b: int, c: int, d: int, e: int, f: int, g: int) type int {
+    buf[off] = a & 255
+    buf[off + 1] = b & 255
+    buf[off + 2] = c & 255
+    buf[off + 3] = d & 255
+    buf[off + 4] = e & 255
+    buf[off + 5] = f & 255
+    buf[off + 6] = g & 255
+    return off + 7
+  }
+
+  // ---------------------------------------------------- op: parse commit
+  func parse_commit_main() type int {
+    let n: int = req_len()
+    let buf: int = zeros(n + 8)
+    let i: int = 0
+    while i < n {
+      buf[i] = req_byte(i) & 255
+      i += 1
+    }
+    let parents: int = zeros(20 * 64)
+    let npar: int = 0
+    let tree: int = zeros(20)
+    let aoff: int = 0
+    let alen: int = 0
+    let coff: int = 0
+    let clen: int = 0
+    let moff: int = 0
+    let mlen: int = 0
+    let off: int = 0
+    let scanning: int = 1
+    while off < n && scanning == 1 {
+      let eol: int = find_byte(buf, n, off, 10)
+      if eol < 0 then { eol = n }
+      let ll: int = eol - off
+      if ll == 0 then {
+        moff = eol + 1
+        mlen = n - moff
+        if mlen < 0 then { mlen = 0 }
+        scanning = 0
+      } else {
+        if ll > 4 then {
+          if buf[off] == 116 && buf[off + 1] == 114 && buf[off + 2] == 101 && buf[off + 3] == 101 && buf[off + 4] == 32 then {
+            hex_to_bytes(buf, off + 5, tree, 0)
+          }
+        }
+        if ll > 7 then {
+          if buf[off] == 112 && buf[off + 1] == 97 && buf[off + 2] == 114 && buf[off + 3] == 101 && buf[off + 4] == 110 && buf[off + 5] == 116 && buf[off + 6] == 32 then {
+            if npar < 64 then {
+              hex_to_bytes(buf, off + 7, parents, npar * 20)
+              npar = npar + 1
+            }
+          }
+        }
+        if ll > 7 then {
+          if buf[off] == 97 && buf[off + 1] == 117 && buf[off + 2] == 116 && buf[off + 3] == 104 && buf[off + 4] == 111 && buf[off + 5] == 114 && buf[off + 6] == 32 then {
+            aoff = off + 7
+            alen = ll - 7
+          }
+        }
+        if ll > 10 then {
+          if buf[off] == 99 && buf[off + 1] == 111 && buf[off + 2] == 109 && buf[off + 3] == 109 && buf[off + 4] == 105 && buf[off + 5] == 116 && buf[off + 6] == 116 && buf[off + 7] == 101 && buf[off + 8] == 114 && buf[off + 9] == 32 then {
+            coff = off + 10
+            clen = ll - 10
+          }
+        }
+        off = eol + 1
+      }
+    }
+    emit_byte(R_COMMIT)
+    emit_bytes(tree, 20)
+    emit_u32(npar)
+    if npar > 0 then {
+      i = 0
+      while i < npar {
+        emit_bytes_at(parents, i * 20, 20)
+        i += 1
+      }
+    }
+    emit_u32(alen)
+    if alen > 0 then { emit_bytes_at(buf, aoff, alen) }
+    emit_u32(clen)
+    if clen > 0 then { emit_bytes_at(buf, coff, clen) }
+    emit_u32(mlen)
+    if mlen > 0 then { emit_bytes_at(buf, moff, mlen) }
+    emit_byte(R_END)
+    free(buf)
+    free(parents)
+    free(tree)
+    return 0
+  }
+
+  func emit_bytes_at(buf: int, off: int, n: int) type void {
+    let i: int = 0
+    while i < n {
+      emit_byte(buf[off + i] & 255)
+      i += 1
+    }
+  }
+
+  func find_byte(buf: int, n: int, start: int, want: int) type int {
+    let i: int = start
+    while i < n {
+      if (buf[i] & 255) == want then { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  // -------------------------------------------------------- index helpers
+  func u32_at(buf: int, off: int) type int {
+    let a: int = buf[off] & 255
+    let b: int = buf[off + 1] & 255
+    let c: int = buf[off + 2] & 255
+    let d: int = buf[off + 3] & 255
+    return (a << 24) | (b << 16) | (c << 8) | d
+  }
+
+  func put_u32(buf: int, off: int, v: int) type void {
+    buf[off] = lshr(v, 24) & 255
+    buf[off + 1] = lshr(v, 16) & 255
+    buf[off + 2] = lshr(v, 8) & 255
+    buf[off + 3] = v & 255
+  }
+
+  // ------------------------------------------------------ op: build index
+  // Request: u32 n, then n * (mtime u32, size u32, mode u32, oid20,
+  //                            pathlen u32, path bytes).
+  func index_main() type int {
+    let total: int = req_len()
+    let n: int = req_u32(0)
+    let payload: int = zeros(total + 8)
+    let i: int = 0
+    while i < total {
+      payload[i] = req_byte(i) & 255
+      i += 1
+    }
+    let cap: int = total + 80 * n + 64
+    let buf: int = zeros(cap)
+    buf[0] = 68
+    buf[1] = 73
+    buf[2] = 82
+    buf[3] = 67
+    put_u32(buf, 4, 2)
+    put_u32(buf, 8, n)
+    let o: int = 12
+    let poff: int = 4
+    i = 0
+    while i < n {
+      let mtime: int = u32_at(payload, poff)
+      let size: int = u32_at(payload, poff + 4)
+      let mode: int = u32_at(payload, poff + 8)
+      let plen: int = u32_at(payload, poff + 32)
+      put_u32(buf, o, mtime)
+      put_u32(buf, o + 4, 0)
+      put_u32(buf, o + 8, mtime)
+      put_u32(buf, o + 12, 0)
+      put_u32(buf, o + 16, 0)
+      put_u32(buf, o + 20, 0)
+      put_u32(buf, o + 24, mode)
+      put_u32(buf, o + 28, 0)
+      put_u32(buf, o + 32, 0)
+      put_u32(buf, o + 36, size)
+      let j: int = 0
+      while j < 20 {
+        buf[o + 40 + j] = payload[poff + 12 + j] & 255
+        j += 1
+      }
+      let flags: int = plen & 4095
+      buf[o + 60] = lshr(flags, 8) & 255
+      buf[o + 61] = flags & 255
+      j = 0
+      while j < plen {
+        buf[o + 62 + j] = payload[poff + 36 + j] & 255
+        j += 1
+      }
+      let elen: int = 62 + plen + 1
+      buf[o + 62 + plen] = 0
+      let pad: int = (8 - (elen % 8)) % 8
+      let k: int = 0
+      while k < pad {
+        buf[o + elen + k] = 0
+        k += 1
+      }
+      o = o + elen + pad
+      poff = poff + 36 + plen
+      i += 1
+    }
+    let digest: int = zeros(20)
+    sha1(buf, o, digest)
+    let j2: int = 0
+    while j2 < 20 {
+      buf[o + j2] = digest[j2] & 255
+      j2 += 1
+    }
+    o = o + 20
+    emit_obj(digest, buf, o)
+    emit_byte(R_END)
+    free(payload)
+    free(buf)
+    free(digest)
+    return 0
+  }
+
+  // ----------------------------------------------------- op: parse index
+  func parse_index_main() type int {
+    let n: int = req_len()
+    let buf: int = zeros(n + 8)
+    let i: int = 0
+    while i < n {
+      buf[i] = req_byte(i) & 255
+      i += 1
+    }
+    if n < 32 then {
+      emit_err(0, 0)
+      emit_byte(R_END)
+      free(buf)
+      return 0
+    }
+    if buf[0] != 68 then {
+      emit_err(0, 0)
+      emit_byte(R_END)
+      free(buf)
+      return 0
+    }
+    let count: int = u32_at(buf, 8)
+    let digest: int = zeros(20)
+    sha1(buf, n - 20, digest)
+    let j: int = 0
+    let okv: int = 1
+    while j < 20 {
+      if (buf[n - 20 + j] & 255) != (digest[j] & 255) then { okv = 0 }
+      j += 1
+    }
+    if okv == 0 then {
+      emit_err(0, 0)
+      emit_byte(R_END)
+      free(buf)
+      free(digest)
+      return 0
+    }
+    let o: int = 12
+    let k: int = 0
+    while k < count && o + 62 <= n - 20 {
+      let mtime: int = u32_at(buf, o + 8)
+      let mode: int = u32_at(buf, o + 24)
+      let size: int = u32_at(buf, o + 36)
+      let flags: int = ((buf[o + 60] & 255) << 8) | (buf[o + 61] & 255)
+      let plen: int = flags & 4095
+      if o + 62 + plen <= n - 20 then {
+        emit_byte(R_ENTRY)
+        emit_u32(plen)
+        emit_bytes_at(buf, o + 62, plen)
+        emit_u32(mode)
+        emit_bytes_at(buf, o + 40, 20)
+        emit_u32(size)
+        emit_u32(mtime)
+      }
+      let elen: int = 62 + plen + 1
+      o = o + elen + ((8 - (elen % 8)) % 8)
+      k += 1
+    }
+    emit_byte(R_END)
+    free(buf)
+    free(digest)
+    return 0
+  }
+
+  // ------------------------------------------------------- map accessors
+  func map_count(buf: int, base: int) type int {
+    return u32_at(buf, base)
+  }
+
+  func map_find(buf: int, base: int, count: int, poff: int, plen: int, oidout: int) type int {
+    let off: int = base + 4
+    let i: int = 0
+    while i < count {
+      let el: int = u32_at(buf, off)
+      if el == plen then {
+        let j: int = 0
+        let same: int = 1
+        while j < plen {
+          if (buf[off + 4 + j] & 255) != (buf[poff + j] & 255) then { same = 0 }
+          j += 1
+        }
+        if same == 1 then {
+          j = 0
+          while j < 20 {
+            oidout[j] = buf[off + 4 + plen + j] & 255
+            j += 1
+          }
+          return 1
+        }
+      }
+      off = off + 4 + el + 20
+      i += 1
+    }
+    return 0
+  }
+
+  func oid_same(a: int, b: int) type int {
+    let i: int = 0
+    while i < 20 {
+      if (a[i] & 255) != (b[i] & 255) then { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  // ------------------------------------------------------ op: git status
+  // Request: three file maps (head, index, worktree): u32 n then n *
+  //          (u32 pathlen, path, oid20).  Emits R_DIFF for every path whose
+  //          (index-vs-head, worktree-vs-index) pair is not (space, space).
+  func status_main() type int {
+    let total: int = req_len()
+    let payload: int = zeros(total + 8)
+    let i: int = 0
+    while i < total {
+      payload[i] = req_byte(i) & 255
+      i += 1
+    }
+    let hbase: int = 0
+    let hcount: int = map_count(payload, hbase)
+    let ibase: int = 4 + map_size(payload, hbase, hcount)
+    let icount: int = map_count(payload, ibase)
+    let wbase: int = ibase + 4 + map_size(payload, ibase, icount)
+    let wcount: int = map_count(payload, wbase)
+    let oidx: int = zeros(20)
+    let oh: int = zeros(20)
+    let ow: int = zeros(20)
+    // index entries: X = index vs head, Y = worktree vs index
+    let off: int = ibase + 4
+    let k: int = 0
+    while k < icount {
+      let plen: int = u32_at(payload, off)
+      let path: int = off + 4
+      let x: int = 32
+      if map_find(payload, hbase, hcount, path, plen, oh) == 0 then {
+        x = 65
+      } else {
+        let j: int = 0
+        let same: int = 1
+        while j < 20 {
+          if (payload[off + 4 + plen + j] & 255) != (oh[j] & 255) then { same = 0 }
+          j += 1
+        }
+        if same == 0 then { x = 77 }
+      }
+      let y: int = 32
+      if map_find(payload, wbase, wcount, path, plen, ow) == 0 then {
+        y = 68
+      } else {
+        let j2: int = 0
+        let same2: int = 1
+        while j2 < 20 {
+          if (ow[j2] & 255) != (payload[off + 4 + plen + j2] & 255) then { same2 = 0 }
+          j2 += 1
+        }
+        if same2 == 0 then { y = 77 }
+      }
+      if x != 32 || y != 32 then {
+        emit_byte(R_DIFF)
+        emit_byte(x)
+        emit_byte(y)
+        emit_u32(plen)
+        emit_bytes_at(payload, path, plen)
+      }
+      off = off + 4 + plen + 20
+      k += 1
+    }
+    // head entries missing from the index are staged deletions
+    off = hbase + 4
+    k = 0
+    while k < hcount {
+      let plen2: int = u32_at(payload, off)
+      if map_find(payload, ibase, icount, off + 4, plen2, oidx) == 0 then {
+        emit_byte(R_DIFF)
+        emit_byte(68)
+        emit_byte(32)
+        emit_u32(plen2)
+        emit_bytes_at(payload, off + 4, plen2)
+      }
+      off = off + 4 + plen2 + 20
+      k += 1
+    }
+    // worktree files absent from both head and index are untracked
+    off = wbase + 4
+    k = 0
+    while k < wcount {
+      let plen3: int = u32_at(payload, off)
+      if map_find(payload, ibase, icount, off + 4, plen3, oidx) == 0 then {
+        if map_find(payload, hbase, hcount, off + 4, plen3, oh) == 0 then {
+          emit_byte(R_DIFF)
+          emit_byte(63)
+          emit_byte(63)
+          emit_u32(plen3)
+          emit_bytes_at(payload, off + 4, plen3)
+        }
+      }
+      off = off + 4 + plen3 + 20
+      k += 1
+    }
+    emit_byte(R_END)
+    free(payload)
+    free(oidx)
+    free(oh)
+    free(ow)
+    return 0
+  }
+
+  func map_size(buf: int, base: int, count: int) type int {
+    let off: int = base + 4
+    let i: int = 0
+    while i < count {
+      off = off + 4 + u32_at(buf, off) + 20
+      i += 1
+    }
+    return off - (base + 4)
+  }
+
+  // ----------------------------------------------------- op: cat-file -p
+  func catfile_main() type int {
+    let n: int = req_len()
+    let buf: int = zeros(n + 8)
+    let i: int = 0
+    while i < n {
+      buf[i] = req_byte(i) & 255
+      i += 1
+    }
+    let sp: int = find_byte(buf, n, 0, 32)
+    let nul: int = find_byte(buf, n, 0, 0)
+    if sp < 0 || nul < 0 then {
+      emit_err(0, 0)
+      emit_byte(R_END)
+      free(buf)
+      return 0
+    }
+    emit_text(buf, sp)
+    emit_raw(buf, nul + 1, n - nul - 1)
+    emit_byte(R_END)
+    free(buf)
+    return 0
+  }
+
+  // ------------------------------------------------------- op: ls-tree
+  func tree_list_main() type int {
+    let n: int = req_len()
+    let buf: int = zeros(n + 8)
+    let i: int = 0
+    while i < n {
+      buf[i] = req_byte(i) & 255
+      i += 1
+    }
+    let off: int = 0
+    while off < n {
+      let sp: int = find_byte(buf, n, off, 32)
+      if sp < 0 then { off = n } else {
+        let nul: int = find_byte(buf, n, sp + 1, 0)
+        if nul < 0 then { off = n } else {
+          emit_byte(R_TENTRY)
+          emit_u32(sp - off)
+          emit_bytes_at(buf, off, sp - off)
+          emit_u32(nul - sp - 1)
+          emit_bytes_at(buf, sp + 1, nul - sp - 1)
+          emit_bytes_at(buf, nul + 1, 20)
+          off = nul + 21
+        }
+      }
+    }
+    emit_byte(R_END)
+    free(buf)
+    return 0
+  }
+}

@@ -1,7 +1,7 @@
 PYTHON ?= python3
 NODE ?= node
 
-.PHONY: all build presets test-core test-e2e test-qnn check verify kernels serve clean
+.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git serve clean
 
 all: build presets verify kernels
 
@@ -11,8 +11,15 @@ build:
 presets:
 	$(PYTHON) generate_presets.py
 
-kernels:
+kernels: git-kernel
 	$(PYTHON) build_kernels.py
+
+git-kernel:
+	$(PYTHON) build_git.py
+
+verify-git:
+	$(PYTHON) build_git.py --check
+	$(PYTHON) ../../examples/git_svl/git_svl_harness.py
 
 verify-kernels:
 	$(PYTHON) build_kernels.py --check
