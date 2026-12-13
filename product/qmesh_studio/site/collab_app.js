@@ -1,7 +1,9 @@
 /* QMinSky collaborative two-window editor.
  *
  * Two instances of this app share one document through a same-origin
- * BroadcastChannel. Each window keeps a full text snapshot and a monotonic
+ * BroadcastChannel (same profile) and, when the host provides one, through
+ * the /collab room relay (any browser or account). Each window keeps a full
+ * text snapshot and a monotonic
  * version; a newer snapshot wins by (version, timestamp, windowId). Presence
  * carries names, colors, and caret positions. Every window independently
  * SHA-256 hashes its own text and the peer text, and shows a line diff when

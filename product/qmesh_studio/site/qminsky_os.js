@@ -2007,7 +2007,7 @@ class Shell {
     } catch (err) {
       return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
     }
-    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync || out.__pyAsync)) {
+    if (out && (out.__qnnAsync || out.__llmAsync || out.__hybridAsync || out.__pyAsync || out.__gitAsync)) {
       qmsAuditAsync(raw, this, redirectPath, t0);
       return [];
     }
@@ -2053,6 +2053,7 @@ const HELP = {
   qfind: 'Grover filename search: qfind <name>',
   qgrep: 'Grover word search: qgrep <word>',
   fetch: 'fetch an http(s) URL through the host: fetch <url>',
+  git: 'git in the OS filesystem: git init | status | add | commit -m | log | show | ls-files | cat-file | ls-tree | rev-parse (SVL core)',
   browser: 'fetch a page and print its title/text/links: browser <url>',
   gui: 'open the graphical browser: gui [url]',
    ssh: 'open an SSH terminal: ssh [user@]host[:port] [keyfile] (key in ~/.ssh)',
@@ -2563,6 +2564,11 @@ Object.assign(OS.commands, {
     return out;
   },
   fetch: (tokens, sh) => fetchCommand(tokens, sh),
+  git: (tokens, sh) => {
+    if (typeof GitSVL === 'undefined') return [L('git: git_core.js failed to load', 'err')];
+    GitSVL.run(tokens, sh);
+    return { __gitAsync: true };
+  },
   browser: (tokens, sh) => browserCommand(tokens, sh),
   gui: (tokens, sh) => guiCommand(tokens, sh),
   ssh: (tokens, sh) => sshCommand(tokens, sh),
@@ -9109,7 +9115,7 @@ appRegistry.set('qkd', {
 });
 appRegistry.set('qkdlink', {
   name: 'qkdlink', label: 'QKD Link', icon: '⚡', kind: 'app', priority: 1, baseMem: 3072,
-  desc: 'two-window BB84 · Eve intercept · sifting sample · locally derived AES-256-GCM key · encrypted messages',
+  desc: 'BB84 over windows or the host relay · Eve intercept · locally derived AES-256-GCM key · encrypted messages',
   create: (opts) => (window.makeQkdLinkApp ? window.makeQkdLinkApp(opts) : null)
 });
 appRegistry.set('grover', {
@@ -9134,7 +9140,7 @@ appRegistry.set('selfheal', {
 });
 appRegistry.set('collab', {
   name: 'collab', label: 'Collaborative Editor', icon: '🤝', kind: 'app', priority: 1, baseMem: 2048,
-  desc: 'two windows · same-origin BroadcastChannel · live presence · shared text · SHA-256 convergence',
+  desc: 'local tabs + host relay · live presence across sessions · shared text · SHA-256 convergence',
   create: (opts) => (window.makeCollabApp ? window.makeCollabApp(opts) : null)
 });
 

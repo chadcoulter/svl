@@ -1,7 +1,8 @@
 /* QMinSky two-window QKD link.
  *
- * Alice and Bob are separate windows of this app. They exchange simulated
- * qubit descriptions (bit + basis) through a same-origin BroadcastChannel,
+ * Alice and Bob are separate windows (or separate browsers on the host relay)
+ * of this app. They exchange simulated
+ * qubit descriptions (bit + basis) through a BroadcastChannel or /collab room,
  * Bob measures with his own bases, they sift on matching bases, compare a
  * public sample, and derive an AES-256-GCM key locally. Eve, when enabled,
  * intercepts and re-sends with a random basis, which should produce a
