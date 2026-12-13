@@ -684,7 +684,9 @@ The built-in `agent` command is deterministic first: `agent run <goal>` parses
 ordinary file instructions (write, append, read, list, copy, move, delete), opens
 real app windows (`open the calculator`) and runs shell commands (`run help`),
 with no model in the loop, so it works on a
-cold profile. `agent eval` scores eight held-out file tasks (8/8 via plans);
+cold profile. It also drives app widgets: `click <app> <label>`, `type <app>
+<text>` and `screen <app>` act on the real window, and `compute 12 * 8` opens
+Calculator, presses 1 2 × 8 = and reads 96 from the display. `agent eval` scores eight held-out file tasks (8/8 via plans);
 `agent eval model` measures the same tasks with only the 31k-parameter GPT and
 is expected to be weak — the plan path is the shipped behaviour.
 

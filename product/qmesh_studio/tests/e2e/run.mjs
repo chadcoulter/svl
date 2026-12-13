@@ -643,6 +643,8 @@ async function main() {
       await waitFor(cdp, `Array.from(document.querySelectorAll('.win-title')).some(e => e.innerText.includes('Calculator'))`, 10000, 'agent opened Calculator');
       await send('agent run run help');
       await waitFor(cdp, `document.querySelector('.terminal-output').innerText.includes('QMinSky OS commands')`, 10000, 'agent ran help');
+      await send('agent run compute 6 * 7');
+      await waitFor(cdp, `document.querySelector('.terminal-output').innerText.includes('O: 42')`, 15000, 'agent drove the Calculator');
     });
 
     await scenario('tasks shows live processes and ticks', async () => {

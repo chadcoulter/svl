@@ -149,6 +149,47 @@
       return `open: ${String(e && e.message || e).slice(0, 120)}`;
     }
   }
+  function appWindow(name) {
+    const key = findAppKey(name);
+    if (!key || typeof OS === 'undefined' || !Array.isArray(OS.windows)) return null;
+    return OS.windows.find((w) => w && w.app && w.app.name === key) || null;
+  }
+  function clickApp(name, target) {
+    const win = appWindow(name);
+    if (!win) return `click: ${name} is not open`;
+    const want = String(target || '').trim().toLowerCase();
+    if (!want) return 'click: usage: click <app> <label>';
+    // App body only: the titlebar also has a "×" close button, which matched
+    // the Calculator's multiply key and closed the window.
+    const root = win.body || win.el;
+    const els = Array.from(root.querySelectorAll('button, [role="button"], a, .fm-item'));
+    const labels = els.map((e) => String(e.innerText || e.textContent || '').replace(/\s+/g, ' ').trim());
+    let idx = labels.findIndex((s) => s.toLowerCase() === want);
+    if (idx < 0) idx = labels.findIndex((s) => s.toLowerCase().includes(want));
+    if (idx < 0) {
+      return `click: no "${target}" in ${name} (has: ${labels.filter(Boolean).slice(0, 10).join(', ')})`;
+    }
+    try { els[idx].click(); } catch (e) { return `click: ${String(e && e.message || e).slice(0, 120)}`; }
+    return `clicked "${labels[idx]}" in ${name}`;
+  }
+  function screenApp(name) {
+    const win = appWindow(name);
+    if (!win) return `screen: ${name} is not open`;
+    const body = win.body || win.el;
+    const text = String(body.innerText || '').replace(/[ \t]+/g, ' ').replace(/\n{2,}/g, '\n').trim();
+    return text ? text.slice(0, 600) : '(empty)';
+  }
+  function typeApp(name, text) {
+    const win = appWindow(name);
+    if (!win) return `type: ${name} is not open`;
+    const input = (win.body || win.el).querySelector('input, textarea');
+    if (!input) return `type: no text field in ${name}`;
+    input.focus();
+    input.value = String(text);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return `typed "${text}" in ${name}`;
+  }
   function runShellCommand(cmd) {
     const line = String(cmd || '').trim();
     if (!line) return 'run: usage: run <command>';
@@ -218,6 +259,22 @@
         if (fs.read(path) === null) return `rm: ${path}: no such file`;
         fs.remove(path);
         return `removed ${path}`;
+      }
+      case 'click': {
+        const app = parts[1];
+        const target = parts.slice(2).join(' ');
+        if (!app || !target) return 'usage: click <app> <label>';
+        return clickApp(app, target);
+      }
+      case 'screen': {
+        if (!path) return 'usage: screen <app>';
+        return screenApp(parts.slice(1).join(' '));
+      }
+      case 'type': {
+        const app = parts[1];
+        const text = parts.slice(2).join(' ');
+        if (!app || !text) return 'usage: type <app> <text>';
+        return typeApp(app, text);
       }
       case 'open': {
         const name = parts.slice(1).join(' ').trim();
@@ -847,7 +904,7 @@
 
   /* Heuristic plan parser for ordinary goals outside the built-in eval set:
      maps everyday file-manager phrasing onto the shell's action strings. */
-  const GENERAL_KEYS = 'put|write|save|create|append|add|read|show|cat|display|list|delete|remove|unlink|copy|move|rename|make|mkdir|open|launch|run|execute';
+  const GENERAL_KEYS = 'put|write|save|create|append|add|read|show|cat|display|list|delete|remove|unlink|copy|move|rename|make|mkdir|open|launch|run|execute|click|press|screen';
   const GENERAL_VERBS = new RegExp('(?:^|[\\s,;])(' + GENERAL_KEYS + ')\\b', 'gi');
   const cleanPath = (p) => String(p).replace(/[.,;:)\]]+$/, '');
   const stripText = (s) => String(s).replace(/^(?:the\s+)?(?:text|line|word|string|content)\s+/i, '').replace(/^["']|["']$/g, '').replace(/[\s,;]+$/, '').trim();
@@ -866,6 +923,7 @@
     if (!marks.length) return null;
     const actions = [];
     let lastPath = null;
+    let lastApp = null;
     for (let i = 0; i < marks.length; i++) {
       let clause = text.slice(marks[i].end, i + 1 < marks.length ? marks[i + 1].start : text.length).trim();
       clause = clause.replace(/^[\s,;]+|[\s,;]+$/g, '').replace(/\b(and|then|also|or)$/i, '').trim();
@@ -914,7 +972,17 @@
         if (src && dst) { actions.push(`${verb === 'copy' ? 'cp' : 'mv'} ${src} ${dst}`); lastPath = dst; }
       } else if (verb === 'open' || verb === 'launch') {
         const app = clause.replace(/\b(the|app|application|window)\b/gi, ' ').replace(/\s+/g, ' ').trim();
-        if (app) actions.push(`open ${app}`);
+        if (app) { actions.push(`open ${app}`); lastApp = app; }
+      } else if (verb === 'click' || verb === 'press') {
+        let target = clause;
+        let app = lastApp;
+        const m = clause.match(/^(.*?)\s+(?:in|on|from)\s+(?:the\s+)?([\w .-]+?)(?:\s+(?:app|window))?$/i);
+        if (m) { target = m[1]; app = m[2].trim(); }
+        target = target.replace(/^(?:the|a|an)\s+/i, '').replace(/\s+(?:button|link|entry|file|folder|item)$/i, '').trim();
+        if (app && target) actions.push(`click ${app} ${target}`);
+      } else if (verb === 'screen') {
+        const app = clause.replace(/^(?:the\s+)?/i, '').replace(/\s+(?:app|window)$/i, '').trim() || lastApp;
+        if (app) actions.push(`screen ${app}`);
       } else if (verb === 'run' || verb === 'execute') {
         const cmd = clause.replace(/^the\s+command\s+/i, '').trim();
         if (cmd) actions.push(`run ${cmd}`);
@@ -924,6 +992,17 @@
       }
     }
     return actions.length ? actions.concat('done') : null;
+  }
+
+  /* "compute 12 * 8" -> open Calculator, press the keys, read the display. */
+  function calcPlan(goal) {
+    const m = String(goal || '').match(/\b(?:calc(?:ulate)?|compute|what\s+is)\b[:\s]*(.+)$/i);
+    if (!m) return null;
+    let expr = m[1].replace(/[=?].*$/, '').replace(/\s+/g, '');
+    if (!/[0-9]/.test(expr) || !/[+\-*/x×÷]/.test(expr)) return null;
+    if (!/^[0-9.()+\-*/x×÷]+$/.test(expr)) return null;
+    const keys = expr.replace(/\*/g, '×').replace(/\//g, '÷').replace(/-/g, '−').replace(/x/g, '×').split('');
+    return ['open calculator', 'click calculator C', ...keys.map((k) => `click calculator ${k}`), 'click calculator =', 'screen calculator', 'done'];
   }
 
   function planForGoal(goal) {
@@ -947,7 +1026,7 @@
       const score = 3 + a.paths.length + a.texts.length;
       if (score > bestScore) { best = a.plan; bestScore = score; }
     }
-    return best || planFromText(goal);
+    return best || calcPlan(goal) || planFromText(goal);
   }
 
   async function runPlan(plan, fs, onStep) {
