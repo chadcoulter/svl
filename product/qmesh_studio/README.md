@@ -857,6 +857,24 @@ T=1, 0.14 at T=5, 0.25 at T=100 — no consistent preference signal survives at
 any temperature. Fairness and priority are not in tension here because there
 is barely a priority signal to lose; the joint sampler's unfairness is an
 entanglement artifact, and flattening it is the whole fix.
+Priority is a separate problem, and measurement says the register cannot
+carry it. With priorities decoupled from pid (10 processes, 60 ticks) the
+default angle map produces flat marginals - 0.499 to 0.500, correlation with
+priority -0.02 - because the phase is dominated by the pid term. A
+priority-first map (`qsim many angles priority`, u rising 0.25 -> 0.49 with
+priority) raises that correlation to 0.68, but the marginals still only span
+0.478-0.554: the angles imply per-process probabilities of 0.56-0.999 while
+the kernel reports 0.47-0.56 for the same tick, because the CNOT ring averages
+per-qubit bias away. So `qsim many sampler priority` weights the feasible sets
+by the angle probabilities directly (p = sin^2(pi*u)) instead of the kernel
+marginals. That does make priority drive dispatch - share-vs-priority
+correlation 0.89 over 80 ticks - but the allocation is not monotone
+(priorities 1..10 got 8/0/6/17/2/20/62/76/77/91% with pids shuffled) and the
+bottom of the queue is starved. Three samplers, three measured behaviours:
+joint is priority-blind and unfair (corr 0.24, cv 1.2), product is priority-
+blind and fair (corr 0.10-0.14, cv 0.36), priority is priority-driven and
+unfair (corr 0.89, min share 0%). Fairness and importance are a real trade
+here, and the register does not supply importance on its own.
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.

@@ -3048,6 +3048,12 @@ Object.assign(OS.commands, {
           OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0; OS.ftNaiveSet = 0; OS.ftEncSet = 0;
           return [L(`decision fault rate ${OS.schedFault} · stats reset`, 'ok')];
         }
+        if (arg === 'angles') {
+          const m = (tokens[3] || '').toLowerCase();
+          if (m !== 'priority' && m !== 'phase') return [L('usage: qsim many angles priority|phase', 'warn')];
+          if (QMany.setAngleMode) QMany.setAngleMode(m);
+          return [L(`angle map ${m}${m === 'priority' ? ' · priority drives the marginal' : ' · pid drives the phase'}`, 'ok')];
+        }
         if (arg === 'temp') {
           const t = parseFloat(tokens[3] || '1');
           if (!(t > 0)) return [L('usage: qsim many temp <T>  (1 = Born rule, larger = flatter)', 'warn')];
@@ -3061,10 +3067,10 @@ Object.assign(OS.commands, {
         }
         if (arg === 'sampler') {
           const m = (tokens[3] || '').toLowerCase();
-          if (m !== 'joint' && m !== 'product') return [L('usage: qsim many sampler joint|product', 'warn')];
+          if (m !== 'joint' && m !== 'product' && m !== 'priority') return [L('usage: qsim many sampler joint|product|priority', 'warn')];
           OS.schedMode = 'qmany';
           OS.schedSampler = m;
-          return [L(`sampler ${m === 'product' ? 'mean-field product (feasibility-projected)' : 'entangled joint'}`, 'ok')];
+          return [L(`sampler ${m === 'product' ? 'mean-field product (feasibility-projected)' : (m === 'priority' ? 'priority-weighted product (angle probabilities)' : 'entangled joint')}`, 'ok')];
         }
         if (arg === 'encmode') {
           const m = (tokens[3] || '').toLowerCase();

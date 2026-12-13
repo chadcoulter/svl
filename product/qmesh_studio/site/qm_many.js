@@ -24,6 +24,7 @@
   const POLICY_KEY = 'qminsky.policy.v1';
   let dither = false;
   let temp = 1;
+  let angleMode = 'phase';   // 'phase' = pid-dominated (original), 'priority' = priority-first
   const policy = { prio: 1, mem: 1, wait: 1 };
   // the scheduler remembers the weights it learned, across reloads
   try {
@@ -112,12 +113,22 @@
       const mem = Math.min(1, Math.max(0, (Number(p.mem) || 0) / 8192));
       const last = p.lastTick == null ? tickId : p.lastTick;
       const wait = Math.min(1, Math.max(0, (tickId - last) / 16));
-      let phase = (p.pid * 0.6180339887498949 + prio * 0.37 * policy.prio +
-        mem * 0.29 * policy.mem + wait * 0.17 * policy.wait + step * 0.021 +
-        ((p.pid % 7) * 0.013)) % 1;
+      let phase;
+      if (angleMode === 'priority') {
+        // priority-first map: Ry(2*pi*u) with u rising from 0.25 (P=0.5) toward
+        // 0.49 (P~1) as priority rises, plus small tie-breakers.  The original
+        // map put the pid first, which made priority invisible in the marginals.
+        phase = 0.25 + 0.24 * prio + 0.01 * (wait - 0.5) * policy.wait +
+          0.006 * (((p.pid % 7) / 6) - 0.5) + step * 0.001;
+      } else {
+        phase = (p.pid * 0.6180339887498949 + prio * 0.37 * policy.prio +
+          mem * 0.29 * policy.mem + wait * 0.17 * policy.wait + step * 0.021 +
+          ((p.pid % 7) * 0.013)) % 1;
+      }
       // dither: shift the whole phase map by a per-tick pseudo-random offset so
       // the entangled sampler's bias rotates instead of pinning the same bits.
       if (dither) phase = (phase + 0.5 * (mix32(tickId ^ 0x51ed270b) / 4294967296)) % 1;
+      phase = Math.max(0.02, Math.min(0.98, phase));
       return Math.floor(phase * 131072) % 131072;
     });
   }
@@ -283,7 +294,17 @@
     new Float32Array(state.mem.buffer, AMPS + 4, call1.amps.length).set(call1.amps);
     const p = call1.p;
     let bits = [];
-    if (sampler === 'product' && allowed) {
+    if ((sampler === 'product' || sampler === 'priority') && allowed) {
+      // 'priority' takes the per-process probability from the angle map itself
+      // (p = sin^2(pi*u)) instead of the kernel marginals, because the CNOT ring
+      // averages per-qubit bias away: measured angles imply 0.56..0.999 while
+      // the kernel reports 0.47..0.56 for the same tick.
+      const pSrc = sampler === 'priority'
+        ? angles.map((u) => {
+            const x = Math.max(0, Math.min(1, u / 131072));
+            return Math.sin(Math.PI * x) ** 2;
+          })
+        : p;
       // The entangled state is sharply peaked: at 10 qubits the top state
       // carries ~9% and the top ten ~44%, so masking it starves most bits.
       // Sample the mean-field distribution instead: independent Bernoulli
@@ -294,7 +315,7 @@
       for (let i = 1; i < n; i++) {
         if (!allowed(i)) continue;
         let ww = 1;
-        for (let q = 0; q < bp && ww > 0; q++) ww *= ((i >> q) & 1) ? p[q] : (1 - p[q]);
+        for (let q = 0; q < bp && ww > 0; q++) ww *= ((i >> q) & 1) ? pSrc[q] : (1 - pSrc[q]);
         if (ww > 0) { w[i] = ww; tot += ww; }
       }
       if (tot > 0) {
@@ -1111,6 +1132,8 @@
     policy: () => ({ prio: policy.prio, mem: policy.mem, wait: policy.wait }),
     setDither: (on) => { dither = !!on; },
     dither: () => dither,
+    setAngleMode: (m) => { angleMode = m === 'priority' ? 'priority' : 'phase'; },
+    angleMode: () => angleMode,
     setTemp: (t) => { const v = Number(t); if (Number.isFinite(v) && v > 0) temp = Math.min(64, v); },
     temp: () => temp,
     setPolicy: (t) => {
