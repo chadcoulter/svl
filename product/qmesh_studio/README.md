@@ -825,6 +825,14 @@ from the register's own marginals, restricted to feasible sets — and the same
 300-tick run gives 17%..38% per process, CV 0.29, no infeasible dispatches.
 `qsim many sampler joint` restores the entangled sampler, which is still the
 default because it is the one whose correlations the receipts describe.
+The regression test is `bench fair [n] [seeds]`: it runs both samplers over n
+synthetic processes for 3 seeds x 120 ticks and fails the product mode unless
+every process gets at least 5% of the dispatches and the coefficient of
+variation stays under 0.5. Measured: n=6 joint min 7% / max 78% / cv 0.59 vs
+product 26% / 52% / 0.24; n=11 joint 1% / 94% / 1.21 vs product 11% / 40% /
+0.37 PASS; n=12 joint starves one process (0%) and reaches 95% on another
+(cv 1.32) while product stays 9% / 38% / 0.38 PASS. The joint sampler is
+reported, not scored, because it is the behaviour being documented.
 
 Real SO(4) only: no complex phases, no 8/16-mode scaling, no loss/noise/
 drift, no calibration. The "phase plate" preset is a real 0.90 rad rotation

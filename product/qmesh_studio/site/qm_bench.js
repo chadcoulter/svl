@@ -34,6 +34,19 @@
       deadline: base + i * step }));
   }
 
+  // generic job set for n processes (n > 8 extends the same spec cycle)
+  function jobSpecs(n) {
+    const base = [
+      { cpu: 1, claim: null }, { cpu: 2, claim: 'gpu' }, { cpu: 1, claim: 'net' },
+      { cpu: 1, claim: null }, { cpu: 2, claim: 'gpu' }, { cpu: 1, claim: 'net' },
+      { cpu: 2, claim: null }, { cpu: 1, claim: null },
+    ];
+    const out = [];
+    for (let i = 0; i < n; i++) out.push({ name: 'p' + (i + 1), cpu: base[i % base.length].cpu,
+      claim: base[i % base.length].claim, priority: 1 + (i % 3) * 2 });
+    return out;
+  }
+
   function rng(seed) {
     let s = seed | 0;
     return () => {
@@ -85,7 +98,8 @@
       }));
       let bits;
       if (mode === 'joint') {
-        const r = global.QMany && QMany.tickMasked(list, tick, allowedFactory(live), (seed + tick * 7919) | 0);
+        const r = global.QMany && QMany.tickMasked(list, tick, allowedFactory(live), (seed + tick * 7919) | 0,
+          false, false, 0, 'bit', (opts && opts.sampler) || 'joint');
         if (!r) break;
         bits = r.bits;
       } else {
@@ -148,5 +162,55 @@
     };
   }
 
-  global.QBench = { run, compare, jobs };
+  // ---- fairness: persistent processes, fixed budget, who gets dispatched?
+  function fairness(n, ticks, seedsArr, sampler) {
+    const N = Math.max(2, Math.min(12, n || 11));
+    const specs = jobSpecs(N);
+    const freq = new Array(N).fill(0);
+    let dispatchTicks = 0;
+    const budget = Number(global.OS && OS.cpuBudget) || 4;
+    const allowed = (idx) => {
+      if (idx === 0) return false;
+      let cpu = 0;
+      const claims = new Set();
+      for (let q = 0; q < N; q++) {
+        if (!((idx >> q) & 1)) continue;
+        cpu += specs[q].cpu;
+        const c = specs[q].claim;
+        if (c) { if (claims.has(c)) return false; claims.add(c); }
+      }
+      return cpu <= budget;
+    };
+    for (const seed of seedsArr) {
+      const list = specs.map((s, i) => ({ pid: i + 1, name: s.name, priority: s.priority,
+        mem: 2048, lastTick: 0 }));
+      for (let t = 1; t <= ticks; t++) {
+        for (const p of list) p.lastTick = t - 1;
+        const r = global.QMany && QMany.tickMasked(list, t, allowed, (seed + t * 7919) | 0,
+          false, false, 0, 'bit', sampler);
+        if (!r) continue;
+        dispatchTicks += 1;
+        for (let q = 0; q < r.bp; q++) if (r.bits[q]) freq[q] += 1;
+      }
+    }
+    const vals = freq.map((f) => (dispatchTicks ? f / dispatchTicks : 0));
+    const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
+    const sd = Math.sqrt(vals.reduce((a, b) => a + (b - mean) * (b - mean), 0) / vals.length);
+    return {
+      n: N, ticks, seeds: seedsArr, sampler, dispatchTicks,
+      shares: vals, min: Math.min(...vals), max: Math.max(...vals), mean,
+      cv: mean > 0 ? sd / mean : 0,
+      starved: vals.filter((v) => v === 0).length,
+    };
+  }
+
+  function fairAll(n, ticks, seedsArr) {
+    const s = seedsArr || [1, 2, 3];
+    return {
+      joint: fairness(n, ticks, s, 'joint'),
+      product: fairness(n, ticks, s, 'product'),
+    };
+  }
+
+  global.QBench = { run, compare, jobs, fairness, fairAll, jobSpecs };
 })(window);

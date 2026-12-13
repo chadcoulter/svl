@@ -2497,7 +2497,7 @@ const HELP = {
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
   qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec space [shots] · qec phase · qec shor [shots] · qec fault',
-  bench: 'scheduler benchmark: marginal vs constraint-projected joint dispatch [seeds]',
+  bench: 'scheduler benchmark: marginal vs joint dispatch [seeds] · bench fair [n] [seeds] checks sampler fairness',
   spawn: 'spawn N scheduled jobs [N] [units]',
   train: 'run a real QNN training job the scheduler drives: train [steps] [layers] · train report',
   learn: 'tune the angle weights on measured outcomes, gate on a held-out seed set',
@@ -3239,6 +3239,24 @@ Object.assign(OS.commands, {
   },
   bench: (tokens, sh) => {
     if (typeof QBench === 'undefined') return [L('bench: qm_bench.js failed to load', 'err')];
+    if ((tokens[1] || '').toLowerCase() === 'fair') {
+      const n = Math.max(6, Math.min(12, parseInt(tokens[2] || '11', 10) || 11));
+      const seeds = Math.max(1, Math.min(6, parseInt(tokens[3] || '3', 10) || 3));
+      const seedArr = Array.from({ length: seeds }, (_, i) => 1 + i * 17);
+      const r = QBench.fairAll(n, 120, seedArr);
+      const fmt = (x) => `${(x * 100).toFixed(0)}%`.padStart(4);
+      const line = (name, f) => {
+        const ok = f.starved === 0 && f.min >= 0.05 && f.cv <= 0.5;
+        return L(`  ${name.padEnd(8)} min ${fmt(f.min)}  max ${fmt(f.max)}  cv ${f.cv.toFixed(2)}  starved ${f.starved}/${f.n}` +
+          (name === 'product' ? `  ${ok ? 'PASS' : 'FAIL'}` : ''), name === 'product' ? (ok ? 'ok' : 'err') : 'out');
+      };
+      return [
+        L(`fairness · ${n} processes · ${seeds} seeds × 120 ticks · budget ${OS.cpuBudget}`, 'cyan'),
+        line('joint', r.joint),
+        line('product', r.product),
+        L('  pass rule: no starved process, every share ≥5%, cv ≤ 0.5', 'dim'),
+      ];
+    }
     if (typeof QMany === 'undefined' || !QMany.ready()) {
       return [L('bench: many-body kernel not loaded', 'err')];
     }
