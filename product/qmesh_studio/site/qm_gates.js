@@ -636,6 +636,81 @@
       sigma: Math.sqrt(Math.max(1e-12, rate * (1 - rate) / shots)) };
   }
 
+
+  // --------------------------------------- space-time (Viterbi) decoder
+  // Repetition code with noisy syndromes: the optimal decoder is a Viterbi
+  // pass over the 2^d data-error states (space-time matching for this code).
+  // A final noiseless syndrome removes the last-round data/measurement
+  // ambiguity.  Large d wins below the crossing and loses above it.
+  function popcount(v) {
+    v = v - ((v >> 1) & 0x55555555);
+    v = (v & 0x33333333) + ((v >> 2) & 0x33333333);
+    return (((v + (v >> 4)) & 0x0F0F0F0F) * 0x01010101) >> 24;
+  }
+
+  function syndromeOf(e, d) {
+    let s = 0;
+    for (let i = 0; i < d - 1; i++) {
+      s |= ((((e >> i) & 1) ^ ((e >> (i + 1)) & 1))) << i;
+    }
+    return s;
+  }
+
+  function viterbiParity(obs, d, lp, l1p, lq, l1q) {
+    const size = 1 << d;
+    let dp = new Float64Array(size).fill(-1e300);
+    let ndp = new Float64Array(size);
+    dp[0] = 0;
+    for (const o of obs) {
+      ndp.fill(-1e300);
+      for (let prev = 0; prev < size; prev++) {
+        const base = dp[prev];
+        if (base < -1e299) continue;
+        for (let delta = 0; delta < size; delta++) {
+          const w = popcount(delta);
+          const nxt = prev ^ delta;
+          const mism = popcount(syndromeOf(nxt, d) ^ o);
+          const val = base + w * lp + (d - w) * l1p + mism * lq + (d - 1 - mism) * l1q;
+          if (val > ndp[nxt]) ndp[nxt] = val;
+        }
+      }
+      const tmp = dp; dp = ndp; ndp = tmp;
+    }
+    let best = 0;
+    for (let i = 1; i < size; i++) if (dp[i] > dp[best]) best = i;
+    return popcount(best) & 1;
+  }
+
+  function qecSpacePoint(p, q, d, rounds, shots, seed) {
+    let s = seed | 0;
+    const lp = Math.log(Math.max(p, 1e-12));
+    const l1p = Math.log(1 - p);
+    const lq = Math.log(Math.max(q, 1e-12));
+    const l1q = Math.log(1 - q);
+    let bad = 0;
+    for (let n = 0; n < shots; n++) {
+      let e = 0;
+      const obs = [];
+      for (let t = 0; t < rounds; t++) {
+        for (let i = 0; i < d; i++) {
+          s = xs31(s);
+          if ((s >>> 0) / 2147483648 < p) e ^= 1 << i;
+        }
+        let o = syndromeOf(e, d);
+        for (let i = 0; i < d - 1; i++) {
+          s = xs31(s);
+          if ((s >>> 0) / 2147483648 < q) o ^= 1 << i;
+        }
+        obs.push(o);
+      }
+      obs.push(syndromeOf(e, d));   // final noiseless syndrome
+      if (viterbiParity(obs, d, lp, l1p, lq, l1q) !== (popcount(e) & 1)) bad++;
+    }
+    const rate = bad / shots;
+    return { p, q, d, rounds, rate, shots,
+      sigma: Math.sqrt(Math.max(1e-12, rate * (1 - rate) / shots)) };
+  }
+
   function sigma(p, n) { return Math.sqrt(Math.max(1e-12, p * (1 - p) / n)); }
 
   function qecPoint(pflip, shots, seed, bits) {
@@ -675,7 +750,8 @@
     localDemo, shareDemo, listen,
     teleport, payloadFromRegister,
     qecShot, qecCurve, qecPoint, qecFault, qecReadout,
-    qecChannel, qecReadoutMixed, qecShorPoint, qecPhasePoint, qecNoisyPoint, shorSyndrome, shorTable, inSpan,
+    qecChannel, qecReadoutMixed, qecShorPoint, qecPhasePoint, qecNoisyPoint,
+    qecSpacePoint, viterbiParity, syndromeOf, shorSyndrome, shorTable, inSpan,
     _c: { makeCircuit, apply, measure, ampsOf, setAmps },
     hashOf, digest, fidelity,
     status: () => ({ tabId, lastDone: state.lastDone }),

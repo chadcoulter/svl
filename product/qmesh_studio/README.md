@@ -424,7 +424,15 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   it is 18.0% / 7.22% / 4.16% exact vs 18.5% / 7.37% / 4.53% measured.  The
   residual floor is the data law 3p^2-2p^3 (0.030% and 2.800%), so rounds
   suppress the measurement part but not the floor.  Exact model:
-  examples/qec_noisy_harness.py (`make verify-noisy`).
+  examples/qec_noisy_harness.py (`make verify-noisy`). A space-time decoder closes the loop:
+  `qec space [shots]` runs an optimal Viterbi pass over the 2^d data-error
+  states (space-time matching for this code) with a noiseless final syndrome,
+  for d=3 and d=5. Exact model: d=3 loses 0.25/1.35/6.05/16.60/28.40/35.85%
+  and d=5 0.12/0.75/5.62/15.25/30.63/40.38% at p=q=0.01/0.03/0.06/0.10/0.15/
+  0.20 — a crossing between 0.10 and 0.20. Browser at 1,000 shots: 0.400/0.200,
+  2.100/0.600, 18.000/14.400, 33.500/42.200%. Decoder verified against
+  exhaustive MAP on every d=3,T=2 instance (28/28, `make verify-space`). This
+  is a phenomenological-noise threshold (~12%), not a circuit-level one.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

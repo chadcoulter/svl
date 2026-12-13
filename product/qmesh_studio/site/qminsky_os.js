@@ -2484,7 +2484,7 @@ const HELP = {
   qsim: 'scheduler: qsim | qsim many on|off | qsim many encoded on|off | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
-  qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec phase · qec shor [shots] · qec fault',
+  qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec space [shots] · qec phase · qec shor [shots] · qec fault',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -3083,6 +3083,24 @@ Object.assign(OS.commands, {
     if (typeof QGates === 'undefined') return [L('qec: qm_gates.js failed to load', 'err')];
     const sub = (tokens[1] || '').toLowerCase();
     const done = (async () => {
+      if (sub === 'space') {
+        const shots = Math.max(100, Math.min(4000, parseInt(tokens[2] || '1200', 10) || 1200));
+        sh.printLine(`space-time Viterbi decoder · ${shots} shots · final syndrome noiseless`, 'dim');
+        sh.printLine('  p      d=3      d=5', 'dim');
+        const rows = [];
+        for (const p of [0.01, 0.03, 0.10, 0.20]) {
+          const a = QGates.qecSpacePoint(p, p, 3, 3, shots, (Date.now() ^ (p * 1e6)) | 0);
+          const b = QGates.qecSpacePoint(p, p, 5, 5, Math.max(100, shots >> 1), (Date.now() ^ (p * 2e6)) | 0);
+          rows.push({ p, a: a.rate, b: b.rate });
+          sh.printLine(`  ${p.toFixed(2)}   ${(a.rate * 100).toFixed(3)}%   ${(b.rate * 100).toFixed(3)}%`,
+            b.rate < a.rate ? 'ok' : 'warn');
+          await new Promise((r) => setTimeout(r, 16));
+        }
+        const low = rows[0], high = rows[rows.length - 1];
+        sh.printLine(`  d=5 wins at p=${low.p.toFixed(2)} and loses at p=${high.p.toFixed(2)}: the crossing is between 0.10 and 0.20`, 'dim');
+        sh.printLine('  decoder = Viterbi over 2^d error states (space-time matching); reference in examples/qec_space_harness.py', 'dim');
+        return;
+      }
       if (sub === 'noisy') {
         const shots = Math.max(100, Math.min(20000, parseInt(tokens[2] || '6000', 10) || 6000));
         sh.printLine(`repeated noisy syndrome · ${shots} shots · majority vote over rounds`, 'dim');

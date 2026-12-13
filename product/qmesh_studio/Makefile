@@ -1,7 +1,7 @@
 PYTHON ?= python3
 NODE ?= node
 
-.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git hash-kernel verify-hash verify-qmany verify-gates verify-qec verify-shor verify-noisy serve clean
+.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git hash-kernel verify-hash verify-qmany verify-gates verify-qec verify-shor verify-noisy verify-space serve clean
 
 all: build presets verify kernels
 
@@ -44,6 +44,9 @@ verify-shor:
 
 verify-noisy:
 	$(PYTHON) ../../examples/qec_noisy_harness.py
+
+verify-space:
+	$(PYTHON) ../../examples/qec_space_harness.py
 
 verify-kernels:
 	$(PYTHON) build_kernels.py --check
