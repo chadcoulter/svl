@@ -80,6 +80,8 @@ const OS = {
   ftEnc: 0,
   ftNaiveSet: 0,
   ftEncSet: 0,
+  schedShare: {},
+  schedTicks: 0,
   schedViolations: 0,
   schedMisses: 0,
   schedEncoded: false,
@@ -2504,7 +2506,7 @@ const HELP = {
   policy: 'show the current angle weights',
   work: 'list scheduled jobs, violations and misses',
   budget: 'set the CPU slot budget [n]',
-  top: 'process table and the last scheduler decisions',
+  top: 'process table, dispatch share per process and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
   mem: 'OS and qsim memory: mem',
@@ -3206,6 +3208,8 @@ Object.assign(OS.commands, {
     }
     OS.schedViolations = 0;
     OS.schedMisses = 0;
+    OS.schedShare = {};
+    OS.schedTicks = 0;
     const base = OS.tickId;
     let made = 0;
     for (let i = 0; i < n; i++) {
@@ -3405,6 +3409,19 @@ Object.assign(OS.commands, {
   },
   top: (tokens, sh) => {
     const out = [L('PID  STATE   PRIO  MEM(KB) CPU TICK  NAME', 'cyan'), ...psLines().map((l) => L(l))];
+    const t = OS.schedTicks || 0;
+    const alive = OS.processes.filter((p) => p.state !== 'terminated');
+    if (t > 0 && alive.length) {
+      const rows = alive.map((p) => ({ name: p.name, pid: p.pid, n: OS.schedShare[p.pid] || 0 }))
+        .sort((a, b) => b.n - a.n);
+      const shares = rows.map((r) => r.n / t);
+      const mean = shares.reduce((a, b) => a + b, 0) / shares.length;
+      const sd = Math.sqrt(shares.reduce((a, b) => a + (b - mean) * (b - mean), 0) / shares.length);
+      out.push(L(`dispatch share · ${t} ticks · sampler ${OS.schedSampler || 'joint'} · cv ${(mean > 0 ? sd / mean : 0).toFixed(2)}`, 'cyan'));
+      for (const r of rows.slice(0, 12)) {
+        out.push(L(`  ${r.name.padEnd(10)} ${String(r.n).padStart(5)}  ${(r.n / t * 100).toFixed(1).padStart(5)}%`, r.n === 0 ? 'warn' : 'out'));
+      }
+    }
     out.push(L('──────────────────────────────────────────────────────────────', 'dim'));
     for (let i = 0; i < 3; i++) {
       const rec = schedulerTick(++OS.tickId, true);
@@ -3414,7 +3431,7 @@ Object.assign(OS.commands, {
       if (m) {
         out.push(L(`  ${m.passes} passes · ${m.dispatches} dispatches · ${m.selectedPids.length} selected · ${m.coveredPids.length}/${runnableProcesses().length} candidates`, 'dim'));
         const last = m.passLists[m.passLists.length - 1];
-        if (last.bRec) out.push(L(`  last pass B: ${last.bRec.selected} (pid ${last.bRec.selectedPid}) · bp ${last.bRec.bp} · ${fmtMs(last.bRec.dt)}`, 'dim'));
+        if (last && last.bRec) out.push(L(`  last pass B: ${last.bRec.selected} (pid ${last.bRec.selectedPid}) · bp ${last.bRec.bp} · ${fmtMs(last.bRec.dt)}`, 'dim'));
       } else if (OS.dual && OS.lastRec2) {
         out.push(L(`  B tick ${OS.lastRec2.step}  selected ${OS.lastRec2.selected}  bp ${OS.lastRec2.bp}  dt ${fmtMs(OS.lastRec2.dt)}`, 'dim'));
       }
@@ -5204,6 +5221,8 @@ function schedulerTick(tickId, force = false) {
       selected.set(r.selectedPid, { rec: r, d: { pid: r.selectedPid, q: r.sel, p: r.p[r.sel] } });
     }
   }
+  OS.schedTicks = (OS.schedTicks || 0) + 1;
+  for (const pid of selected.keys()) OS.schedShare[pid] = (OS.schedShare[pid] || 0) + 1;
   const cost = liveSetCost(runnable, selected);
   const overcommit = cost.clash || cost.cpu > (Number(OS.cpuBudget) || 4);
   if (overcommit) OS.schedViolations++;
