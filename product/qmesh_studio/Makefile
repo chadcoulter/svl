@@ -1,7 +1,7 @@
 PYTHON ?= python3
 NODE ?= node
 
-.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git hash-kernel verify-hash verify-qmany serve clean
+.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git hash-kernel verify-hash verify-qmany verify-gates serve clean
 
 all: build presets verify kernels
 
@@ -31,6 +31,10 @@ verify-hash:
 verify-qmany:
 	$(PYTHON) build_kernels.py --check
 	$(PYTHON) ../../examples/qmany_harness.py
+
+verify-gates:
+	$(PYTHON) build_kernels.py --check
+	$(PYTHON) ../../examples/gates_harness.py
 
 verify-kernels:
 	$(PYTHON) build_kernels.py --check

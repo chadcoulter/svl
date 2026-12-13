@@ -40,6 +40,10 @@ KERNELS = [
     # many-body control-plane register (Ry layer + CNOT ring, state carry)
     (REPO / "examples/qminsky_qsim_many.svl", HERE / "site/qminsky_qmany.wasm",
      {"qminsky_qmany_evolve"}),
+    # gate layer for protocols (H, X, Z, CNOT(i,j))
+    (REPO / "examples/qminsky_gates.svl", HERE / "site/qminsky_gates.wasm",
+     {"qminsky_gates_h", "qminsky_gates_cnot", "qminsky_gates_x",
+      "qminsky_gates_z", "qminsky_gates_init0"}),
 ]
 
 

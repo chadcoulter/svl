@@ -710,6 +710,7 @@
               <button class="qm-btn" data-verify>Verify</button>
               <button class="qm-btn" data-snap>Snapshot</button>
               <button class="qm-btn" data-fork>Fork</button>
+              <button class="qm-btn" data-tele>Teleport</button>
             </div>
           </div>
           <div class="qm-many-body">
@@ -773,6 +774,13 @@
           const r = QMany.forkFrom('last', 0.15);
           if (r.error) { this.note('fork: ' + r.error, 'err'); return; }
           this.note('forked from snapshot · policy prio ' + r.policy.prio.toFixed(2) + ' · next tick diverges', 'ok');
+        });
+        body.querySelector('[data-tele]').addEventListener('click', async () => {
+          if (typeof QGates === 'undefined') { this.note('teleport: qm_gates.js failed to load', 'err'); return; }
+          this.note('teleport: offering the register slice to another window…', '');
+          const r = await QGates.shareDemo(3000);
+          if (r.error) { this.note('teleport: ' + r.error, 'err'); return; }
+          this.note(`teleport ${r.ok ? 'OK' : 'MISMATCH'} · k ${r.k} · ${(r.digest || '').slice(0, 12)}…`, r.ok ? 'ok' : 'err');
         });
         body.querySelector('[data-share]').addEventListener('click', async () => {
           const was = QMany.shareState().on;

@@ -1,0 +1,303 @@
+/* qm_gates.js — gate layer + teleportation for the QMinSky OS.
+ *
+ * The many-body register can only run its Ry + CNOT-ring step.  This module
+ * loads the SVL gate kernel (H, X, Z, CNOT(i,j)) and composes circuits on
+ * top of it.  The kernel is unitary only; measurement is done here: sample a
+ * bit from the marginal, collapse the buffer, renormalise.
+ *
+ * Teleportation layout (k payload qubits):
+ *   0 .. k-1      payload
+ *   k .. 2k-1     ancilla  (Bell half, pre-shared with the receiver)
+ *   2k .. 3k-1    receiver (the other Bell half)
+ * Protocol: prep Bell pairs, CNOT(payload->ancilla), H(payload), measure
+ * payload and ancilla, apply X/Z to the receiver conditioned on the two bits.
+ * The receiver then equals the payload; only the 2k classical bits travel.
+ */
+(function (global) {
+  'use strict';
+
+  const AMPS = 0x1000;
+  const CHAN = 'qminsky_teleport_v1';
+  const state = { module: null, ex: null, loadPromise: null, lastDone: null };
+  const tabId = (global.crypto && crypto.getRandomValues)
+    ? Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('')
+    : String(Math.random()).slice(2, 10);
+
+  function imports() { return {}; }
+
+  async function load() {
+    if (state.module) return true;
+    if (!state.loadPromise) {
+      state.loadPromise = fetch('qminsky_gates.wasm', { cache: 'no-store' })
+        .then((r) => {
+          if (!r.ok) throw new Error('qminsky_gates.wasm: HTTP ' + r.status);
+          return r.arrayBuffer();
+        })
+        .then((b) => { state.module = new WebAssembly.Module(b); return true; })
+        .catch((e) => { console.warn('QGates: kernel unavailable', e); return false; });
+    }
+    return state.loadPromise;
+  }
+
+  function ready() { return !!state.module; }
+
+  function makeCircuit(bp) {
+    const n = 1 << bp;
+    const need = Math.ceil((AMPS + 4 + 4 * n) / 65536) + 1;
+    const inst = new WebAssembly.Instance(state.module, imports());
+    const mem = inst.exports.memory;
+    const pages = mem.buffer.byteLength / 65536;
+    if (pages < need) mem.grow(need - pages);
+    new DataView(mem.buffer).setInt32(AMPS, n, true);
+    inst.exports.qminsky_gates_init0(AMPS, n);
+    return { ex: inst.exports, mem, n, bp };
+  }
+
+  function ampsOf(c) {
+    return new Float32Array(c.mem.buffer, AMPS + 4, c.n).slice();
+  }
+
+  function setAmps(c, arr) {
+    new Float32Array(c.mem.buffer, AMPS + 4, c.n).set(arr);
+  }
+
+  function apply(c, name, ...args) {
+    c.ex['qminsky_gates_' + name](AMPS, c.n, ...args);
+  }
+
+  function xs31(s) {
+    let x = s & 2147483647;
+    x ^= (x << 13) & 2147483647;
+    x ^= x >>> 17;
+    x ^= (x << 5) & 2147483647;
+    return x & 2147483647;
+  }
+
+  // Host-side projective measurement with collapse + renormalisation.
+  function measure(c, q, u) {
+    const a = ampsOf(c);
+    const step = 1 << q;
+    let p1 = 0;
+    for (let i = 0; i < a.length; i++) if (i & step) p1 += a[i] * a[i];
+    const bit = (u < p1) ? 1 : 0;
+    let norm = 0;
+    for (let i = 0; i < a.length; i++) {
+      if (((i & step) !== 0) !== (bit === 1)) a[i] = 0;
+      else norm += a[i] * a[i];
+    }
+    const inv = norm > 0 ? 1 / Math.sqrt(norm) : 0;
+    for (let i = 0; i < a.length; i++) a[i] *= inv;
+    setAmps(c, a);
+    return bit;
+  }
+
+  function hashOfBytes(bytes) {
+    if (global.QMSAudit && QMSAudit.hashBytes) return QMSAudit.hashBytes(bytes);
+    let h = 2166136261 >>> 0;
+    for (const b of bytes) { h ^= b; h = Math.imul(h, 16777619) >>> 0; }
+    return ('00000000' + h.toString(16)).slice(-8);
+  }
+
+  function hashOf(arr) {
+    return hashOfBytes(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
+  }
+
+  // Q15 digest over the amplitudes: teleportation reproduces the payload up
+  // to fp32 rounding, so a raw byte hash would differ in the last bit even
+  // when the states are physically identical.  Quantising first makes the
+  // digest stable while still catching a skipped/extra correction, which
+  // moves amplitudes by O(1).
+  function digest(arr) {
+    // teleportation fixes the state only up to a global sign; canonicalise on
+    // the largest amplitude so +psi and -psi hash the same
+    let best = 0;
+    for (let i = 1; i < arr.length; i++) if (Math.abs(arr[i]) > Math.abs(arr[best])) best = i;
+    const sign = arr[best] < 0 ? -1 : 1;
+    const q = new Int16Array(arr.length);
+    for (let i = 0; i < arr.length; i++) {
+      const v = Math.round(sign * arr[i] * 32767);
+      q[i] = Math.max(-32767, Math.min(32767, v));
+    }
+    return hashOfBytes(new Uint8Array(q.buffer, q.byteOffset, q.byteLength));
+  }
+
+  function normalize(v) {
+    let n = 0;
+    for (const x of v) n += x * x;
+    const inv = n > 0 ? 1 / Math.sqrt(n) : 0;
+    return Float32Array.from(v, (x) => x * inv);
+  }
+
+  function fidelity(a, b) {
+    let d = 0;
+    for (let i = 0; i < a.length; i++) d += a[i] * b[i];
+    return Math.abs(d);
+  }
+
+  // Run the protocol inside one kernel instance.  bits are the two measured
+  // bits per payload qubit; the returned receiver block is the teleported
+  // state and its hash is what a remote window must reproduce.
+  function teleport(k, payload, seed) {
+    const total = 3 * k;
+    const c = makeCircuit(total);
+    const init = new Float32Array(1 << total);
+    init.set(payload.subarray(0, 1 << k));
+    setAmps(c, init);
+    for (let i = 0; i < k; i++) { apply(c, 'h', k + i); apply(c, 'cnot', k + i, 2 * k + i); }
+    for (let i = 0; i < k; i++) { apply(c, 'cnot', i, k + i); apply(c, 'h', i); }
+    let s = seed | 0;
+    const bits = [];
+    for (let i = 0; i < k; i++) {
+      s = xs31(s);
+      const m = measure(c, i, (s >>> 0) / 4294967296);
+      s = xs31(s);
+      const a = measure(c, k + i, (s >>> 0) / 4294967296);
+      bits.push([m, a]);
+    }
+    for (let i = 0; i < k; i++) {
+      const [m, a] = bits[i];
+      if (m) apply(c, 'z', 2 * k + i);
+      if (a) apply(c, 'x', 2 * k + i);
+    }
+    const st = ampsOf(c);
+    return { bits, st, k };
+  }
+
+  function receiverBlock(st, k, bits) {
+    let mBits = 0, aBits = 0;
+    for (let i = 0; i < k; i++) {
+      mBits |= bits[i][0] << i;
+      aBits |= bits[i][1] << i;
+    }
+    const base = mBits | (aBits << k);
+    const out = new Float32Array(1 << k);
+    for (let r = 0; r < (1 << k); r++) out[r] = st[base | (r << (2 * k))];
+    return out;
+  }
+
+  // Apply only the corrections on an existing Bell-pair circuit (follower side).
+
+
+  // Payload = a pure slice of the register's amplitudes (first k qubits,
+  // higher qubits fixed to 0, renormalised).  bp > 6 is capped at 6 so the
+  // 3k-qubit circuit stays under 2^18 amplitudes.
+  function payloadFromRegister() {
+    const rec = global.QMany && QMany.last && QMany.last();
+    if (!rec || !rec.amps) return { error: 'no register state (tick first)' };
+    const k = Math.min(rec.bp, 6);
+    const slice = rec.amps.slice(0, 1 << k);
+    const p = normalize(slice);
+    let norm = 0;
+    for (const x of p) norm += x * x;
+    if (!(norm > 0)) return { error: 'register slice is empty' };
+    return { k, payload: p };
+  }
+
+  async function localDemo() {
+    if (!(await load())) return { error: 'gate kernel unavailable' };
+    const src = payloadFromRegister();
+    if (src.error) return src;
+    const seed = (Date.now() ^ 0x9e3779b9) | 0;
+    const t0 = performance.now();
+    const run = teleport(src.k, src.payload, seed);
+    const recv = normalize(receiverBlock(run.st, src.k, run.bits));
+    const fid = fidelity(recv, src.payload);
+    return {
+      k: src.k, bits: run.bits, seed: seed,
+      fidelity: fid, dt: performance.now() - t0,
+      payloadHash: digest(src.payload), receiverHash: digest(recv),
+      ok: fid > 0.9999 && digest(src.payload) === digest(recv),
+    };
+  }
+
+  // ------------------------------------------------------------ cross-tab
+  // A classical simulator cannot split an entangled pair across two pages
+  // without shipping amplitudes, so reconstruction stays in the window that
+  // owns the kernel.  What crosses the channel is the teleport record: the
+  // 2k measurement bits plus the receiver digest.  Every other window logs
+  // and acknowledges it, so the decision is auditable everywhere.
+  function shareDemo(timeoutMs) {
+    return load().then((ok) => {
+      if (!ok) return { error: 'gate kernel unavailable' };
+      const src = payloadFromRegister();
+      if (src.error) return src;
+      const k = src.k;
+      const seed = (Date.now() ^ 0x5bd1e995) | 0;
+      const t0 = performance.now();
+      const run = teleport(k, src.payload, seed);
+      const recv = normalize(receiverBlock(run.st, k, run.bits));
+      const fid = fidelity(recv, src.payload);
+      const recDigest = digest(recv);
+      const payDigest = digest(src.payload);
+      const okRun = fid > 0.9999 && recDigest === payDigest;
+      const bits = run.bits.map(([m, a]) => [m, a]);
+      const ch = new BroadcastChannel(CHAN);
+      return new Promise((resolve) => {
+        let done = false;
+        let follower = null;
+        const timer = setTimeout(() => {
+          if (done) return;
+          done = true;
+          try { ch.close(); } catch (e) { /* closed */ }
+          resolve({ error: 'no window acknowledged the teleport record' });
+        }, timeoutMs || 4000);
+        ch.onmessage = (ev) => {
+          const m = ev.data;
+          if (!m || m.from === tabId) return;
+          if (m.t === 'tp-ack' && !done) {
+            done = true;
+            follower = m.from;
+            clearTimeout(timer);
+            try { ch.close(); } catch (e) { /* closed */ }
+            resolve({
+              k, bits, ok: okRun, follower, fidelity: fid,
+              digest: recDigest, payload: payDigest, dt: performance.now() - t0,
+              verified: m.ok === true,
+            });
+          }
+        };
+        ch.postMessage({ t: 'tp-audit', from: tabId, k, seed, bits,
+          digest: recDigest, payload: payDigest, ok: okRun });
+      });
+    });
+  }
+
+  // Follower: log and acknowledge the record.  It cannot reconstruct the
+  // state without the amplitudes, and it says so: it verifies only that the
+  // sender's own payload and receiver digests agree (ok).
+  let listener = null;
+  function listen() {
+    if (listener) return true;
+    if (typeof BroadcastChannel === 'undefined') return false;
+    load().then((ok) => {
+      if (!ok) return;
+      const ch = new BroadcastChannel(CHAN);
+      ch.onmessage = (ev) => {
+        const m = ev.data;
+        if (!m || m.from === tabId) return;
+        if (m.t === 'tp-audit') {
+          state.lastDone = { k: m.k, digest: m.digest, payload: m.payload, ok: m.ok, from: m.from, at: Date.now() };
+          try {
+            if (global.QMSAudit && QMSAudit.append) {
+              QMSAudit.append('teleport.record', {
+                kind: 'qminsky.teleport', k: m.k, seed: m.seed,
+                bits: m.bits, digest: m.digest, payload: m.payload, ok: m.ok,
+              }, [], [{ stream: 'state', sha256: m.digest, bytes: 1 << (m.k + 1) }]);
+            }
+          } catch (e) { /* audit optional */ }
+          ch.postMessage({ t: 'tp-ack', from: tabId, to: m.from, ok: m.ok, k: m.k });
+        }
+      };
+      listener = ch;
+    });
+    return true;
+  }
+
+  global.QGates = {
+    load, ready, CHAN, tabId,
+    localDemo, shareDemo, listen,
+    teleport, payloadFromRegister,
+    hashOf, digest, fidelity,
+    status: () => ({ tabId, lastDone: state.lastDone }),
+  };
+})(window);

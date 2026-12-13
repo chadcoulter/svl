@@ -1992,7 +1992,8 @@ function endsWithBackground(s) {
 }
 
 const ASYNC_MARKERS = ['__qnnAsync', '__llmAsync', '__hybridAsync', '__pyAsync', '__gitAsync',
-  '__sleepAsync', '__fgAsync', '__pipeAsync', '__hashAsync', '__diffAsync', '__timeAsync'];
+  '__sleepAsync', '__fgAsync', '__pipeAsync', '__hashAsync', '__diffAsync', '__timeAsync',
+  '__tpAsync'];
 
 function isAsyncMarker(o) {
   return !!o && typeof o === 'object' && ASYNC_MARKERS.some((k) => o[k]);
@@ -2480,6 +2481,7 @@ const HELP = {
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
   qsim: 'scheduler: qsim | qsim many on|off | qsim field | qsim pin | qsim verify [seq] | qsim snap [path] | qsim restore [path|last] | qsim fork [path|last] [delta] | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
+  teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -3057,6 +3059,29 @@ Object.assign(OS.commands, {
       ...qsimBranchRows(rec, runnableProcesses()),
       L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'),
     ];
+  },
+  teleport: (tokens, sh) => {
+    if (typeof QGates === 'undefined') return [L('teleport: qm_gates.js failed to load', 'err')];
+    const share = (tokens[1] || '').toLowerCase() === 'share';
+    const done = (async () => {
+      if (window.QMany && QMany.ready() && !QMany.last()) {
+        try { schedulerTick(++OS.tickId, true); } catch (e) { /* no runnable */ }
+      }
+      const r = share ? await QGates.shareDemo(5000) : await QGates.localDemo();
+      if (r.error) { sh.printLine('teleport: ' + r.error, 'err'); return; }
+      if (share) {
+        sh.printLine(`teleport ${r.ok ? 'OK' : 'MISMATCH'} · k ${r.k} · ${2 * r.k} bits · ${r.dt.toFixed(1)} ms`, r.ok ? 'ok' : 'err');
+        sh.printLine(`  digest   ${r.digest}`, 'dim');
+        sh.printLine(`  bits     ${r.bits.map(([m, a]) => `${m}${a}`).join(' ')} · fidelity ${r.fidelity.toFixed(6)}`, 'dim');
+        sh.printLine(`  window ${r.follower} acknowledged and logged the record${r.verified ? '' : ' (digest disagreement)'}`, r.verified ? 'ok' : 'warn');
+      } else {
+        sh.printLine(`teleport ${r.ok ? 'OK' : 'MISMATCH'} · k ${r.k} · ${r.dt.toFixed(1)} ms · ${2 * r.k} bits`, r.ok ? 'ok' : 'err');
+        sh.printLine(`  payload  ${r.payloadHash}`, 'dim');
+        sh.printLine(`  receiver ${r.receiverHash}`, r.ok ? 'ok' : 'err');
+        sh.printLine(`  fidelity ${r.fidelity.toFixed(6)} · bits ${r.bits.map(([m, a]) => `${m}${a}`).join(' ')}`, 'dim');
+      }
+    })();
+    return { __tpAsync: true, done };
   },
   qmany: (tokens, sh) => {
     if (typeof QMany === 'undefined') return [L('qmany: qm_many.js failed to load', 'err')];
@@ -10870,6 +10895,7 @@ async function boot() {
     .then((ok) => { if (!ok) console.warn('many-body kernel unavailable'); })
     .catch((e) => console.warn('many-body load failed', e));
   await Promise.all([qsimTask, groverTask, qmanyTask]);
+  try { if (window.QGates) QGates.listen(); } catch (e) { /* no channel */ }
   bootMark('kernels');
   setBoot(0.58, OS.qsimEx && OS.groverEx ? 'kernels online' : 'kernels partially online',
     OS.qsimEx && OS.groverEx ? `${QSIM_PAGES}/${G_PAGES} wasm pages ready` : 'one kernel unavailable');

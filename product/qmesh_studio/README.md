@@ -373,7 +373,18 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   priority weight so the same state decides differently. Verified across a
   page reload: restore reproduced `bdcb6045…` at step 1, the next live tick
   advanced to step 2 with a new hash, repeated forks were byte-identical
-  (`28fcd2eb…`) and differed from the control branch (`d1f50522…`).
+  (`28fcd2eb…`) and differed from the control branch (`d1f50522…`). Teleportation: `teleport` runs the protocol
+  on the gate kernel (examples/qminsky_gates.svl → site/qminsky_gates.wasm,
+  2,187 B, sha256 c4a38f04…) — Bell pairs, Bell-basis rotation, host-side
+  measurement/collapse and Pauli feed-forward. Verified: payload and
+  receiver Q15 digests match, fidelity 1.000000, source qubits collapse, and
+  the harness (38/38) shows random circuits match NumPy to <1e-6 plus two
+  negative controls (skipped correction, extra X) that destroy the state.
+  `teleport share` publishes the 2k-bit record and digest on the teleport
+  channel; another window logs it and acknowledges (digest agreement), which
+  is the honest limit: a classical simulator cannot split an entangled pair
+  across pages without shipping amplitudes, so reconstruction stays in the
+  window that owns the kernel and other windows audit the record.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr
