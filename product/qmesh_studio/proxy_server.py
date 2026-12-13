@@ -1262,6 +1262,38 @@ class ProxyHandler(SimpleHTTPRequestHandler):
             seq, peers = rm["seq"], len(rm["subs"])
         self._json(200, json.dumps({"ok": True, "seq": seq, "peers": peers}).encode())
 
+    def _qdozer(self, method, body=None):
+        """Forward /qdz/* to the qdozer cluster service (host-side fork pool)."""
+        import urllib.request
+        import urllib.error
+
+        base = os.environ.get("QMS_QDOZER_URL", "http://127.0.0.1:8791").rstrip("/")
+        sub = self.path.split("?", 1)[0][len("/qdz"):] or "/status"
+        url = base + (self.path[len("/qdz"):] or "/status")
+        req = urllib.request.Request(base + (self.path[len("/qdz"):]), data=body, method=method)
+        if body is not None:
+            ctype = self.headers.get("Content-Type") or "application/json"
+            req.add_header("Content-Type", ctype)
+        try:
+            with urllib.request.urlopen(req, timeout=240) as r:
+                payload = r.read()
+                code = r.status
+                ctype = r.headers.get("Content-Type", "application/json")
+        except urllib.error.HTTPError as e:
+            payload = e.read()
+            code = e.code
+            ctype = e.headers.get("Content-Type", "application/json")
+        except Exception as e:
+            payload = json.dumps({"ok": False, "error": "qdozer cluster offline: " + str(e)}).encode()
+            code = 503
+            ctype = "application/json"
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(payload)
+
     def do_GET(self):  # noqa: N802 (http.server naming)
         path = self.path.split("?", 1)[0]
         if path in PROTECTED_PATHS:
@@ -1300,6 +1332,9 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         if path == "/scan":
             self._scan_get()
             return
+        if path.startswith("/qdz/"):
+            self._qdozer("GET")
+            return
         if path == "/proxy":
             self._proxy("GET")
             return
@@ -1316,6 +1351,11 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         cap = 1_000_000 if path == "/proxy" else 2_000_000
         if length > cap:
             self._fail(413, "request body too large")
+            return
+        if path.startswith("/qdz/"):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            self._qdozer("POST", body)
             return
         if path == "/anchors":
             self._anchor_post()

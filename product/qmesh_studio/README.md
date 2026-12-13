@@ -158,6 +158,13 @@ studio and shares no code with it.
   snake, a live QMinSky panel (qsim branch table + register trace), a
   2-qubit QNN lab, a Seed app (deterministic four-branch derivation), and a
   `qnn` shell command that trains the QNN asynchronously.
+- `site/retro_app.js` — the Retro Cluster console: node telemetry for the
+  host-side qdozer fork pool, a single solve with an independent second-node
+  verification, a 6-molecule batch, and a measured serial-vs-parallel bench.
+  It talks to `/qdz/*` on the proxy (falling back to `127.0.0.1:8791`), says
+  "cluster offline" when the service is not running, and appends a receipt per
+  run. The workhorse itself is `cluster/qdozer_cluster.py` (see
+  `cluster/README.md`).
 - `site/desktop3d.js` — the spatial desktop: `3d on|off|toggle|status` (or the
   topbar `3D` button) puts the window layer on a CSS-3D plane. A yaw/pitch
   camera orbits the plane with pointer parallax; drag the empty desktop to
@@ -1040,7 +1047,7 @@ tests (`test_qnn_core.js`, `test_seed_core.js`, `test_qnn_text.js`,
 the full QNN training pass. The suite needs Node 22+ (`WebSocket`) and
 `CHROME_BIN` or a chromium/chrome on `PATH`, boots a clean profile, serves
 `site/` on a random port, and drives 20 scenarios through the real UI: boot and
-25 app icons, crash isolation, SHA-256 seed branches, Bell 0.5/0.5, Grover
+26 app icons, crash isolation, SHA-256 seed branches, Bell 0.5/0.5, Grover
 96.1%, vault write/kill/read/rotate, reload persistence, legacy migration,
 bundle export/import across a reset, QKD key/send/rotate, scheduler RR q=4
 metrics, cluster map-reduce verify and frozen completion time, self-heal

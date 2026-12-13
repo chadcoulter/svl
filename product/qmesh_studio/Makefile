@@ -1,7 +1,7 @@
 PYTHON ?= python3
 NODE ?= node
 
-.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git hash-kernel verify-hash verify-qmany verify-gates verify-qec verify-shor verify-noisy verify-space serve clean
+.PHONY: all build presets test-core test-e2e test-qnn check verify kernels git-kernel verify-git hash-kernel verify-hash verify-qmany verify-gates verify-qec verify-shor verify-noisy verify-space serve qdozer clean
 
 all: build presets verify kernels
 
@@ -88,6 +88,13 @@ serve:
 
 serve-static:
 	cd site && $(PYTHON) -m http.server 8000
+
+# qdozer retro cluster: loads 350k templates (~40 s), forks N workers, serves
+# /status /solve /batch /bench on :8791. The OS reaches it through /qdz/* on
+# the proxy, so run this next to `make serve`.
+QDOZER_PY ?= $(HOME)/.hermes/qdozer-env/bin/python
+qdozer:
+	$(QDOZER_PY) cluster/qdozer_cluster.py --port 8791 --nodes 4
 
 clean:
 	rm -f site/qmesh_studio.wasm site/presets.json

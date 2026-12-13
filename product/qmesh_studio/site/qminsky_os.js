@@ -2525,6 +2525,7 @@ const HELP = {
   field: 'live qsim wallpaper: field on|off|status',
   '3d': 'spatial desktop: 3d on|off|toggle|status',
   nebula: 'open the live 3D state field',
+  retro: 'qdozer retro cluster: retro [solve <smiles>|status]',
   free: 'alias for mem',
   df: 'filesystem usage',
   sync: 'persist the filesystem to localStorage',
@@ -3565,6 +3566,17 @@ Object.assign(OS.commands, {
       L(`3d: ${st.enabled ? 'on' : 'off'} · ${st.windows} windows · camera yaw ${st.yaw}° pitch ${st.pitch}°`, 'ok'),
       L('drag the desktop to orbit · Esc or double-click to reset · click a window to bring it forward', 'dim'),
     ];
+  },
+  retro: (tokens) => {
+    if (!window.makeRetroApp) return [L('retro: app not loaded (retro_app.js)', 'err')];
+    const sub = (tokens[1] || '').toLowerCase();
+    if (sub === 'solve' && tokens[2]) {
+      const smiles = tokens.slice(2).join(' ');
+      launch('retro');
+      return [L(`retro: opened · solve ${smiles} (use the Solve button in the window)`, 'ok')];
+    }
+    launch('retro');
+    return [L('retro: cluster console opened', 'ok')];
   },
   nebula: () => {
     if (!window.makeNebulaApp) return [L('nebula: renderer not loaded (nebula_app.js)', 'err')];
@@ -10205,6 +10217,7 @@ const DESKTOP_APPS = [
   { name: 'sysinfo', label: 'Tasks', icon: '▦' },
   { name: 'qminsky', label: 'QMinSky', icon: '◆' },
   { name: 'nebula', label: 'Nebula', icon: '◍' },
+  { name: 'retro', label: 'Retro Cluster', icon: '⚗' },
   { name: 'qnn', label: 'QNN Lab', icon: '◈' },
   { name: 'seed', label: 'Seed', icon: '✦' },
   { name: 'vault', label: 'Vault', icon: '▣' },
@@ -10228,13 +10241,13 @@ const DESKTOP_APPS = [
 
 const DESKTOP_GROUPS = [
   { label: 'Demos', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
-  { label: 'Quantum', appIds: ['nebula', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { label: 'Quantum', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
   { label: 'System', appIds: ['terminal', 'browser', 'filemanager', 'sysinfo', 'vnc', 'nmap'] },
 ];
 
 const START_GROUPS = [
   { id: 'demos', label: 'Demos', icon: '✹', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
-  { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['nebula', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
   { id: 'network', label: 'Network', icon: '📡', appIds: ['ssh', 'nmap', 'vnc'] },
   { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'sandbox', 'snake'] },
   { id: 'all', label: 'All apps', icon: '▤', appIds: [] },
@@ -10316,6 +10329,11 @@ appRegistry.set('qminsky', {
   name: 'qminsky', label: 'QMinSky', icon: '◆', kind: 'app', priority: 1, baseMem: 4096,
   desc: 'qsim · branch table · registers',
   create: makeQMinSky,
+});
+appRegistry.set('retro', {
+  name: 'retro', label: 'Retro Cluster', icon: '⚗', kind: 'app', priority: 1, baseMem: 4096,
+  desc: 'qdozer workhorse · fork pool · routes',
+  create: () => (window.makeRetroApp ? window.makeRetroApp() : null),
 });
 appRegistry.set('nebula', {
   name: 'nebula', label: 'Nebula', icon: '◍', kind: 'app', priority: 1, baseMem: 3072,

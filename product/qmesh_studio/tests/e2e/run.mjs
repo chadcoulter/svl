@@ -335,9 +335,9 @@ async function main() {
       }
     };
 
-    await scenario('boot renders 25 app icons', async () => {
+    await scenario('boot renders 26 app icons', async () => {
       const n = await cdp.evaluate(`document.querySelectorAll('.desktop-icon').length`);
-      assert(n === 25, 'icon count ' + n);
+      assert(n === 26, 'icon count ' + n);
       const chip = await cdp.evaluate(`(() => {
         const el = document.getElementById('whoamiChip');
         return el ? { present: true, hidden: el.hidden, text: el.textContent } : { present: false };
@@ -364,7 +364,7 @@ async function main() {
       assert(res.win === true, 'crash app window missing: ' + JSON.stringify(res));
       assert(/failed to start/.test(res.title || '') && /boom from test/.test(res.msg || ''),
         'crash card content: ' + JSON.stringify(res));
-      assert(res.icons === 25, 'desktop icons survived: ' + res.icons);
+      assert(res.icons === 26, 'desktop icons survived: ' + res.icons);
       const opened = await cdp.evaluate(`__e2e.open('terminal', 'Terminal')`);
       assert(opened === true, 'terminal still opens after the crash: ' + opened);
       await waitFor(cdp, `document.querySelectorAll('.window').length >= 2`, 5000, 'terminal beside crash window');
@@ -729,6 +729,17 @@ async function main() {
       await waitFor(cdp, `!document.getElementById('desktop').classList.contains('d3d')`, 5000, '3d off');
       const cleared = await cdp.evaluate(`(document.querySelector('.windows-layer') || {}).style.transform || ''`);
       assert(cleared === '', 'layer transform not cleared: ' + cleared);
+    });
+
+    await scenario('retro cluster console mounts and reports state', async () => {
+      await openApp('retro');
+      await waitFor(cdp, `!!document.querySelector('.retro-app')`, 10000, 'retro window');
+      // live service if one is running on :8791, otherwise the offline hint —
+      // both are valid mounts; the live path is covered by the host tests.
+      await waitFor(cdp, `/ready|loading|offline/.test((document.querySelector('[data-state]') || {}).textContent || '')`, 10000, 'retro state');
+      const t = await cdp.evaluate(`(document.querySelector('.retro-app') || {}).innerText || ''`);
+      assert(/qdozer 2\.1\.0/.test(t), 'retro header missing');
+      assert(/Solve/.test(t), 'retro controls missing');
     });
 
     if (WITH_QNN) {
