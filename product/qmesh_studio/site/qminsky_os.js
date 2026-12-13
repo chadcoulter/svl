@@ -5303,6 +5303,14 @@ function schedulerTick(tickId, force = false) {
   if (!Array.isArray(OS.schedHist)) OS.schedHist = [];
   OS.schedHist.push(Array.from(selected.keys()));
   if (OS.schedHist.length > 64) OS.schedHist.shift();
+  const srcRec = recs.find((r) => r && r.maskFail);
+  if (srcRec) {
+    OS.schedMaskFails = (OS.schedMaskFails || 0) + 1;
+    OS.schedViolLog.push({ tick: tickId, mode: OS.schedMode, sampler: srcRec.sampler,
+      names: [], cpu: 0, clash: false, budget: Number(OS.cpuBudget) || 4,
+      maskFail: { idx: srcRec.maskFail.idx, bits: srcRec.maskFail.bits.join(''), fellBack: srcRec.maskFail.fellBack } });
+    if (OS.schedViolLog.length > 8) OS.schedViolLog.shift();
+  }
   let cost = liveSetCost(runnable, selected);
   let overcommit = cost.clash || cost.cpu > (Number(OS.cpuBudget) || 4);
   if (overcommit) {

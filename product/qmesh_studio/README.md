@@ -912,8 +912,14 @@ highest-priority feasible single process and counted as a guard firing
 (`qsim many viol` prints the count and the last offending sets). Verified: 23
 guard firings and 0 violations over 150 ticks with projection off, 0 firings
 and 0 violations over 206 ticks with projection on. The guard makes infeasible
-dispatch impossible, but it also hides the underlying mask bug, which is still
-open.
+dispatch impossible, but it also hides the underlying mask bug, so the sampler
+now audits itself: every many-body tick recomputes the predicate for the bits
+it produced and records a `maskFail` (with the index, the bits and whether the
+empty-dispatch fallback fired) when they disagree. After the duplicate-process
+fix, 300 consecutive ticks under projection produced 0 mask failures, 0 guard
+firings and 0 violations, so the earlier two-slot collision no longer
+reproduces. It is not proven fixed: the mechanism was never isolated, only the
+symptom removed, and that distinction is recorded here rather than glossed.
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.

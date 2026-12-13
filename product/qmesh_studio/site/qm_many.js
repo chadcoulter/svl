@@ -464,11 +464,22 @@
     for (let q = 0; q < bp; q++) {
       if (bits[q]) dispatch.push({ pid: list[q].pid, name: list[q].name, q, p: p[q] });
     }
+    let fellBack = false;
     if (!dispatch.length) {
       let best = 0;
       for (let q = 1; q < bp; q++) if (p[q] > p[best]) best = q;
       dispatch.push({ pid: list[best].pid, name: list[best].name, q: best, p: p[best] });
       bits[best] = 1;
+      fellBack = true;
+    }
+    // mask audit: whatever path produced these bits, the set they describe must
+    // satisfy the predicate.  A failure here is a bug in the sampler, not a
+    // constraint violation the scheduler should have to guess about.
+    let maskFail = null;
+    if (allowed) {
+      let idx3 = 0;
+      for (let q = 0; q < bp; q++) if (bits[q]) idx3 |= 1 << q;
+      if (!allowed(idx3)) maskFail = { idx: idx3, bits: bits.slice(), fellBack, mode: sampler || 'joint' };
     }
     let hm = 0;
     for (const pq of p) hm += binaryEntropy(pq);
@@ -479,7 +490,7 @@
     for (const pq of p) { acc += pq / total; cum.push(acc); }
     const rec = {
       bank: 'Q', tick: tickId, pass: 0, bp, n: call1.amps.length,
-      sampler: sampler || 'joint',
+      sampler: sampler || 'joint', maskFail,
       p, amps: call1.amps, angles: angles.slice(), bits, idx: bits.reduce((a, b, i) => a | (b << i), 0),
       dispatch, selected: dispatch.map((d) => d.name).join(' + '),
       selectedPid: dispatch.length ? dispatch[0].pid : null,
