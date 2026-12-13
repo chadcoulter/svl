@@ -474,6 +474,21 @@ Fault tolerance now covers the whole decision, not one bit: `qsim many
   that fits the 12-qubit register, which repetition does not (9 bits × 3 =
   27 qubits). Under it a corrupted set that breaks the budget still falls
   back to the ideal measurement, so encoded decisions stay feasible.
+Work is no longer synthetic: `train [steps] [layers]` launches a trainer
+  process whose `onTick` advances a real 2-qubit variational classifier
+  (QNNCore, moons dataset, full-batch parameter-shift steps, 2 steps per
+  dispatched tick), and the terminal reports the loss curve. Measured solo:
+  60 steps over 30 dispatches in 31 ticks, loss 1.7144 → 0.4410, accuracy
+  68.3%. Under contention (4 jobs, budget 4) the mask-projected joint
+  scheduler finished the same 60 steps in 73 ticks with 0 infeasible
+  dispatches, while the legacy single-pick path took 108 ticks and made 13
+  infeasible dispatches (the trainer ran even when its gpu claim clashed —
+  counted, not prevented). `train report` prints steps, dispatched ticks,
+  loss first/last/min and accuracy; the Trainer window draws the loss
+  sparkline from the dispatches it actually got. Caveat: units are still
+  counted by the scheduler and the trainer is small, so this demonstrates
+  that dispatch advances real work — not throughput. App-level onTick is no
+  longer unused: one app implements it, and its unit count is real.
 Policy learning closes the feedback loop: `learn` searches the three angle
   weights against measured completion on seeds 101-110 (45-point grid plus a
   local refinement), then reports two seed sets it never trained on — 8

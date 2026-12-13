@@ -2498,6 +2498,7 @@ const HELP = {
   qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec space [shots] · qec phase · qec shor [shots] · qec fault',
   bench: 'scheduler benchmark: marginal vs constraint-projected joint dispatch [seeds]',
   spawn: 'spawn N scheduled jobs [N] [units]',
+  train: 'run a real QNN training job the scheduler drives: train [steps] [layers] · train report',
   learn: 'tune the angle weights on measured outcomes, gate on a held-out seed set',
   policy: 'show the current angle weights',
   work: 'list scheduled jobs, violations and misses',
@@ -3146,6 +3147,41 @@ Object.assign(OS.commands, {
   policy: () => {
     if (typeof QMany === 'undefined') return [L('policy: qmany module missing', 'err')];
     return [L(`policy ${JSON.stringify(QMany.policy())}`, 'dim')];
+  },
+  train: (tokens) => {
+    if (typeof QNNCore === 'undefined') return [L('train: QNNCore not loaded', 'err')];
+    if ((tokens[1] || '').toLowerCase() === 'report') {
+      const p = OS.processes.find((x) => x && x.train);
+      if (!p) return [L('train report: no trainer · train [steps] [layers]', 'dim')];
+      const st = p.train;
+      const first = st.history.length ? st.history[0] : 0;
+      const min = st.history.length ? Math.min(...st.history) : 0;
+      return [
+        L(`trainer · ${st.step}/${st.budget} steps · ${st.ticks} dispatched ticks · ${st.layers} layers`, 'cyan'),
+        L(`  loss ${first.toFixed(4)} → ${(st.loss == null ? 0 : st.loss).toFixed(4)} (min ${min.toFixed(4)}) · acc ${((st.acc || 0) * 100).toFixed(1)}%`, 'out'),
+        L(`  target ${st.target} ${st.hit ? 'hit at step ' + st.hit : 'not reached'} · work ${p.work ? p.work.done + '/' + p.work.units : '—'} units`, st.hit ? 'ok' : 'warn'),
+      ];
+    }
+    const budget = Math.max(10, Math.min(2000, parseInt(tokens[1] || '160', 10) || 160));
+    const layers = Math.max(1, Math.min(6, parseInt(tokens[2] || '3', 10) || 3));
+    for (const q of OS.processes) if (q && q.train) { q.state = 'terminated'; q.train = null; q.work = null; }
+    const win = launch('trainer', { force: true, persist: false });
+    if (!win) return [L('train: could not launch the trainer', 'err')];
+    const p = win.app.proc;
+    p.name = 'train';
+    const split = QNNCore.makeSplit('moons', 120, 40, 11);
+    const tr = QNNCore.createTrainer(split.train, 2, layers, 0.12, 3);
+    const perTick = 2;
+    const units = Math.ceil(budget / perTick);
+    p.train = { tr, layers, step: 0, budget, perTick, history: [], target: 0.02,
+      ticks: 0, hit: 0, loss: null, acc: null };
+    p.work = { units, left: units, done: 0, cpu: 2, claim: 'gpu',
+      deadline: (OS.tickId || 0) + 140, missed: false };
+    return [
+      L(`trainer started · ${budget} real gradient steps · ${layers} layers · ${perTick} steps per dispatched tick`, 'ok'),
+      L(`  ${units} work units · cpu 2 · gpu claim · deadline ${p.work.deadline} · the scheduler advances it`, 'dim'),
+      L('  train report for the loss curve', 'dim'),
+    ];
   },
   spawn: (tokens) => {
     const specs = [
@@ -10090,6 +10126,67 @@ appRegistry.set('job', {
   name: 'job', label: 'Job', icon: '▦', kind: 'job', priority: 2, baseMem: 512,
   desc: 'scheduled work unit',
   create: (opts) => makeJobApp(opts && opts.spec),
+});
+function makeTrainerApp() {
+  const app = {
+    label: 'Trainer', icon: '∑', defaultWidth: 420, defaultHeight: 240, baseMem: 2048,
+    mount(body) {
+      body.innerHTML = `<div style="padding:12px;font:11px var(--mono);color:var(--text)">
+        <div data-tr-title style="font-weight:600"></div>
+        <div data-tr-spark style="color:#6fd3ff;font:12px monospace;letter-spacing:0;line-height:1;margin:8px 0;white-space:pre"></div>
+        <div data-tr-meta style="color:var(--dim)"></div></div>`;
+      const p = app.proc;
+      const titleEl = body.querySelector('[data-tr-title]');
+      const sparkEl = body.querySelector('[data-tr-spark]');
+      const metaEl = body.querySelector('[data-tr-meta]');
+      const draw = () => {
+        const st = p && p.train;
+        if (!st) return;
+        titleEl.textContent = `trainer · ${st.step}/${st.budget} steps · ${st.layers} layers`;
+        const h = st.history.slice(-46);
+        let line = '';
+        if (h.length) {
+          const lo = Math.min(...h), hi = Math.max(...h);
+          const chars = ' .:-=+*#%@';
+          for (const v of h) {
+            const u = hi > lo ? (v - lo) / (hi - lo) : 0;
+            line += chars[Math.min(chars.length - 1, Math.floor((1 - u) * (chars.length - 1)))];
+          }
+        }
+        sparkEl.textContent = line || '(no dispatched steps yet)';
+        metaEl.textContent = `loss ${st.loss == null ? '—' : st.loss.toFixed(4)} · acc ${st.acc == null ? '—' : (st.acc * 100).toFixed(1) + '%'} · ticks ${st.ticks}` +
+          (p.work ? ` · ${p.work.done}/${p.work.units} units` : '');
+      };
+      draw();
+      this.timer = setInterval(draw, 200);
+    },
+    destroy() { if (this.timer) clearInterval(this.timer); },
+    onTick(proc, rec) {
+      const st = proc.train;
+      if (!st) return true;
+      st.ticks += 1;
+      let last = null;
+      for (let i = 0; i < st.perTick && st.step < st.budget; i++) {
+        last = st.tr.step();
+        st.step += 1;
+        if (last) {
+          st.loss = last.loss;
+          st.history.push(last.loss);
+          if (st.loss <= st.target && !st.hit) st.hit = st.step;
+        }
+      }
+      st.acc = st.tr.accuracy();
+      if (st.step >= st.budget || st.hit) return false;
+      return true;
+    },
+  };
+  return app;
+}
+
+appRegistry.set('trainer', {
+  name: 'trainer', label: 'Trainer', icon: '∑', kind: 'app', priority: 3, baseMem: 2048,
+  desc: 'real gradient steps advanced by the scheduler',
+  create: makeTrainerApp,
 });
 appRegistry.set('qmany', {
   name: 'qmany', label: 'Control Plane', icon: '◈', kind: 'app', priority: 1, baseMem: 6144,
