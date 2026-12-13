@@ -72,6 +72,10 @@ const OS = {
   schedMode: 'legacy',
   cpuBudget: 4,
   schedProject: true,
+  schedFault: 0,
+  ftTicks: 0,
+  ftNaive: 0,
+  ftEnc: 0,
   schedViolations: 0,
   schedMisses: 0,
   schedEncoded: false,
@@ -2485,7 +2489,7 @@ const HELP = {
   python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
   pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'scheduler: qsim | qsim many on|off | qsim many project on|off | qsim many encoded on|off | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
+  qsim: 'scheduler: qsim | qsim many on|off | qsim many project on|off | qsim many encoded on|off | qsim many fault <p> | qsim many ft | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
   qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec space [shots] · qec phase · qec shor [shots] · qec fault',
@@ -3028,6 +3032,16 @@ Object.assign(OS.commands, {
         if (arg === 'noise') {
           OS.schedNoise = Math.max(0, Math.min(0.5, parseFloat(tokens[3] || '0.05')));
           return [L(`encoded noise p ${OS.schedNoise}`, 'ok')];
+        }
+        if (arg === 'fault') {
+          OS.schedFault = Math.max(0, Math.min(0.5, parseFloat(tokens[3] || '0.05') || 0));
+          OS.ftTicks = 0; OS.ftNaive = 0; OS.ftEnc = 0;
+          return [L(`decision fault rate ${OS.schedFault} · stats reset`, 'ok')];
+        }
+        if (arg === 'ft') {
+          const t = OS.ftTicks || 0;
+          const pct = (n) => (t ? (n / t * 100).toFixed(3) + '%' : '—');
+          return [L(`ft dispatch · ticks ${t} · naive flips ${pct(OS.ftNaive)} · encoded flips ${pct(OS.ftEnc)} · p ${OS.schedFault} · encoded ${OS.schedEncoded ? 'on' : 'off'}`, 'dim')];
         }
         if (arg === 'project') {
           OS.schedProject = (tokens[3] || 'on').toLowerCase() !== 'off';
@@ -5014,8 +5028,16 @@ function schedulerTick(tickId, force = false) {
       const sharing = QMany.shareState && QMany.shareState().on;
       if (!sharing && runnable.length <= QMany.MAXQ) {
         const project = OS.schedProject !== false;
-        const rec = QMany.tickMasked(runnable, tickId, project ? liveAllowed(runnable) : null,
-          (tickId * 2654435761) | 0, !project);
+        let ftIndex = -1;
+        let bestPrio = -1;
+        for (let i = 0; i < runnable.length; i++) {
+          if (!runnable[i].work) continue;
+          if (runnable[i].priority > bestPrio) { bestPrio = runnable[i].priority; ftIndex = i; }
+        }
+        const tickList = runnable.map((p, i) => ({ pid: p.pid, name: p.name, priority: p.priority,
+          mem: p.mem, lastTick: p.lastTick, work: p.work, ft: i === ftIndex }));
+        const rec = QMany.tickMasked(tickList, tickId, project ? liveAllowed(tickList) : null,
+          (tickId * 2654435761) | 0, !project, !!OS.schedEncoded, Number(OS.schedFault) || 0);
         recs = rec ? [rec] : [];
         OS.lastMulti = rec ? {
           tickId, passes: 1, recs, passLists: [], mode: 'qmany',
@@ -5057,6 +5079,11 @@ function schedulerTick(tickId, force = false) {
   }
   OS.lastRec = recs[0];
   OS.lastRec2 = recs[1] || null;
+  if (recs[0] && recs[0].ft) {
+    OS.ftTicks = (OS.ftTicks || 0) + 1;
+    if (recs[0].ft.naive !== recs[0].ft.ideal) OS.ftNaive = (OS.ftNaive || 0) + 1;
+    if (recs[0].ft.enc !== recs[0].ft.ideal) OS.ftEnc = (OS.ftEnc || 0) + 1;
+  }
   const selected = new Map();
   for (const r of recs) {
     if (!r) continue;
@@ -11268,7 +11295,7 @@ async function boot() {
 // browser assets so a cold boot and cached browsing work with the network down.
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+    if (!/[?&]nosw=1/.test(location.search)) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
       .then((reg) => {
         reg.addEventListener('updatefound', () => {
           const worker = reg.installing;

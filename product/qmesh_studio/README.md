@@ -451,7 +451,14 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   ticks, 0 overcommitted ticks and 1 miss (mean 48.9). `work` lists jobs and
   counters, `jobs`-style windows show live progress, and
   `qsim many project on|off` toggles the mask. The generic app.onTick hook is
-  still unused; job units are advanced by the scheduler itself.
+  still unused; job units are advanced by the scheduler itself. Fault-tolerant dispatch is now wired
+  into the same loop: the highest-priority job's decision bit passes through
+  the code channel (`qsim many encoded on`, `qsim many fault <p>`), and
+  `qsim many ft` reports per-decision flips. At p=0.05 over 400 live ticks
+  the naive path flipped 6.0% of decisions and the encoded path 0.75%; at
+  p=0.20, 17-23% naive vs 9.3-10.3% encoded; p=0 gave 0/0. Constraint
+  violations stayed 0 in those runs because an encoded decision that would
+  break the budget or duplicate a claim falls back to the measured bit.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

@@ -65,6 +65,13 @@
     c.ex['qminsky_gates_' + name](AMPS, c.n, ...args);
   }
 
+  function mix32(x) {
+    x |= 0;
+    x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
+    x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+    return (x ^ (x >>> 16)) >>> 0;
+  }
+
   function xs31(s) {
     let x = s & 2147483647;
     x ^= (x << 13) & 2147483647;
@@ -456,6 +463,9 @@
 
   // 4x4 superoperator: columns are the images of E00, E01, E10, E11
   function qecChannel(pflip) {
+    const key = Number(pflip).toFixed(9);
+    qecChannel.cache = qecChannel.cache || new Map();
+    if (qecChannel.cache.has(key)) return qecChannel.cache.get(key);
     const basis = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
     const M = [];
     for (let col = 0; col < 4; col++) M.push(dmChannel(basis[col], pflip));
@@ -463,7 +473,9 @@
     const want = [[1 - pL, 0, 0, pL], [0, 1 - pL, pL, 0], [0, pL, 1 - pL, 0], [pL, 0, 0, 1 - pL]];
     let maxd = 0;
     for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) maxd = Math.max(maxd, Math.abs(M[i][j] - want[i][j]));
-    return { M, maxd, pL };
+    const res = { M, maxd, pL };
+    qecChannel.cache.set(key, res);
+    return res;
   }
 
   // Measure logical Z of a mixed qubit after the code: sample P(1)=rho11.
@@ -472,7 +484,7 @@
     const out = [0, 0, 0, 0];
     for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) out[i] += M[i][j] * rho[j];
     const p1 = Math.max(0, Math.min(1, out[3]));
-    const u = (xs31(seed | 0) >>> 0) / 2147483648;
+    const u = mix32(seed | 0) / 4294967296;
     return { bit: u < p1 ? 1 : 0, p1, rho: out };
   }
 

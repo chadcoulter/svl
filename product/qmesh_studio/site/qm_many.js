@@ -73,6 +73,13 @@
     return !!(state.ex && state.mem);
   }
 
+  function mix32(x) {
+    x |= 0;
+    x = Math.imul(x ^ (x >>> 16), 0x7feb352d);
+    x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+    return (x ^ (x >>> 16)) >>> 0;
+  }
+
   function xs31(s) {
     let x = s & 2147483647;
     x ^= (x << 13) & 2147483647;
@@ -143,7 +150,7 @@
   function measure(amps, p, seed) {
     let norm = 0;
     for (const a of amps) norm += a * a;
-    const u = (xs31(seed) >>> 0) / 2147483648;
+    const u = mix32(seed) / 4294967296;
     let cum = 0;
     let idx = amps.length - 1;
     if (norm > 0) {
@@ -241,7 +248,7 @@
   // state for this job list, zero every basis state the constraints forbid,
   // renormalise, then measure.  The mask is what makes the joint sampler
   // feasible by construction; the marginal sampler uses the pre-mask p.
-  function tickMasked(list, tickId, allowed, seed, independent) {
+  function tickMasked(list, tickId, allowed, seed, independent, encoded, fault) {
     if (!ready() || !list.length) return null;
     const bp = Math.min(MAXQ, list.length);
     const angles = anglesFor(list.slice(0, bp), tickId, tickId, 0);
@@ -255,44 +262,65 @@
     const inv = 1 / Math.sqrt(norm);
     for (let i = 0; i < call1.amps.length; i++) call1.amps[i] *= inv;
     new Float32Array(state.mem.buffer, AMPS + 4, call1.amps.length).set(call1.amps);
-    let m;
+    const p = call1.p;
     let bits = [];
     if (independent) {
-      // legacy-style: sample each process independently from its marginal
       let s2 = (seed ^ 0x5bd1e995) | 0;
       for (let q = 0; q < bp; q++) {
         s2 = xs31(s2);
-        bits.push((s2 >>> 0) / 2147483648 < call1.p[q] ? 1 : 0);
+        bits.push((s2 >>> 0) / 2147483648 < p[q] ? 1 : 0);
       }
       if (!bits.some(Boolean)) bits[0] = 1;
-      m = { idx: bits.reduce((a, b, i) => a | (b << i), 0) };
     } else {
-      m = measure(call1.amps, call1.p, seed);
+      const m = measure(call1.amps, p, seed);
       for (let q = 0; q < bp; q++) bits.push(m.bits(q));
+    }
+    let qFT = 0;
+    for (let q = 0; q < bp; q++) if (list[q] && list[q].ft) { qFT = q; break; }
+    let ft = null;
+    if (encoded || (fault > 0)) {
+      const ideal = bits[qFT];
+      const pL = (global.QGates && QGates.qecChannel) ? QGates.qecChannel(fault).pL : fault;
+      const uN = mix32(seed ^ 0x51ed270b) / 4294967296;
+      const uL = mix32(seed ^ 0x2545f491) / 4294967296;
+      const naive = ideal ^ ((uN < fault) ? 1 : 0);
+      const enc = ideal ^ ((uL < pL) ? 1 : 0);
+      bits[qFT] = encoded ? enc : naive;
+      if (allowed) {
+        let idx2 = 0;
+        for (let q = 0; q < bp; q++) if (bits[q]) idx2 |= 1 << q;
+        if (!allowed(idx2)) bits[qFT] = ideal;
+      }
+      ft = { q: qFT, ideal, naive, enc, fault, pL: +pL.toFixed(6) };
     }
     const dispatch = [];
     for (let q = 0; q < bp; q++) {
-      const bit = bits[q];
-      bits.push(bit);
-      if (bit) dispatch.push({ pid: list[q].pid, name: list[q].name, q, p: call1.p[q] });
+      if (bits[q]) dispatch.push({ pid: list[q].pid, name: list[q].name, q, p: p[q] });
+    }
+    if (!dispatch.length) {
+      let best = 0;
+      for (let q = 1; q < bp; q++) if (p[q] > p[best]) best = q;
+      dispatch.push({ pid: list[best].pid, name: list[best].name, q: best, p: p[best] });
+      bits[best] = 1;
     }
     let hm = 0;
-    for (const pq of call1.p) hm += binaryEntropy(pq);
+    for (const pq of p) hm += binaryEntropy(pq);
     const H = entropy(call1.amps);
-    const total = call1.p.reduce((a, b) => a + b, 0) || 1;
+    const total = p.reduce((a, b) => a + b, 0) || 1;
     let acc = 0;
     const cum = [];
-    for (const pq of call1.p) { acc += pq / total; cum.push(acc); }
+    for (const pq of p) { acc += pq / total; cum.push(acc); }
     const rec = {
       bank: 'Q', tick: tickId, pass: 0, bp, n: call1.amps.length,
-      p: call1.p, amps: call1.amps, angles: angles.slice(), bits, idx: m.idx, dispatch,
-      selected: dispatch.map((d) => d.name).join(' + '),
-      selectedPid: dispatch.length ? dispatch[0].pid : null, sel: m.idx,
-      ones: bits.reduce((a, b) => a + b, 0),
+      p, amps: call1.amps, angles: angles.slice(), bits, idx: bits.reduce((a, b, i) => a | (b << i), 0),
+      dispatch, selected: dispatch.map((d) => d.name).join(' + '),
+      selectedPid: dispatch.length ? dispatch[0].pid : null,
+      sel: 0, ones: bits.reduce((a, b) => a + b, 0),
       dt: call1.dt, H, Hm: hm, corr: Math.max(0, hm - H), hash: hashAmps(call1.amps),
+      ft,
       epoch: { start: tickId, step: 1, angles: [angles.slice()] },
       step: tickId, pc: 0, reg: 0, ctr: 0, ctl: 0, draw: 0,
-      thrs: Array.from(call1.p, () => 0), cum, qminsky: null, calls: state.calls,
+      thrs: Array.from(p, () => 0), cum, qminsky: null, calls: state.calls,
     };
     state.last = rec;
     state.history.unshift(rec);
