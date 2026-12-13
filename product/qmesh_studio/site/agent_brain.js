@@ -1253,7 +1253,7 @@
     // Static, fully-authored markup string (no user input, no event handlers
     // interpolated): the only place this UI builds its initial skeleton.
     root.innerHTML =
-      '<div id="agentBrainHead" style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #2b3850;cursor:pointer">' +
+      '<div id="agentBrainHead" style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-bottom:1px solid #2b3850;cursor:move;touch-action:none">' +
         '<span><b>minsky brain</b> <span id="agentBrainState" style="color:#7ee787">boot</span></span>' +
         '<span id="agentBrainToggle">-\u00b7</span>' +
       '</div>' +
@@ -1270,11 +1270,68 @@
     document.body.appendChild(root);
     const body = root.querySelector('#agentBrainBody');
     const head = root.querySelector('#agentBrainHead');
-    head.addEventListener('click', () => {
-      const hide = body.style.display === 'none';
-      body.style.display = hide ? 'flex' : 'none';
-      root.querySelector('#agentBrainToggle').textContent = hide ? '-' : '+';
-    });
+    // Movable: drag by the header, clamped to the viewport, remembered across
+    // reloads. A click with no movement still toggles the body, so the header
+    // stays both a handle and a collapse control.
+    (function makeMovable() {
+      const KEY = 'qminsky:agent:pos';
+      let drag = null;
+      const clamp = (x, y) => {
+        const w = root.offsetWidth, h = root.offsetHeight;
+        const vw = window.innerWidth, vh = window.innerHeight;
+        return {
+          x: Math.min(Math.max(x, 4), Math.max(4, vw - w - 4)),
+          y: Math.min(Math.max(y, 4), Math.max(4, vh - h - 4)),
+        };
+      };
+      const place = (x, y) => {
+        const p = clamp(x, y);
+        root.style.right = 'auto';
+        root.style.left = p.x + 'px';
+        root.style.top = p.y + 'px';
+        return p;
+      };
+      let saved = null;
+      try { saved = JSON.parse(localStorage.getItem(KEY) || 'null'); } catch (e) { /* private mode */ }
+      if (saved && isFinite(saved.x) && isFinite(saved.y)) place(saved.x, saved.y);
+      head.addEventListener('pointerdown', (e) => {
+        if (e.button !== 0) return;
+        const r = root.getBoundingClientRect();
+        drag = { sx: e.clientX, sy: e.clientY, ox: r.left, oy: r.top, moved: 0 };
+        head.setPointerCapture(e.pointerId);
+        e.preventDefault();
+      });
+      head.addEventListener('pointermove', (e) => {
+        if (!drag) return;
+        drag.moved = Math.max(drag.moved, Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy));
+        place(drag.ox + (e.clientX - drag.sx), drag.oy + (e.clientY - drag.sy));
+      });
+      const end = (e) => {
+        if (!drag) return;
+        const wasDrag = drag.moved >= 4;
+        drag = null;
+        try { head.releasePointerCapture(e.pointerId); } catch (err) { /* already released */ }
+        if (wasDrag) {
+          root.dataset.dragged = '1';
+          try {
+            localStorage.setItem(KEY, JSON.stringify({ x: Math.round(root.getBoundingClientRect().left), y: Math.round(root.getBoundingClientRect().top) }));
+          } catch (err) { /* ignore */ }
+        }
+      };
+      head.addEventListener('pointerup', end);
+      head.addEventListener('pointercancel', end);
+      window.addEventListener('resize', () => {
+        const r = root.getBoundingClientRect();
+        place(r.left, r.top);
+      });
+      // Keep a click that followed a drag from also collapsing the panel.
+      head.addEventListener('click', () => {
+        if (root.dataset.dragged === '1') { delete root.dataset.dragged; return; }
+        const hide = body.style.display === 'none';
+        body.style.display = hide ? 'flex' : 'none';
+        root.querySelector('#agentBrainToggle').textContent = hide ? '-' : '+';
+      });
+    })();
     const log = (text, cls) => {
       const d = root.querySelector('#agentBrainLog');
       const line = document.createElement('div');
