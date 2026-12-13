@@ -177,12 +177,21 @@
     const encOn = (typeof OS !== 'undefined' && OS.schedEncoded && global.QGates &&
       QGates.ready && QGates.ready() && QGates.qecReadout);
     if (encOn) {
-      const a0 = amps[0] || 0;
-      const b0 = amps.length > 1 ? amps[1] : 0;
-      if (Math.hypot(a0, b0) > 1e-6) {
+      // reduced 2x2 density matrix of the decision qubit (qubit 0)
+      let r00 = 0, r01 = 0, r11 = 0;
+      for (let i = 0; i < amps.length; i++) {
+        const a = amps[i];
+        if (i & 1) { r11 += a * a; } else {
+          r00 += a * a;
+          r01 += a * amps[i | 1];
+        }
+      }
+      const nrm = r00 + r11;
+      if (nrm > 1e-9) {
         try {
-          enc = QGates.qecReadout(a0, b0,
+          enc = QGates.qecReadoutMixed([r00 / nrm, r01 / nrm, r01 / nrm, r11 / nrm],
             (typeof OS !== 'undefined' ? OS.schedNoise : 0.05), seed ^ 0x5bd1e995);
+          enc.p = (typeof OS !== 'undefined' ? OS.schedNoise : 0.05);
         } catch (e) { enc = null; }
       }
     }
@@ -327,7 +336,7 @@
       { text: `  epoch ${rec.epoch.start} · step ${rec.epoch.step}/${EPOCH} · H ${rec.H.toFixed(4)} bits · I ${rec.corr.toFixed(4)} bits`, cls: 'dim' },
       { text: `  measured |${bits}> · dispatch ${rec.dispatch.map((d) => d.name).join(', ')}`, cls: 'ok' },
       { text: `  state ${rec.hash.slice(0, 24)}… · calls ${state.calls} · ${state.totalMs.toFixed(1)} ms total`, cls: 'dim' },
-      ...(rec.enc ? [{ text: `  encoded decision · syndrome ${rec.enc.syn.toString(2).padStart(2, '0')} · correction ${rec.enc.corr >= 0 ? 'q' + rec.enc.corr : 'none'} · bit ${rec.enc.bit}`, cls: 'ok' }] : []),
+      ...(rec.enc ? [{ text: `  encoded decision · p1 ${rec.enc.p1.toFixed(4)} · bit ${rec.enc.bit} · noise p ${rec.enc.p}`, cls: 'ok' }] : []),
       ...(share.on ? [{ text: `  shared · ${share.role} · ${peersCount()} window(s) · ${share.verified === false ? 'DIVERGENT' : (share.verified ? 'verified' : 'waiting')}`, cls: share.verified === false ? 'err' : 'dim' }] : []),
     ];
   }

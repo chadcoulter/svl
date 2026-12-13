@@ -367,6 +367,115 @@
     return { bit, syn, corr };
   }
 
+
+  // ------------------------------------------------- density-matrix code
+  // The pure-state readout cannot encode a mixed qubit.  This path carries a
+  // 2x2 density matrix through the code: encode (CNOT 0->1, 0->2), bit-flip
+  // channel on the three data qubits, syndrome measurement (projectors on the
+  // ancillas), correction conditioned on the syndrome, decode and trace out.
+  // Composing it over the four basis matrices gives the logical 4x4 channel,
+  // which should equal a bit flip with probability 3p^2-2p^3.
+  const DMQ = 5;
+  const DMN = 1 << DMQ;
+
+  function dmPermute(rho, map) {
+    const out = new Float64Array(DMN * DMN);
+    for (let i = 0; i < DMN; i++) {
+      const pi = map[i];
+      for (let j = 0; j < DMN; j++) out[pi * DMN + map[j]] = rho[i * DMN + j];
+    }
+    return out;
+  }
+
+  function dmCnotMap(c, t) {
+    const map = new Int32Array(DMN);
+    for (let i = 0; i < DMN; i++) map[i] = ((i >> c) & 1) ? (i ^ (1 << t)) : i;
+    return map;
+  }
+
+  function dmXMap(q) {
+    const map = new Int32Array(DMN);
+    for (let i = 0; i < DMN; i++) map[i] = i ^ (1 << q);
+    return map;
+  }
+
+  function dmBitflip(rho, q, pflip) {
+    if (!(pflip > 0)) return rho;
+    const flipped = dmPermute(rho, dmXMap(q));
+    const out = new Float64Array(rho.length);
+    for (let k = 0; k < rho.length; k++) out[k] = (1 - pflip) * rho[k] + pflip * flipped[k];
+    return out;
+  }
+
+  function dmChannel(rho2, pflip) {
+    // rho2 = [r00, r01, r10, r11] on the logical qubit (LSB = qubit 0)
+    const rho = new Float64Array(DMN * DMN);
+    rho[0 * DMN + 0] = rho2[0];
+    rho[0 * DMN + 1] = rho2[1];
+    rho[1 * DMN + 0] = rho2[2];
+    rho[1 * DMN + 1] = rho2[3];
+    let st = dmPermute(rho, dmCnotMap(0, 1));
+    st = dmPermute(st, dmCnotMap(0, 2));
+    for (const q of [0, 1, 2]) st = dmBitflip(st, q, pflip);
+    st = dmPermute(st, dmCnotMap(0, 3));
+    st = dmPermute(st, dmCnotMap(1, 3));
+    st = dmPermute(st, dmCnotMap(1, 4));
+    st = dmPermute(st, dmCnotMap(2, 4));
+    const acc = new Float64Array(DMN * DMN);
+    for (let s = 0; s < 4; s++) {
+      // project ancillas 3,4 onto syndrome s
+      const proj = new Float64Array(DMN * DMN);
+      for (let i = 0; i < DMN; i++) {
+        if ((((i >> 3) & 1) | (((i >> 4) & 1) << 1)) !== s) continue;
+        for (let j = 0; j < DMN; j++) {
+          if ((((j >> 3) & 1) | (((j >> 4) & 1) << 1)) !== s) continue;
+          proj[i * DMN + j] = st[i * DMN + j];
+        }
+      }
+      const corr = s === 1 ? 0 : s === 3 ? 1 : s === 2 ? 2 : -1;
+      const fixed = corr >= 0 ? dmPermute(proj, dmXMap(corr)) : proj;
+      for (let k = 0; k < acc.length; k++) acc[k] += fixed[k];
+    }
+    // decode and trace out qubits 1,2 (and the ancillas)
+    let dec = dmPermute(acc, dmCnotMap(0, 2));
+    dec = dmPermute(dec, dmCnotMap(0, 1));
+    const out = [0, 0, 0, 0];
+    for (let b0 = 0; b0 < 2; b0++) {
+      for (let b0p = 0; b0p < 2; b0p++) {
+        let v = 0;
+        for (let rest = 0; rest < (DMN >> 1); rest++) {
+          const i = b0 | (rest << 1);
+          const j = b0p | (rest << 1);
+          v += dec[i * DMN + j];
+        }
+        out[b0 * 2 + b0p] = v;
+      }
+    }
+    return out;
+  }
+
+  // 4x4 superoperator: columns are the images of E00, E01, E10, E11
+  function qecChannel(pflip) {
+    const basis = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+    const M = [];
+    for (let col = 0; col < 4; col++) M.push(dmChannel(basis[col], pflip));
+    const pL = 3 * pflip * pflip - 2 * pflip * pflip * pflip;
+    const want = [[1 - pL, 0, 0, pL], [0, 1 - pL, pL, 0], [0, pL, 1 - pL, 0], [pL, 0, 0, 1 - pL]];
+    let maxd = 0;
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) maxd = Math.max(maxd, Math.abs(M[i][j] - want[i][j]));
+    return { M, maxd, pL };
+  }
+
+  // Measure logical Z of a mixed qubit after the code: sample P(1)=rho11.
+  function qecReadoutMixed(rho, pflip, seed) {
+    const M = qecChannel(pflip).M;
+    const out = [0, 0, 0, 0];
+    for (let i = 0; i < 4; i++) for (let j = 0; j < 4; j++) out[i] += M[i][j] * rho[j];
+    const p1 = Math.max(0, Math.min(1, out[3]));
+    const u = (xs31(seed | 0) >>> 0) / 2147483648;
+    return { bit: u < p1 ? 1 : 0, p1, rho: out };
+  }
+
   function sigma(p, n) { return Math.sqrt(Math.max(1e-12, p * (1 - p) / n)); }
 
   function qecPoint(pflip, shots, seed, bits) {
@@ -406,6 +515,7 @@
     localDemo, shareDemo, listen,
     teleport, payloadFromRegister,
     qecShot, qecCurve, qecPoint, qecFault, qecReadout,
+    qecChannel, qecReadoutMixed,
     _c: { makeCircuit, apply, measure, ampsOf, setAmps },
     hashOf, digest, fidelity,
     status: () => ({ tabId, lastDone: state.lastDone }),

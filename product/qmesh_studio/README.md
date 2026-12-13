@@ -402,7 +402,13 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   identity readout (4,000 shots: 0/4,000 errors for |0_L>; 49.78% for a
   balanced state); at p=0.05 it measured 0.95% and at p=0.20 10.9%, matching
   3p^2-2p^3. The panel/report shows the syndrome, the correction and the
-  encoded bit each tick.
+  encoded bit each tick. The encoded readout is now the real
+  mixed-state channel: `qsim many channel` composes the code over the four
+  basis matrices and compares the 4x4 logical superoperator with the analytic
+  bit-flip channel, matching to 2.2e-16 at p=0.01/0.05/0.20. The scheduler
+  passes the reduced 2x2 density matrix of qubit 0 (not a pure slice), and at
+  p=0 the encoded marginal equals the raw marginal exactly (0.205729 both);
+  at p=0.05 it maps 0.1971 -> 0.2015 (=0.99275*0.1971+0.00725*0.8029).
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

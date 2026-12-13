@@ -2481,7 +2481,7 @@ const HELP = {
   python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
   pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'scheduler: qsim | qsim many on|off | qsim many encoded on|off | qsim many noise <p> | qsim field | qsim pin | qsim verify [seq] | qsim snap | qsim restore | qsim fork | qsim multi on|off',
+  qsim: 'scheduler: qsim | qsim many on|off | qsim many encoded on|off | qsim many noise <p> | qsim many channel | qsim field | qsim pin | qsim verify | qsim snap | qsim restore | qsim fork | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
   qec: 'encoded control qubit: qec [shots] shows the repetition-code error curve · qec fault injects faults',
@@ -3010,6 +3010,12 @@ Object.assign(OS.commands, {
           schedulerTick(++OS.tickId, true);
           return [L(`encoded decision qubit ${OS.schedEncoded ? 'on' : 'off'} · noise p ${OS.schedNoise}`, 'ok'),
             L(OS.schedEncoded ? '  dispatch bit 0 now comes from the 5-qubit repetition code' : '  dispatch bit 0 is the raw register measurement', 'dim')];
+        }
+        if (arg === 'channel') {
+          const ps = [0.01, 0.05, 0.2];
+          const rows = ps.map((p) => QGates.qecChannel(p));
+          return [L('logical channel vs bit-flip 3p²−2p³ (density matrix)', 'dim'),
+            ...rows.map((r, i) => L(`  p ${ps[i].toFixed(2)}  max |M − analytic| ${r.maxd.toExponential(1)}  p_L ${r.pL.toFixed(6)}`, r.maxd < 1e-12 ? 'ok' : 'err'))];
         }
         if (arg === 'noise') {
           OS.schedNoise = Math.max(0, Math.min(0.5, parseFloat(tokens[3] || '0.05')));
