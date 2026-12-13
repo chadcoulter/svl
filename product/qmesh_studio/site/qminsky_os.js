@@ -3054,6 +3054,15 @@ Object.assign(OS.commands, {
           if (QMany.setAngleMode) QMany.setAngleMode(m);
           return [L(`angle map ${m}${m === 'priority' ? ' · priority drives the marginal' : ' · pid drives the phase'}`, 'ok')];
         }
+        if (arg === 'score') {
+          const a = parseFloat(tokens[3] == null ? '2' : tokens[3]);
+          const g = parseFloat(tokens[4] == null ? '1' : tokens[4]);
+          if (!(a >= 0) || !(g >= 0)) return [L('usage: qsim many score <alpha> <age>', 'warn')];
+          if (QMany.setScore) QMany.setScore(a, g);
+          OS.schedMode = 'qmany';
+          OS.schedSampler = 'score';
+          return [L(`sampler score · alpha ${QMany.score().alpha} · age ${QMany.score().age}`, 'ok')];
+        }
         if (arg === 'temp') {
           const t = parseFloat(tokens[3] || '1');
           if (!(t > 0)) return [L('usage: qsim many temp <T>  (1 = Born rule, larger = flatter)', 'warn')];
@@ -3067,7 +3076,7 @@ Object.assign(OS.commands, {
         }
         if (arg === 'sampler') {
           const m = (tokens[3] || '').toLowerCase();
-          if (m !== 'joint' && m !== 'product' && m !== 'priority') return [L('usage: qsim many sampler joint|product|priority', 'warn')];
+          if (['joint','product','priority','score'].indexOf(m) < 0) return [L('usage: qsim many sampler joint|product|priority|score', 'warn')];
           OS.schedMode = 'qmany';
           OS.schedSampler = m;
           return [L(`sampler ${m === 'product' ? 'mean-field product (feasibility-projected)' : (m === 'priority' ? 'priority-weighted product (angle probabilities)' : 'entangled joint')}`, 'ok')];

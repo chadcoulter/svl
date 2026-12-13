@@ -24,7 +24,8 @@
   const POLICY_KEY = 'qminsky.policy.v1';
   let dither = false;
   let temp = 1;
-  let angleMode = 'phase';   // 'phase' = pid-dominated (original), 'priority' = priority-first
+  let angleMode = 'phase';
+  let scoreAlpha = 2, scoreAge = 1;   // 'phase' = pid-dominated (original), 'priority' = priority-first
   const policy = { prio: 1, mem: 1, wait: 1 };
   // the scheduler remembers the weights it learned, across reloads
   try {
@@ -294,6 +295,45 @@
     new Float32Array(state.mem.buffer, AMPS + 4, call1.amps.length).set(call1.amps);
     const p = call1.p;
     let bits = [];
+    if (sampler === 'score' && allowed) {
+      // set-score sampling: w(S) = exp(alpha * mean(prio + age*wait) over S).
+      // Prio alone is monotone but starves the tail; the age term gives a
+      // waiting process a growing claim, which is what a scheduler needs.
+      const n = 1 << bp;
+      const w = new Float64Array(n);
+      let tot = 0;
+      let topPrio = 0;
+      for (const it of list) topPrio = Math.max(topPrio, Number(it.priority) || 0);
+      topPrio = topPrio > 0 ? topPrio : 1;
+      const val = (q) => {
+        const pr = (Number(list[q].priority) || 0) / topPrio;
+        const last = list[q].lastTick == null ? tickId : list[q].lastTick;
+        const wait = Math.min(1, Math.max(0, (tickId - last) / 16));
+        return pr + scoreAge * wait;
+      };
+      const vals = [];
+      for (let q = 0; q < bp; q++) vals.push(val(q));
+      for (let i = 1; i < n; i++) {
+        if (!allowed(i)) continue;
+        let sum = 0, k = 0;
+        for (let q = 0; q < bp; q++) if ((i >> q) & 1) { sum += vals[q]; k++; }
+        if (!k) continue;
+        const wi = Math.exp(scoreAlpha * sum / k);
+        w[i] = wi;
+        tot += wi;
+      }
+      if (tot > 0) {
+        const u = mix32(seed ^ 0xc2b2ae35) / 4294967296;
+        let cum = 0, idx = -1;
+        for (let i = 1; i < n; i++) {
+          if (!w[i]) continue;
+          cum += w[i] / tot;
+          if (u <= cum) { idx = i; break; }
+        }
+        if (idx < 0) { for (let i = n - 1; i > 0; i--) if (w[i]) { idx = i; break; } }
+        for (let q = 0; q < bp; q++) bits.push((idx >> q) & 1);
+      }
+    }
     if ((sampler === 'product' || sampler === 'priority') && allowed) {
       // 'priority' takes the per-process probability from the angle map itself
       // (p = sin^2(pi*u)) instead of the kernel marginals, because the CNOT ring
@@ -1132,6 +1172,12 @@
     policy: () => ({ prio: policy.prio, mem: policy.mem, wait: policy.wait }),
     setDither: (on) => { dither = !!on; },
     dither: () => dither,
+    setScore: (a, g) => {
+      const A = Number(a), G = Number(g);
+      if (Number.isFinite(A) && A >= 0) scoreAlpha = Math.min(20, A);
+      if (Number.isFinite(G) && G >= 0) scoreAge = Math.min(20, G);
+    },
+    score: () => ({ alpha: scoreAlpha, age: scoreAge }),
     setAngleMode: (m) => { angleMode = m === 'priority' ? 'priority' : 'phase'; },
     angleMode: () => angleMode,
     setTemp: (t) => { const v = Number(t); if (Number.isFinite(v) && v > 0) temp = Math.min(64, v); },

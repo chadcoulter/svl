@@ -875,6 +875,19 @@ joint is priority-blind and unfair (corr 0.24, cv 1.2), product is priority-
 blind and fair (corr 0.10-0.14, cv 0.36), priority is priority-driven and
 unfair (corr 0.89, min share 0%). Fairness and importance are a real trade
 here, and the register does not supply importance on its own.
+The set-score sampler closes most of that gap: `qsim many sampler score`
+(with `qsim many score <alpha> <age>`) weights each feasible set by
+exp(alpha * mean(priority + age*wait)) over its members, so priority orders the
+queue and a long wait raises a process's claim. Sweep with pids shuffled
+against priorities 1..10, 120 ticks: alpha 0.5/age 0 gives correlation 0.03
+and a 13% floor; alpha 2/age 1 gives 0.53/13%; alpha 5/age 0 gives 0.84 but
+drops the floor to 5%; alpha 5/age 3 keeps 0.85 and restores the floor to 13%
+(shares 17-33%). Live with 8 jobs over a 64-tick window: cv 0.22, min 14%,
+max 31%, nothing starved. Ordering is still not strictly monotone - the
+constraint mask decides which sets exist, and a high-priority process that
+needs two slots and an exclusive claim cannot be in every set - so the honest
+claim is "priority orders the queue and aging protects the tail", not "the
+shares are monotone in priority".
 The same statistic is now visible where dispatch happens: `top` prints the
 dispatch share of every process over a sliding window of the last 64 ticks
 (and the lifetime tick count beside it), with the coefficient of variation.
