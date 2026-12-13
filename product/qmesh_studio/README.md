@@ -432,7 +432,17 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   0.20 — a crossing between 0.10 and 0.20. Browser at 1,000 shots: 0.400/0.200,
   2.100/0.600, 18.000/14.400, 33.500/42.200%. Decoder verified against
   exhaustive MAP on every d=3,T=2 instance (28/28, `make verify-space`). This
-  is a phenomenological-noise threshold (~12%), not a circuit-level one.
+  is a phenomenological-noise threshold (~12%), not a circuit-level one. The register now has a workload and a
+  measured comparison (`bench [seeds]`): 8 jobs x 20 units, CPU budget 3,
+  exclusive net/gpu claims and a strict collision rule (an overcommitted
+  dispatch wastes the tick). Over 5 seeds, independent marginal sampling
+  produced 266.2 collisions and 8/8 deadline misses in 361.6 ticks (mean
+  completion 314.4); constraint-projected joint sampling produced 0
+  collisions, 0 misses and 93.6 ticks (mean 64.6). The projection masks every
+  basis state that breaks the budget, duplicates an exclusive claim, or
+  dispatches nothing, then renormalises and measures. Caveat: this measures
+  sampler quality under a strict overcommit rule; apps still do not implement
+  onTick, so it is a scheduler prototype, not the live OS loop.
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

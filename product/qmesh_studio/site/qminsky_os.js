@@ -2485,6 +2485,7 @@ const HELP = {
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   teleport: 'teleport the register slice: teleport (local) | teleport share (send the state to another window with 2 bits/qubit)',
   qec: 'encoded control qubit: qec [shots] · qec noisy [shots] · qec space [shots] · qec phase · qec shor [shots] · qec fault',
+  bench: 'scheduler benchmark: marginal vs constraint-projected joint dispatch [seeds]',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -3078,6 +3079,27 @@ Object.assign(OS.commands, {
       ...qsimBranchRows(rec, runnableProcesses()),
       L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'),
     ];
+  },
+  bench: (tokens, sh) => {
+    if (typeof QBench === 'undefined') return [L('bench: qm_bench.js failed to load', 'err')];
+    if (typeof QMany === 'undefined' || !QMany.ready()) {
+      return [L('bench: many-body kernel not loaded', 'err')];
+    }
+    const seeds = Math.max(1, Math.min(10, parseInt(tokens[1] || '3', 10) || 3));
+    const r = QBench.compare(seeds, 400);
+    const f = (x) => x.toFixed(2);
+    const out = [
+      L(`scheduler benchmark · 8 jobs · CPU budget 3 · ${seeds} seeds`, 'cyan'),
+      L('  mode      collisions  misses  mean-tick  max-tick  ticks', 'dim'),
+      L(`  marginal  ${f(r.marginal.collisions).padStart(10)}  ${f(r.marginal.misses).padStart(6)}  ${f(r.marginal.mean).padStart(9)}  ${f(r.marginal.max).padStart(8)}  ${f(r.marginal.ticks).padStart(5)}`, 'out'),
+      L(`  joint     ${f(r.joint.collisions).padStart(10)}  ${f(r.joint.misses).padStart(6)}  ${f(r.joint.mean).padStart(9)}  ${f(r.joint.max).padStart(8)}  ${f(r.joint.ticks).padStart(5)}`, 'ok'),
+    ];
+    if (r.joint.collisions === 0 && r.joint.misses <= r.marginal.misses) {
+      out.push(L('  mask projection: 0 infeasible dispatches; deadline misses not worse', 'ok'));
+    } else {
+      out.push(L('  WARNING: joint mode did not beat the marginal baseline', 'warn'));
+    }
+    return out;
   },
   qec: (tokens, sh) => {
     if (typeof QGates === 'undefined') return [L('qec: qm_gates.js failed to load', 'err')];

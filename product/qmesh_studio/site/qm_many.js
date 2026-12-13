@@ -236,6 +236,36 @@
     return rec;
   }
 
+
+  // One-off masked tick for the scheduler benchmark: prepare the register
+  // state for this job list, zero every basis state the constraints forbid,
+  // renormalise, then measure.  The mask is what makes the joint sampler
+  // feasible by construction; the marginal sampler uses the pre-mask p.
+  function tickMasked(list, tickId, allowed, seed) {
+    if (!ready() || !list.length) return null;
+    const bp = Math.min(MAXQ, list.length);
+    const angles = anglesFor(list.slice(0, bp), tickId, tickId, 0);
+    const call1 = call(angles, bp, true);
+    let norm = 0;
+    for (let i = 0; i < call1.amps.length; i++) {
+      if (allowed && !allowed(i)) call1.amps[i] = 0;
+      norm += call1.amps[i] * call1.amps[i];
+    }
+    if (!(norm > 0)) return null;
+    const inv = 1 / Math.sqrt(norm);
+    for (let i = 0; i < call1.amps.length; i++) call1.amps[i] *= inv;
+    new Float32Array(state.mem.buffer, AMPS + 4, call1.amps.length).set(call1.amps);
+    const m = measure(call1.amps, call1.p, seed);
+    const bits = [];
+    const dispatch = [];
+    for (let q = 0; q < bp; q++) {
+      const bit = m.bits(q);
+      bits.push(bit);
+      if (bit) dispatch.push({ pid: list[q].pid, name: list[q].name, q, p: call1.p[q] });
+    }
+    return { bits, dispatch, idx: m.idx, p: call1.p, amps: call1.amps, dt: call1.dt };
+  }
+
   function tickAll(runnable, tickId) {
     const passes = Math.max(1, Math.ceil(runnable.length / MAXQ));
     const recs = [];
@@ -903,7 +933,7 @@
   }
 
   global.QMany = {
-    MAXQ, EPOCH, load, ready, tick, tickAll, pin, verify, report, field,
+    MAXQ, EPOCH, load, ready, tick, tickAll, tickMasked, pin, verify, report, field,
     pinLines, verifyLines, makeApp,
     share: shareOn, sharedTick, shareState,
     snapshot, restore, snapshotTo, restoreFrom, forkFrom,
