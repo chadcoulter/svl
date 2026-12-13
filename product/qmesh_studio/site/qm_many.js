@@ -21,7 +21,15 @@
   const MAXQ = 12;
   const EPOCH = 8;
   // policy weights — a fork changes these so the same state decides differently
+  const POLICY_KEY = 'qminsky.policy.v1';
   const policy = { prio: 1, mem: 1, wait: 1 };
+  // the scheduler remembers the weights it learned, across reloads
+  try {
+    const saved = JSON.parse(localStorage.getItem(POLICY_KEY) || 'null');
+    if (saved) for (const k of ['prio', 'mem', 'wait']) {
+      if (Number.isFinite(Number(saved[k]))) policy[k] = Math.max(0.05, Math.min(4, Number(saved[k])));
+    }
+  } catch (e) { /* unreadable policy: stay on the defaults */ }
 
   const state = {
     module: null, ex: null, mem: null, calls: 0, totalMs: 0,
@@ -1013,6 +1021,7 @@
       for (const k of ['prio', 'mem', 'wait']) {
         if (Number.isFinite(Number(t[k]))) policy[k] = Math.max(0.05, Math.min(4, Number(t[k])));
       }
+      try { localStorage.setItem(POLICY_KEY, JSON.stringify(policy)); } catch (e) { /* storage full */ }
     },
     tamperNext: () => { share.tamperNext = true; },
     last: () => state.last,

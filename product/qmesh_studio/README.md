@@ -469,7 +469,9 @@ Policy learning closes the feedback loop: `learn` searches the three angle
   67.8 → 61.0 (−10.1%) on loose deadlines and 65.9 → 60.6 with misses
   6.0 → 5.7 on tight ones. The tuned weights {prio 0.25, mem 2.125, wait 0.5}
   are kept only if the held-out gain is at least 3%, otherwise the fixed
-  weights are restored; `policy` prints the current weights and `bench`
+  weights are restored. Accepted weights are written to localStorage, so the
+  OS boots with what it learned (a fork's weight shift is deliberately not
+  persisted); `policy` prints the current weights and `bench`
   re-measures under them (joint 60.24 mean, 0 collisions — the 64.6 quoted
   above was measured before the normalisation fix below). Each accepted step
   is recorded and re-scored (`replay MATCH`; a tampered recorded value fails).
