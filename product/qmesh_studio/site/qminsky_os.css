@@ -336,6 +336,14 @@ a { color: var(--cyan); }
   pointer-events: auto;
   animation: win-in 0.18s ease-out;
 }
+.snap-preview {
+  position: absolute;
+  border: 1px solid rgba(77, 208, 225, 0.55);
+  background: rgba(77, 208, 225, 0.10);
+  border-radius: 11px;
+  pointer-events: none;
+}
+.snap-preview[hidden] { display: none; }
 @keyframes win-in {
   from { opacity: 0; transform: translateY(6px) scale(0.995); }
   to { opacity: 1; transform: none; }

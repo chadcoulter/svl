@@ -788,6 +788,84 @@ async function main() {
       assert(v.count > 0, 'audit ledger empty');
     });
 
+    await scenario('window snapping: Ctrl+Arrow halves/maximize/restore, drag quarter', async () => {
+      await openApp('retro');
+      await waitFor(cdp, `!!document.querySelector('.retro-app')`, 10000, 'retro window');
+
+      // Park the retro window at the layer centre (always a free zone) with a
+      // synthetic drag, and record the free rect it came from.
+      const s0 = await cdp.evaluate(`(() => {
+        const w = OS.windows.filter(w => w.app.label === 'Retro Cluster').pop();
+        const layer = document.querySelector('.windows-layer');
+        const cx = layer.clientWidth / 2, cy = layer.clientHeight / 2;
+        const r = w.el.getBoundingClientRect();
+        const tb = w.titlebar;
+        const ev = (type, x, y, buttons) => new PointerEvent(type, {clientX: x, clientY: y, bubbles: true, cancelable: true, button: 0, buttons, pointerId: 31337, pointerType: 'mouse'});
+        tb.dispatchEvent(ev('pointerdown', r.left + 80, r.top + 17, 1));
+        for (let i = 1; i <= 12; i++) tb.dispatchEvent(ev('pointermove',
+          Math.round(r.left + 80 + (cx - (r.left + 80)) * i / 12),
+          Math.round(r.top + 17 + (cy - (r.top + 17)) * i / 12), 1));
+        tb.dispatchEvent(ev('pointerup', cx, cy, 0));
+        return {layerW: layer.clientWidth, layerH: layer.clientHeight, rail: layer.clientWidth >= 700 ? 150 : 0,
+                snapped: !!w.snapRect,
+                free: {l: w.el.offsetLeft, t: w.el.offsetTop, w: w.el.offsetWidth, h: w.el.offsetHeight}};
+      })()`);
+      assert(!s0.snapped, 'setup drag did not park the window free: ' + JSON.stringify(s0));
+      assert(s0.free.w > 200, 'retro window did not park free: ' + JSON.stringify(s0.free));
+
+      const press = async (key) => {
+        await cdp.evaluate(`window.dispatchEvent(new KeyboardEvent('keydown', {key: ${JSON.stringify(key)}, ctrlKey: true, bubbles: true}))`);
+      };
+      const snapState = `(() => {
+        const w = OS.windows.filter(w => w.app.label === 'Retro Cluster').pop();
+        const layer = document.querySelector('.windows-layer');
+        const rail = layer.clientWidth >= 700 ? 150 : 0;
+        return {l: w.el.offsetLeft, t: w.el.offsetTop, w: w.el.offsetWidth, h: w.el.offsetHeight,
+                max: w.maximized, snap: w.snapRect, free: w.freeRect, prev: w.prevRect,
+                layerW: layer.clientWidth, layerH: layer.clientHeight, rail};
+      })()`;
+
+      await press('ArrowLeft');
+      const L = await cdp.evaluate(snapState);
+      const halfW = Math.floor((L.layerW - L.rail - 16 - 8) / 2);
+      assert(Math.abs(L.w - halfW) <= 1 && Math.abs(L.l - L.rail) <= 1, 'Ctrl+Left did not snap left: ' + JSON.stringify(L));
+      assert(L.snap && Math.abs(L.snap.width - halfW) <= 1, 'snapRect is not the left half: ' + JSON.stringify(L.snap));
+
+      await press('ArrowUp');
+      const U = await cdp.evaluate(snapState);
+      assert(U.max && Math.abs(U.w - (U.layerW - 24)) <= 1 && Math.abs(U.t - 60) <= 1, 'Ctrl+Up did not maximize: ' + JSON.stringify(U));
+
+      await press('ArrowDown');
+      const D = await cdp.evaluate(snapState);
+      assert(!D.max && !D.snap, 'Ctrl+Down did not restore: ' + JSON.stringify(D));
+      assert(Math.abs(D.l - s0.free.l) <= 1 && Math.abs(D.t - s0.free.t) <= 1 &&
+             Math.abs(D.w - s0.free.w) <= 1 && Math.abs(D.h - s0.free.h) <= 1,
+             'restore did not return to the free rect: ' + JSON.stringify(D) + ' vs ' + JSON.stringify(s0.free));
+
+      // Drag to the top-left quarter and check the ghost preview before release.
+      const q = await cdp.evaluate(`(() => {
+        const w = OS.windows.filter(w => w.app.label === 'Retro Cluster').pop();
+        const layer = document.querySelector('.windows-layer');
+        const tx = 120, ty = Math.min(140, Math.floor(layer.clientHeight * 0.3));
+        const r = w.el.getBoundingClientRect();
+        const before = [w.el.offsetLeft, w.el.offsetTop, w.el.offsetWidth, w.el.offsetHeight];
+        const tb = w.titlebar;
+        const ev = (type, x, y, buttons) => new PointerEvent(type, {clientX: x, clientY: y, bubbles: true, cancelable: true, button: 0, buttons, pointerId: 31338, pointerType: 'mouse'});
+        tb.dispatchEvent(ev('pointerdown', r.left + 80, r.top + 17, 1));
+        for (let i = 1; i <= 8; i++) tb.dispatchEvent(ev('pointermove',
+          Math.round(r.left + 80 - (r.left + 80 - tx) * i / 8),
+          Math.round(r.top + 17 - (r.top + 17 - ty) * i / 8), 1));
+        const p = document.querySelector('.snap-preview');
+        const mid = {hidden: p.hidden, left: p.style.left, width: p.style.width};
+        for (let i = 9; i <= 16; i++) tb.dispatchEvent(ev('pointermove', tx, ty, 1));
+        tb.dispatchEvent(ev('pointerup', tx, ty, 0));
+        return {mid, before, rect: [w.el.offsetLeft, w.el.offsetTop, w.el.offsetWidth, w.el.offsetHeight], snap: w.snapRect, free: w.freeRect};
+      })()`);
+      assert(!q.mid.hidden && q.mid.left === s0.rail + 'px', 'snap preview not shown for quarter: ' + JSON.stringify(q.mid));
+      assert(q.snap && q.snap.width < q.before[2] && q.snap.height < q.before[3], 'quarter snap not applied: ' + JSON.stringify(q));
+      assert(Math.abs(q.free.left - q.before[0]) <= 2 && Math.abs(q.free.top - q.before[1]) <= 2 && Math.abs(q.free.width - q.before[2]) <= 2 && Math.abs(q.free.height - q.before[3]) <= 2, 'quarter freeRect is not the pre-drag rect: ' + JSON.stringify(q.free) + ' vs ' + JSON.stringify(q.before));
+    });
+
     await scenario('no uncaught page errors', async () => {
       const errs = await cdp.evaluate('window.__errs || []');
       assert(errs.length === 0, JSON.stringify(errs.slice(0, 5)));

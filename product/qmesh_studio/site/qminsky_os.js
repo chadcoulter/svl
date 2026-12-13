@@ -1477,36 +1477,23 @@ function restoreWorkspace() {
 function tileWindow(dir) {
   const w = focusedWin;
   if (!w || w.minimized) return false;
-  if (w.maximized) w.toggleMaximize();
-  const layerW = windowsLayer.clientWidth;
-  const layerH = Math.max(200, windowsLayer.clientHeight - 96);
-  const maxW = Math.max(280, layerW - 24);
-  const narrow = maxW < 720;
+  // Snap to the same rectangles dragging produces, so keyboard and pointer
+  // can never disagree about where a window lives.
+  const base = () => (w.snapRect ? (w.freeRect || w.currentRect()) : w.currentRect());
   if (dir === 'left' || dir === 'right') {
-    if (narrow) {
-      const halfH = Math.max(200, Math.floor((layerH - 8) / 2));
-      w.el.style.width = `${maxW}px`;
-      w.el.style.height = `${halfH}px`;
-      w.el.style.left = '12px';
-      w.el.style.top = dir === 'left' ? '12px' : `${12 + halfH + 8}px`;
-    } else {
-      const halfW = Math.floor((maxW - 8) / 2);
-      w.el.style.width = `${halfW}px`;
-      w.el.style.height = `${layerH}px`;
-      w.el.style.left = dir === 'left' ? '12px' : `${12 + halfW + 8}px`;
-      w.el.style.top = '12px';
-    }
-  } else {
-    const halfH = Math.max(200, Math.floor((layerH - 8) / 2));
-    w.el.style.width = `${maxW}px`;
-    w.el.style.height = `${halfH}px`;
-    w.el.style.left = '12px';
-    w.el.style.top = dir === 'top' ? '12px' : `${12 + halfH + 8}px`;
+    if (w.maximized) w.toggleMaximize();
+    w.snapTo(dir, base());
+    return true;
   }
-  w.maximized = false;
-  w.prevRect = null;
-  focusWindow(w);
-  saveWorkspace();
+  if (dir === 'top') {
+    if (w.maximized) { w.toggleMaximize(); return true; }
+    w.snapTo('max', base());
+    return true;
+  }
+  // bottom: undo a snap/maximize, otherwise tile the bottom corner
+  if (w.maximized || w.snapRect) { w.restoreSnap(); return true; }
+  const b = w.currentRect();
+  w.snapTo((b.left + b.width / 2) < windowsLayer.clientWidth / 2 ? 'bl' : 'br', b);
   return true;
 }
 
@@ -1570,6 +1557,57 @@ const desktopRail = () => {
 };
 const minWindowWidth = () => (desktopRail() ? 200 : 260);
 
+const SNAP_BAND = 130;
+
+function applyRect(el, r) {
+  el.style.left = `${Math.round(r.left)}px`;
+  el.style.top = `${Math.round(r.top)}px`;
+  el.style.width = `${Math.round(r.width)}px`;
+  el.style.height = `${Math.round(r.height)}px`;
+}
+
+// Snap rectangles live in window-layer coordinates (offsetLeft/offsetTop),
+// so they stay correct even if the layer is not at the viewport origin.
+function snapTarget(zone, layerW, layerH, rail) {
+  const areaLeft = rail;
+  const areaTop = 60;
+  const areaW = Math.max(240, layerW - rail - 16);
+  const areaH = Math.max(180, layerH - 108);
+  const gap = 8;
+  const halfW = (areaW - gap) / 2;
+  const halfH = (areaH - gap) / 2;
+  switch (zone) {
+    case 'max':
+      return { left: 12, top: 60, width: Math.max(360, layerW - 24), height: Math.max(240, layerH - 108) };
+    case 'left':
+      return { left: areaLeft, top: areaTop, width: halfW, height: areaH };
+    case 'right':
+      return { left: areaLeft + halfW + gap, top: areaTop, width: halfW, height: areaH };
+    case 'tl':
+      return { left: areaLeft, top: areaTop, width: halfW, height: halfH };
+    case 'tr':
+      return { left: areaLeft + halfW + gap, top: areaTop, width: halfW, height: halfH };
+    case 'bl':
+      return { left: areaLeft, top: areaTop + halfH + gap, width: halfW, height: halfH };
+    case 'br':
+      return { left: areaLeft + halfW + gap, top: areaTop + halfH + gap, width: halfW, height: halfH };
+    default:
+      return null;
+  }
+}
+
+// Zones hit while dragging: top edge maximizes, top band quarters,
+// left/right edges halves. Layer-relative so it works at any viewport size.
+function snapZoneAt(clientX, clientY, layerRect, layerW) {
+  const x = clientX - layerRect.left;
+  const y = clientY - layerRect.top;
+  if (y < 34) return 'max';
+  if (y < 34 + SNAP_BAND) return x < layerW / 2 ? 'tl' : 'tr';
+  if (x < SNAP_BAND) return 'left';
+  if (x > layerW - SNAP_BAND) return 'right';
+  return null;
+}
+
 class Window {
   constructor(app, opts = {}) {
     this.id = ++OS.windowSeq;
@@ -1616,43 +1654,116 @@ class Window {
     max.addEventListener('click', (e) => { e.stopPropagation(); this.toggleMaximize(); });
     close.addEventListener('click', (e) => { e.stopPropagation(); closeWindow(this); });
   }
+  currentRect() {
+    return {
+      left: this.el.offsetLeft,
+      top: this.el.offsetTop,
+      width: this.el.offsetWidth,
+      height: this.el.offsetHeight,
+    };
+  }
+
+  // Smart snapping: halves, quarters and maximize, with the pre-free rect
+  // remembered so restore/undo returns exactly where the window came from.
+  snapTo(zone, startRect) {
+    const r = snapTarget(zone, windowsLayer.clientWidth, windowsLayer.clientHeight, desktopRail());
+    if (!r) return;
+    // Where the window sat before this drag (not mid-flight), so restore
+    // puts it back where the user took it from.
+    const base = startRect || this.currentRect();
+    if (zone === 'max') {
+      if (this.maximized) return;
+      this.prevRect = base;
+      this.maximized = true;
+      this.el.classList.add('maximized');
+      this.snapRect = null;
+    } else {
+      if (this.maximized) this.toggleMaximize();
+      this.freeRect = base;
+      this.snapRect = r;
+      this.el.classList.remove('maximized');
+    }
+    // Let small quarters/halves win over the 300x190 window minima; the
+    // minima come back when the window is restored or freed.
+    this.el.style.minWidth = '0';
+    this.el.style.minHeight = '0';
+    applyRect(this.el, r);
+    saveWorkspace();
+  }
+
+  restoreSnap() {
+    if (this.maximized) { this.toggleMaximize(); return; }
+    if (this.snapRect) {
+      const r = this.freeRect || this.snapRect;
+      applyRect(this.el, r);
+      this.el.style.minWidth = '';
+      this.el.style.minHeight = '';
+      this.snapRect = null;
+      this.freeRect = null;
+      saveWorkspace();
+    }
+  }
+
   toggleMaximize() {
     if (this.maximized) {
       const r = this.prevRect || { left: 40, top: 80, width: 720, height: 480 };
-      this.el.style.left = `${r.left}px`;
-      this.el.style.top = `${r.top}px`;
-      this.el.style.width = `${r.width}px`;
-      this.el.style.height = `${r.height}px`;
+      applyRect(this.el, r);
+      this.el.style.minWidth = '';
+      this.el.style.minHeight = '';
       this.maximized = false;
       this.prevRect = null;
+      this.snapRect = null;
+      this.freeRect = null;
       this.el.classList.remove('maximized');
     } else {
-      this.prevRect = {
-        left: parseFloat(this.el.style.left) || 40,
-        top: parseFloat(this.el.style.top) || 80,
-        width: parseFloat(this.el.style.width) || 720,
-        height: parseFloat(this.el.style.height) || 480,
-      };
-      const w = Math.max(360, windowsLayer.clientWidth - 24);
-      const h = Math.max(240, windowsLayer.clientHeight - 44 - 64);
-      this.el.style.left = '12px';
-      this.el.style.top = '60px';
-      this.el.style.width = `${w}px`;
-      this.el.style.height = `${h}px`;
+      if (!this.prevRect) this.prevRect = this.currentRect();
       this.maximized = true;
+      this.snapRect = null;
       this.el.classList.add('maximized');
+      this.el.style.minWidth = '0';
+      this.el.style.minHeight = '0';
+      applyRect(this.el, snapTarget('max', windowsLayer.clientWidth, windowsLayer.clientHeight, desktopRail()));
     }
     focusWindow(this);
     saveWorkspace();
   }
+
   makeDraggable() {
     let drag = null;
+    const ensurePreview = () => {
+      if (this.snapPreview) return this.snapPreview;
+      if (!windowsLayer.__snapPreview) {
+        windowsLayer.__snapPreview = document.createElement('div');
+        windowsLayer.__snapPreview.className = 'snap-preview';
+        // First child so windows paint above the ghost while dragging.
+        windowsLayer.insertBefore(windowsLayer.__snapPreview, windowsLayer.firstChild);
+      }
+      this.snapPreview = windowsLayer.__snapPreview;
+      return this.snapPreview;
+    };
+    const hidePreview = () => { if (this.snapPreview) this.snapPreview.hidden = true; };
+    const is3D = () => {
+      const d = document.querySelector('.desktop');
+      return !!(d && d.classList.contains('d3d'));
+    };
+
     this.titlebar.addEventListener('pointerdown', (e) => {
       if (e.target.closest('button')) return;
       if (this.maximized) this.toggleMaximize();
-      const r = this.el.getBoundingClientRect();
-      drag = { x: e.clientX, y: e.clientY, left: r.left, top: r.top };
-      this.titlebar.setPointerCapture(e.pointerId);
+      drag = {
+        pointerId: e.pointerId,
+        x: e.clientX,
+        y: e.clientY,
+        left: this.el.offsetLeft,
+        top: this.el.offsetTop,
+        zone: null,
+        moved: 0,
+        startRect: this.currentRect(),
+        layerRect: windowsLayer.getBoundingClientRect(),
+      };
+      this.el.classList.add('dragging');
+      hidePreview();
+      try { this.titlebar.setPointerCapture(e.pointerId); } catch (err) { /* synthetic/legacy */ }
       focusWindow(this);
     });
     this.titlebar.addEventListener('dblclick', (e) => {
@@ -1662,18 +1773,48 @@ class Window {
       if (!drag) return;
       const dx = e.clientX - drag.x;
       const dy = e.clientY - drag.y;
-      let left = drag.left + dx;
-      let top = drag.top + dy;
-      const rail = desktopRail();
-      left = clamp(left, rail, windowsLayer.clientWidth - 180);
-      top = clamp(top, 48, windowsLayer.clientHeight - 80);
-      this.el.style.left = `${left}px`;
-      this.el.style.top = `${top}px`;
+      drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
+      // Layout coordinates (offsetLeft/offsetTop), not viewport rects: the
+      // layer can sit away from 0,0 and 3D mode transforms it.
+      this.el.style.left = `${drag.left + dx}px`;
+      this.el.style.top = `${drag.top + dy}px`;
+      if (is3D()) { drag.zone = null; hidePreview(); return; }
+      drag.zone = snapZoneAt(e.clientX, e.clientY, drag.layerRect, windowsLayer.clientWidth);
+      const preview = ensurePreview();
+      const r = drag.zone ? snapTarget(drag.zone, windowsLayer.clientWidth, windowsLayer.clientHeight, desktopRail()) : null;
+      if (r) {
+        preview.hidden = false;
+        preview.style.left = `${r.left}px`;
+        preview.style.top = `${r.top}px`;
+        preview.style.width = `${r.width}px`;
+        preview.style.height = `${r.height}px`;
+      } else {
+        preview.hidden = true;
+      }
     });
     const end = (e) => {
       if (!drag) return;
+      const zone = drag.zone;
+      const startRect = drag.startRect;
       drag = null;
+      this.el.classList.remove('dragging');
       try { this.titlebar.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      if (zone) {
+        this.snapTo(zone, startRect);
+      } else {
+        // Free drop: clamp inside the desktop and forget any snap.
+        const rail = desktopRail();
+        const maxW = Math.max(rail, windowsLayer.clientWidth - rail - 8);
+        const maxH = Math.max(48, windowsLayer.clientHeight - 110);
+        const left = clamp(parseFloat(this.el.style.left) || 0, rail, maxW);
+        const top = clamp(parseFloat(this.el.style.top) || 0, 48, maxH);
+        applyRect(this.el, { left, top, width: this.el.offsetWidth, height: this.el.offsetHeight });
+        this.el.style.minWidth = '';
+        this.el.style.minHeight = '';
+        this.snapRect = null;
+        this.freeRect = null;
+      }
+      hidePreview();
       saveWorkspace();
     };
     this.titlebar.addEventListener('pointerup', end);
