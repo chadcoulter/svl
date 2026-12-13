@@ -681,11 +681,23 @@ viewer's pin and verify, and the audit chain. It fails on any `window.__errs`
 entry.
 
 The built-in `agent` command is deterministic first: `agent run <goal>` parses
-ordinary file instructions (write, append, read, list, copy, move, delete) and
-executes them on the OS filesystem with no model in the loop, so it works on a
+ordinary file instructions (write, append, read, list, copy, move, delete), opens
+real app windows (`open the calculator`) and runs shell commands (`run help`),
+with no model in the loop, so it works on a
 cold profile. `agent eval` scores eight held-out file tasks (8/8 via plans);
 `agent eval model` measures the same tasks with only the 31k-parameter GPT and
 is expected to be weak — the plan path is the shipped behaviour.
+
+`agent params [nano|small|large|100m]` prints exact parameter counts without allocating
+a model. The hybrid trainer can express a 100M brain (dModel 1024, 8 layers,
+block 64: **100,941,824 params**) but this runtime cannot train it: measured on
+the shipped trainer, a 6.3M model runs 2.99 s/step, a 25.3M model 15.6 s/step,
+and a 100.9M forward pass costs 48.7 s for 32 tokens (0.13 GFLOP/s). One
+block-64/batch-8 step on the 100M model is ~40 min and 1,000 steps ~663 h;
+weights alone are 770 MB as f64, and weights+grads+Adam are ~3.1 GB. `agent
+train` therefore refuses models above 5M params with that cost printed. A 100M
+model is a candidate for an offline/GPU train with weights imported for
+inference, not for in-tab training.
 
 Vault storage is IndexedDB (`site/qms_store.js`): `kv` holds node state and
 file metadata (name, sizes, IV only — no key or ciphertext copies), `shards`

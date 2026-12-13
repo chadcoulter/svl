@@ -639,6 +639,10 @@ async function main() {
       await waitFor(cdp, `document.querySelector('.windows-layer').innerText.includes('E2E AGENT')`, 10000, 'agent file contents');
       await send('agent eval plan');
       await waitFor(cdp, `document.querySelector('.windows-layer').innerText.includes('score: 8/8')`, 30000, 'agent plan eval');
+      await send('agent run open the calculator');
+      await waitFor(cdp, `Array.from(document.querySelectorAll('.win-title')).some(e => e.innerText.includes('Calculator'))`, 10000, 'agent opened Calculator');
+      await send('agent run run help');
+      await waitFor(cdp, `document.querySelector('.terminal-output').innerText.includes('QMinSky OS commands')`, 10000, 'agent ran help');
     });
 
     await scenario('tasks shows live processes and ticks', async () => {

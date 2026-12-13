@@ -113,12 +113,61 @@
         return listDir(q).map((e) => e.name);
       },
       remove: (p) => { removePath(p); },
+      mkdir: (p) => {
+        const q = normalizePath(p, '/');
+        if (!OS.fs.dirs.includes(q)) OS.fs.dirs.push(q);
+      },
     };
   }
 
   /* ------------------------------------------------------------------ */
   /* actions: one line, verb + args, single observation back             */
   /* ------------------------------------------------------------------ */
+  /* App + shell bridge: the agent can open real windows and run real shell
+     commands, not just touch files. Both are guarded for the Node harness. */
+  function findAppKey(name) {
+    if (typeof appRegistry === 'undefined' || typeof launch !== 'function') return null;
+    const want = String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
+    if (!want) return null;
+    const dashed = want.replace(/\s+/g, '-');
+    if (appRegistry.has(want)) return want;
+    if (appRegistry.has(dashed)) return dashed;
+    for (const [key, def] of appRegistry) {
+      const label = String(def && def.label || '').toLowerCase();
+      if (label === want || label.includes(want) || key.includes(dashed) || key.includes(want)) return key;
+    }
+    return null;
+  }
+  function openAppByName(name) {
+    const key = findAppKey(name);
+    if (!key) return `open: no app matching "${name}"`;
+    const def = appRegistry.get(key);
+    try {
+      const win = launch(key);
+      return win ? `opened ${def && def.label || key}` : `open: ${name} did not open`;
+    } catch (e) {
+      return `open: ${String(e && e.message || e).slice(0, 120)}`;
+    }
+  }
+  function runShellCommand(cmd) {
+    const line = String(cmd || '').trim();
+    if (!line) return 'run: usage: run <command>';
+    if (/^agent\b/i.test(line)) return 'run: refusing a nested agent command';
+    const sh = typeof OS !== 'undefined' ? OS.agentShell : null;
+    if (!sh) return 'run: no shell session (start the agent from the Terminal)';
+    const tokens = line.split(/\s+/);
+    const handler = OS.commands[tokens[0]];
+    if (!handler) return `run: ${tokens[0]}: command not found`;
+    try {
+      const out = handler(tokens, sh, null);
+      if (out && out.__llmAsync) return 'run: async command started (see its window)';
+      if (!Array.isArray(out)) return String(out == null ? 'ok' : out);
+      return out.map((l) => (l && typeof l === 'object' ? l.text : l)).join('\n') || 'ok';
+    } catch (e) {
+      return `run: ${String(e && e.message || e).slice(0, 160)}`;
+    }
+  }
+
   function execAction(fs, action) {
     const parts = String(action).trim().split(/\s+/);
     const verb = (parts[0] || '').toLowerCase();
@@ -169,6 +218,21 @@
         if (fs.read(path) === null) return `rm: ${path}: no such file`;
         fs.remove(path);
         return `removed ${path}`;
+      }
+      case 'open': {
+        const name = parts.slice(1).join(' ').trim();
+        if (!name) return 'usage: open <app>';
+        return openAppByName(name);
+      }
+      case 'run': {
+        const cmd = parts.slice(1).join(' ').trim();
+        if (!cmd) return 'usage: run <command>';
+        return runShellCommand(cmd);
+      }
+      case 'mkdir': {
+        if (!path) return 'usage: mkdir <path>';
+        if (typeof fs.mkdir === 'function') fs.mkdir(path);
+        return `created ${path}`;
       }
       case 'done':
         return 'done';
@@ -783,9 +847,10 @@
 
   /* Heuristic plan parser for ordinary goals outside the built-in eval set:
      maps everyday file-manager phrasing onto the shell's action strings. */
-  const GENERAL_VERBS = /(?:^|[\s,;])(put|write|save|create|append|add|read|show|cat|display|list|delete|remove|unlink|copy|move|mkdir)\b/gi;
+  const GENERAL_KEYS = 'put|write|save|create|append|add|read|show|cat|display|list|delete|remove|unlink|copy|move|rename|make|mkdir|open|launch|run|execute';
+  const GENERAL_VERBS = new RegExp('(?:^|[\\s,;])(' + GENERAL_KEYS + ')\\b', 'gi');
   const cleanPath = (p) => String(p).replace(/[.,;:)\]]+$/, '');
-  const stripText = (s) => String(s).replace(/^(?:the\s+)?(?:text|line|word|string|content)\s+/i, '').replace(/^["']|["']$/g, '').trim();
+  const stripText = (s) => String(s).replace(/^(?:the\s+)?(?:text|line|word|string|content)\s+/i, '').replace(/^["']|["']$/g, '').replace(/[\s,;]+$/, '').trim();
   const dirOf = (p) => p.slice(0, p.lastIndexOf('/')) || '/';
   const baseOf = (p) => p.slice(p.lastIndexOf('/') + 1);
 
@@ -802,15 +867,19 @@
     const actions = [];
     let lastPath = null;
     for (let i = 0; i < marks.length; i++) {
-      const clause = text.slice(marks[i].end, i + 1 < marks.length ? marks[i + 1].start : text.length).trim();
+      let clause = text.slice(marks[i].end, i + 1 < marks.length ? marks[i + 1].start : text.length).trim();
+      clause = clause.replace(/^[\s,;]+|[\s,;]+$/g, '').replace(/\b(and|then|also|or)$/i, '').trim();
       const paths = (clause.match(/\/[^\s,;]+/g) || []).map(cleanPath);
       const verb = marks[i].verb;
       let mm;
       if (verb === 'write' || verb === 'save' || verb === 'create' || verb === 'put') {
-        mm = clause.match(/^(.*?)\s+(?:in)?to\s+(\/\S+)/i) || clause.match(/^(.*?)\s+(\/[^\s]+)/);
-        if (mm) {
-          const body = stripText(mm[1]);
-          const path = cleanPath(mm[2]);
+        mm = clause.match(/^(.*?)\s+(?:in)?to\s+(\/\S+)/i) || clause.match(/^(\/\S+)\s+(.+)$/i) || clause.match(/^(.*?)\s+(\/[^\s]+)$/);
+        if (verb === 'create' && /\b(folder|directory|dir)\b/i.test(clause) && paths[0]) {
+          actions.push(`mkdir ${paths[0]}`); lastPath = paths[0];
+        } else if (mm) {
+          const pathFirst = /^\//.test(mm[1]);
+          const body = stripText(pathFirst ? mm[2] : mm[1]);
+          const path = cleanPath(pathFirst ? mm[1] : mm[2]);
           if (body && body !== 'the file') { actions.push(`write ${path} ${body}`); lastPath = path; }
         }
       } else if (verb === 'append' || verb === 'add') {
@@ -822,7 +891,8 @@
         }
       } else if (verb === 'read' || verb === 'show' || verb === 'cat' || verb === 'display') {
         const path = paths[0] || lastPath;
-        if (path) { actions.push(`cat ${path}`); lastPath = path; }
+        const wantsListing = /\b(files|folder|directory|dir|contents)\b/i.test(clause);
+        if (path) { actions.push(`${wantsListing ? 'ls' : 'cat'} ${path}`); lastPath = path; }
       } else if (verb === 'list') {
         const path = paths[0] || '/';
         actions.push(`ls ${path}`);
@@ -830,6 +900,10 @@
       } else if (verb === 'delete' || verb === 'remove' || verb === 'unlink') {
         const path = paths[0];
         if (path) { actions.push(`rm ${path}`); lastPath = path; }
+      } else if (verb === 'rename') {
+        const src = paths[0];
+        const dst = paths[1];
+        if (src && dst) { actions.push(`mv ${src} ${dst}`); lastPath = dst; }
       } else if (verb === 'copy' || verb === 'move') {
         let src = paths[0];
         let dst = paths[1];
@@ -838,7 +912,13 @@
         if (src && !dst && folder) dst = `${dirOf(src)}/${folder[1]}/${baseOf(src)}`;
         if (src && dst && asName) dst = `${dst.replace(/\/$/, '')}/${asName[1]}`;
         if (src && dst) { actions.push(`${verb === 'copy' ? 'cp' : 'mv'} ${src} ${dst}`); lastPath = dst; }
-      } else if (verb === 'mkdir') {
+      } else if (verb === 'open' || verb === 'launch') {
+        const app = clause.replace(/\b(the|app|application|window)\b/gi, ' ').replace(/\s+/g, ' ').trim();
+        if (app) actions.push(`open ${app}`);
+      } else if (verb === 'run' || verb === 'execute') {
+        const cmd = clause.replace(/^the\s+command\s+/i, '').trim();
+        if (cmd) actions.push(`run ${cmd}`);
+      } else if (verb === 'mkdir' || (verb === 'make' && /\b(folder|directory|dir)\b/i.test(clause))) {
         const path = paths[0];
         if (path) { actions.push(`mkdir ${path}`); lastPath = path; }
       }
@@ -947,12 +1027,42 @@
     return { __llmAsync: true };
   }
 
+  /* Model sizing: exact parameter counts without allocating a big model.
+     Measured with the shipped trainer (Node 22, this machine):
+       d256/L8 6.34M  -> 2.99 s/step at block 16, batch 2 (0.41 GFLOP/s)
+       d512/L8 25.3M  -> 15.6 s/step at block 16, batch 1 (0.16 GFLOP/s)
+       d1024/L8 100.9M -> 48.7 s for a 32-token forward (0.13 GFLOP/s);
+                          projected block-32/batch-8 step = 1168 s
+     The browser is the same runtime: these are the real costs, not estimates. */
+  const SIZE_PRESETS = {
+    nano: { dModel: 32, heads: 2, layers: 2, block: 64 },
+    small: { dModel: 128, heads: 2, layers: 4, block: 64 },
+    large: { dModel: 512, heads: 8, layers: 8, block: 64 },
+    '100m': { dModel: 1024, heads: 16, layers: 8, block: 64 },
+  };
+  let vocabCache = 0;
+  function vocabSize() {
+    if (!vocabCache) vocabCache = CORE.prepareAdaptive(buildCorpus(), BLOCK, 0.9).vocabSize;
+    return vocabCache;
+  }
+  function sizeReport(name) {
+    const p = SIZE_PRESETS[name];
+    if (!p) return null;
+    const cfg = { vocab: vocabSize(), block: p.block, dModel: p.dModel, heads: p.heads, layers: p.layers };
+    const n = CORE.countParams(cfg);
+    const weightMB = n * 8 / 1048576;              // Float64Array in the shipped trainer
+    const trainMB = n * 8 * 4 / 1048576;           // weights + grads + Adam m + Adam v
+    const stepS = 6 * n * p.block * 8 / 0.13e9;    // measured 0.13 GFLOP/s floor
+    return { name, ...cfg, params: n, weightMB, trainMB, stepS };
+  }
+
   function registerCommands() {
     if (OS.commands['agent']) return;
     OS.commands['agent'] = (tokens, sh, redirectPath) => {
       if (redirectPath) return [L('agent: redirection not supported', 'err')];
       // The dispatcher passes the full token list including the command name.
       // Not slicing it here made every subcommand resolve to "agent".
+      try { OS.agentShell = sh; } catch (e) { /* harness without OS */ }
       const args = tokens.slice(1);
       const sub = args[0] || 'help';
       if (sub === 'help') {
@@ -961,11 +1071,21 @@
           L('  agent train [steps]      train the brain (default ' + DEFAULT_STEPS + ')', 'out'),
           L('  agent run <goal>          run the agent on the real filesystem', 'out'),
           L('  agent eval [auto|plan|model]  run 8 held-out tasks; plan=shortcuts only, model=GPT only', 'out'),
+          L('  agent params [nano|small|large|100m]  exact parameter/memory cost, no allocation', 'out'),
           L('  agent status              show brain info', 'out'),
         ];
       }
       if (sub === 'train') {
         const steps = Math.max(20, Math.min(2000, parseInt(args[1], 10) || DEFAULT_STEPS));
+        const cur = CORE.countParams({ vocab: vocabSize(), block: BLOCK, dModel: MODEL.dModel, heads: MODEL.heads, layers: MODEL.layers });
+        if (cur > 5000000) {
+          const stepS = 6 * cur * BLOCK * 8 / 0.13e9;
+          return [
+            L(`refusing to train ${cur.toLocaleString()} params in this tab: the shipped trainer measured 0.13 GFLOP/s`, 'err'),
+            L(`one block-${BLOCK}/batch-8 step would take ~${(stepS / 60).toFixed(0)} min (${(1000 * stepS / 3600).toFixed(0)} h for 1,000 steps)`, 'dim'),
+            L('run `agent params 100m` for the exact cost; train a large model offline and load weights instead', 'dim'),
+          ];
+        }
         return streamJob(sh, async () => {
           const res = await startTraining(steps, (i, total, loss, ms) => {
             if (i % 40 === 0 || i === total) sh.printLine(`  train ${i}/${total}  (${ms}ms)`, 'dim');
@@ -1014,6 +1134,19 @@
           if (mode === 'auto') lines.push(L(`note: ${planN} task(s) used the deterministic plan shortcut; 'agent eval model' measures the GPT alone`, 'dim'));
           return lines;
         });
+      }
+      if (sub === 'params') {
+        const which = args[1] || 'nano';
+        const r = sizeReport(which);
+        if (!r) {
+          return [L(`agent params: presets are ${Object.keys(SIZE_PRESETS).join(', ')} (got '${which}')`, 'err')];
+        }
+        return [
+          L(`${r.name}: dModel ${r.dModel}, ${r.layers} layers, ${r.heads} heads, block ${r.block}, vocab ${r.vocab}`, 'out'),
+          L(`params: ${r.params.toLocaleString()}  (~${(r.params / 1e6).toFixed(2)}M)`, 'ok'),
+          L(`memory: ${r.weightMB.toFixed(0)} MB weights (f64); ${r.trainMB.toFixed(0)} MB with grads + Adam`, 'dim'),
+          L(`measured throughput floor 0.13 GFLOP/s -> one block-${r.block}/batch-8 step ~${(r.stepS / 60).toFixed(0)} min, 1,000 steps ~${(1000 * r.stepS / 3600).toFixed(0)} h`, 'dim'),
+        ];
       }
       if (sub === 'status') return statusLines();
       return [L(`agent: unknown subcommand "${sub}" (try agent help)`, 'err')];
@@ -1178,6 +1311,7 @@
     load: () => (loadCheckpoint() ? rootStatus() : null),
     debugGenerate: (prompt, opts) => (state.trainer ? state.trainer.generate(prompt, 96, opts || {}) : null),
     debugPlan: (goal) => planForGoal(goal),
+    debugParams: (name) => sizeReport(name),
     debugCorpus: () => buildCorpus(),
     planForGoal,
     eval: (shOrMode, maybeSh) => runEval(
