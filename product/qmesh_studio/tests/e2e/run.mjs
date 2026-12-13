@@ -335,9 +335,9 @@ async function main() {
       }
     };
 
-    await scenario('boot renders 24 app icons', async () => {
+    await scenario('boot renders 25 app icons', async () => {
       const n = await cdp.evaluate(`document.querySelectorAll('.desktop-icon').length`);
-      assert(n === 24, 'icon count ' + n);
+      assert(n === 25, 'icon count ' + n);
       const chip = await cdp.evaluate(`(() => {
         const el = document.getElementById('whoamiChip');
         return el ? { present: true, hidden: el.hidden, text: el.textContent } : { present: false };
@@ -364,7 +364,7 @@ async function main() {
       assert(res.win === true, 'crash app window missing: ' + JSON.stringify(res));
       assert(/failed to start/.test(res.title || '') && /boom from test/.test(res.msg || ''),
         'crash card content: ' + JSON.stringify(res));
-      assert(res.icons === 24, 'desktop icons survived: ' + res.icons);
+      assert(res.icons === 25, 'desktop icons survived: ' + res.icons);
       const opened = await cdp.evaluate(`__e2e.open('terminal', 'Terminal')`);
       assert(opened === true, 'terminal still opens after the crash: ' + opened);
       await waitFor(cdp, `document.querySelectorAll('.window').length >= 2`, 5000, 'terminal beside crash window');
@@ -691,6 +691,22 @@ async function main() {
       await waitFor(cdp, `!document.getElementById('osField').classList.contains('on')`, 5000, 'field off');
       await send('field on');
       await waitFor(cdp, `document.getElementById('osField').classList.contains('on')`, 5000, 'field on');
+    });
+
+    await scenario('nebula renders a live WebGL state field', async () => {
+      await openApp('nebula');
+      await waitFor(cdp, `!!document.querySelector('.nebula-canvas')`, 10000, 'nebula canvas');
+      // the HUD ticks every 400 ms and only shows amps after the first batch
+      await waitFor(cdp, `/\\d+ basis states/.test((document.querySelector('.nebula-host') || {}).innerText || '')`, 10000, 'nebula live amps');
+      const s = await cdp.evaluate(`(() => {
+        const c = document.querySelector('.nebula-canvas');
+        const gl = c && c.getContext('webgl2');
+        return JSON.stringify({ w: c ? c.width : 0, gl: !!gl, hud: (document.querySelector('.nebula-host') || {}).innerText || '' });
+      })()`);
+      const st = JSON.parse(s);
+      assert(st.gl, 'nebula has no WebGL2 context');
+      assert(st.w > 10, 'nebula canvas has no size: ' + st.w);
+      assert(/\d+ basis states/.test(st.hud), 'nebula HUD has no basis states: ' + st.hud);
     });
 
     if (WITH_QNN) {

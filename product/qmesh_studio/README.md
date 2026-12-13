@@ -158,6 +158,11 @@ studio and shares no code with it.
   snake, a live QMinSky panel (qsim branch table + register trace), a
   2-qubit QNN lab, a Seed app (deterministic four-branch derivation), and a
   `qnn` shell command that trains the QNN asynchronously.
+- `site/nebula_app.js` — the Nebula app: 32k WebGL2 points on a sphere shell
+  plus a tilted orbit ring, displaced by the live basis amplitudes the qsim
+  scheduler publishes (`field_core` `pushAmps` → `subscribe`). Receipts fire a
+  collapse wave; drag orbits, wheel zooms, ⛶ goes fullscreen. It adapts render
+  scale and drops the bloom pass when the measured fps is low (software GL).
 - `site/field_core.js` — the live desktop field: a WebGL2 wallpaper whose
   filament field is energized by the scheduler's own qsim basis amplitudes
   (`qminskyTick` pushes every 2^bp batch, so the desktop bends with what the
@@ -1029,7 +1034,7 @@ tests (`test_qnn_core.js`, `test_seed_core.js`, `test_qnn_text.js`,
 the full QNN training pass. The suite needs Node 22+ (`WebSocket`) and
 `CHROME_BIN` or a chromium/chrome on `PATH`, boots a clean profile, serves
 `site/` on a random port, and drives 20 scenarios through the real UI: boot and
-24 app icons, crash isolation, SHA-256 seed branches, Bell 0.5/0.5, Grover
+25 app icons, crash isolation, SHA-256 seed branches, Bell 0.5/0.5, Grover
 96.1%, vault write/kill/read/rotate, reload persistence, legacy migration,
 bundle export/import across a reset, QKD key/send/rotate, scheduler RR q=4
 metrics, cluster map-reduce verify and frozen completion time, self-heal

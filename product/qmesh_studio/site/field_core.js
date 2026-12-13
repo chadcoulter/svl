@@ -29,6 +29,7 @@
   var hooked = false;
   var errors = [];
   var snapWanted = false;
+  var listeners = [];
 
   try {
     var saved = localStorage.getItem(STORE);
@@ -320,6 +321,9 @@ void main(){
       target[i] = v;
     }
     for (var j = n; j < MAXN; j++) target[j] = 0;
+    for (var k = 0; k < listeners.length; k++) {
+      try { listeners[k](amps, n); } catch (e) { /* a listener must not stop the tick */ }
+    }
     have = true;
     tEnergy = Math.min(1, 0.15 + peak * 0.9);
   }
@@ -356,6 +360,13 @@ void main(){
     pulse: pulse,
     setEnabled: setEnabled,
     isEnabled: function () { return enabled; },
+    subscribe: function (fn) {
+      listeners.push(fn);
+      return function () {
+        var i = listeners.indexOf(fn);
+        if (i >= 0) listeners.splice(i, 1);
+      };
+    },
     snap: function () { snapWanted = true; return new Promise(function (res) { setTimeout(function () { res(lastSnap ? { w: lastSnap.w, h: lastSnap.h, mean: lastSnap.mean, max: lastSnap.max } : null); }, 120); }); },
     snapData: function () { return lastSnap; },
     stats: stats

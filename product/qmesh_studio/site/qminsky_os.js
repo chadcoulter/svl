@@ -2523,6 +2523,7 @@ const HELP = {
   kill: 'terminate a process or job: kill <pid|name|%job>',
   mem: 'OS and qsim memory: mem',
   field: 'live qsim wallpaper: field on|off|status',
+  nebula: 'open the live 3D state field',
   free: 'alias for mem',
   df: 'filesystem usage',
   sync: 'persist the filesystem to localStorage',
@@ -3551,6 +3552,11 @@ Object.assign(OS.commands, {
     ];
   },
   free: (tokens, sh) => OS.commands.mem(tokens, sh),
+  nebula: () => {
+    if (!window.makeNebulaApp) return [L('nebula: renderer not loaded (nebula_app.js)', 'err')];
+    launch('nebula');
+    return [L('nebula: live 3D state field opened', 'ok')];
+  },
   field: (tokens) => {
     const F = window.QMSField;
     const sub = (tokens[1] || 'status').toLowerCase();
@@ -10184,6 +10190,7 @@ const DESKTOP_APPS = [
   { name: 'filemanager', label: 'Files', icon: '▤' },
   { name: 'sysinfo', label: 'Tasks', icon: '▦' },
   { name: 'qminsky', label: 'QMinSky', icon: '◆' },
+  { name: 'nebula', label: 'Nebula', icon: '◍' },
   { name: 'qnn', label: 'QNN Lab', icon: '◈' },
   { name: 'seed', label: 'Seed', icon: '✦' },
   { name: 'vault', label: 'Vault', icon: '▣' },
@@ -10207,13 +10214,13 @@ const DESKTOP_APPS = [
 
 const DESKTOP_GROUPS = [
   { label: 'Demos', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
-  { label: 'Quantum', appIds: ['qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { label: 'Quantum', appIds: ['nebula', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
   { label: 'System', appIds: ['terminal', 'browser', 'filemanager', 'sysinfo', 'vnc', 'nmap'] },
 ];
 
 const START_GROUPS = [
   { id: 'demos', label: 'Demos', icon: '✹', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
-  { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['nebula', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
   { id: 'network', label: 'Network', icon: '📡', appIds: ['ssh', 'nmap', 'vnc'] },
   { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'sandbox', 'snake'] },
   { id: 'all', label: 'All apps', icon: '▤', appIds: [] },
@@ -10295,6 +10302,11 @@ appRegistry.set('qminsky', {
   name: 'qminsky', label: 'QMinSky', icon: '◆', kind: 'app', priority: 1, baseMem: 4096,
   desc: 'qsim · branch table · registers',
   create: makeQMinSky,
+});
+appRegistry.set('nebula', {
+  name: 'nebula', label: 'Nebula', icon: '◍', kind: 'app', priority: 1, baseMem: 3072,
+  desc: 'live 3D state field · orbit · collapse',
+  create: () => (window.makeNebulaApp ? window.makeNebulaApp() : null),
 });
 function makeJobApp(spec) {
   const app = {

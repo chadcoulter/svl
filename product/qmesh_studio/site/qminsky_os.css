@@ -1621,3 +1621,59 @@ html[data-theme="light"] .shell-notify { background: rgba(255, 255, 255, 0.7); }
 .qm-hint { margin-top: auto; font: 10.5px var(--mono); color: var(--muted); line-height: 1.5; }
 .qm-hint.ok { color: var(--green); }
 .qm-hint.err { color: var(--red); }
+
+
+/* ---------- nebula (live 3D state field) ---------- */
+.nebula-host {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background:
+    radial-gradient(circle at 50% 46%, rgba(40, 120, 160, 0.20) 0%, rgba(8, 24, 36, 0.55) 34%, rgba(2, 6, 12, 0) 62%),
+    radial-gradient(circle at 50% 46%, #060d16 0%, #03070c 58%, #010306 100%);
+  cursor: grab;
+}
+.nebula-host:active { cursor: grabbing; }
+.nebula-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+.nebula-hud {
+  position: absolute;
+  top: 12px; left: 14px;
+  display: flex; align-items: center; gap: 14px;
+  font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #9fb9c6;
+  pointer-events: none;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
+}
+.nebula-live { display: inline-flex; align-items: center; gap: 7px; color: #6ff0ff; letter-spacing: 0.06em; text-transform: uppercase; }
+.nebula-live i {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: #37e6ff;
+  box-shadow: 0 0 10px #37e6ff;
+  animation: nebula-pulse 1.6s ease-in-out infinite;
+}
+@keyframes nebula-pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.45; transform: scale(0.7); } }
+.nebula-stat { color: #7f9aa7; }
+.nebula-readout {
+  position: absolute; left: 14px; bottom: 34px;
+  font: 11px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #bcd3dd;
+  pointer-events: none;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
+}
+.nebula-hint {
+  position: absolute; right: 14px; bottom: 12px;
+  font: 10px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: #5d7480;
+  pointer-events: none;
+}
+.nebula-fs {
+  position: absolute; top: 10px; right: 10px;
+  width: 28px; height: 24px;
+  border-radius: 6px;
+  border: 1px solid rgba(111, 240, 255, 0.22);
+  background: rgba(6, 16, 24, 0.7);
+  color: #9fe8f5;
+  cursor: pointer;
+}
+.nebula-fs:hover { border-color: rgba(111, 240, 255, 0.55); background: rgba(10, 26, 36, 0.9); }
+.nebula-fail { padding: 22px; color: #ffb86b; font: 12px/1.5 ui-monospace, monospace; }
