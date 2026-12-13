@@ -709,6 +709,28 @@ async function main() {
       assert(/\d+ basis states/.test(st.hud), 'nebula HUD has no basis states: ' + st.hud);
     });
 
+    await scenario('3d desktop tilts the window layer and restores', async () => {
+      await openApp('terminal');
+      const send = async (line) => cdp.evaluate(`(() => {
+        const i = document.querySelector('.terminal-input');
+        if (!i) return false;
+        i.focus();
+        i.value = ${JSON.stringify(line)};
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+        i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        return true;
+      })()`);
+      await send('3d on');
+      await waitFor(cdp, `document.getElementById('desktop').classList.contains('d3d')`, 5000, '3d on');
+      await waitFor(cdp, `/perspective\\(/.test((document.querySelector('.windows-layer') || {}).style.transform || '')`, 5000, 'layer 3d transform');
+      const wt = await cdp.evaluate(`(document.querySelector('.windows-layer .window') || {}).style.transform || ''`);
+      assert(/translateZ\(/.test(wt), 'window has no depth transform: ' + wt);
+      await send('3d off');
+      await waitFor(cdp, `!document.getElementById('desktop').classList.contains('d3d')`, 5000, '3d off');
+      const cleared = await cdp.evaluate(`(document.querySelector('.windows-layer') || {}).style.transform || ''`);
+      assert(cleared === '', 'layer transform not cleared: ' + cleared);
+    });
+
     if (WITH_QNN) {
       await scenario('qnn trains to completion', async () => {
         await openApp('qnn');

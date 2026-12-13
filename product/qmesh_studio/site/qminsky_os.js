@@ -2523,6 +2523,7 @@ const HELP = {
   kill: 'terminate a process or job: kill <pid|name|%job>',
   mem: 'OS and qsim memory: mem',
   field: 'live qsim wallpaper: field on|off|status',
+  '3d': 'spatial desktop: 3d on|off|toggle|status',
   nebula: 'open the live 3D state field',
   free: 'alias for mem',
   df: 'filesystem usage',
@@ -3552,6 +3553,19 @@ Object.assign(OS.commands, {
     ];
   },
   free: (tokens, sh) => OS.commands.mem(tokens, sh),
+  '3d': (tokens) => {
+    const D = window.QMS3D;
+    const sub = (tokens[1] || 'toggle').toLowerCase();
+    if (!D) return [L('3d: layer not loaded (desktop3d.js)', 'err')];
+    if (sub === 'on' || sub === 'off') D.setEnabled(sub === 'on');
+    else if (sub === 'toggle') D.toggle();
+    else if (sub !== 'status') return [L('usage: 3d on|off|toggle|status', 'dim')];
+    const st = D.status();
+    return [
+      L(`3d: ${st.enabled ? 'on' : 'off'} · ${st.windows} windows · camera yaw ${st.yaw}° pitch ${st.pitch}°`, 'ok'),
+      L('drag the desktop to orbit · Esc or double-click to reset · click a window to bring it forward', 'dim'),
+    ];
+  },
   nebula: () => {
     if (!window.makeNebulaApp) return [L('nebula: renderer not loaded (nebula_app.js)', 'err')];
     launch('nebula');
@@ -11640,6 +11654,7 @@ async function boot() {
   setStatus('running', 'ok');
   // Live qsim wallpaper: the scheduler's own amplitudes drive the desktop.
   try { if (window.QMSField) window.QMSField.init(document.getElementById('osField')); } catch (e) { console.warn('field init failed', e); }
+  try { if (window.QMS3D) window.QMS3D.init(); } catch (e) { console.warn('3d init failed', e); }
   shell.printLine('');
   shell.printLine(`QMinSky OS booted in ${(performance.now() - t0).toFixed(0)} ms. Type help, qgrep quantum, qsim, or open an app from the Start menu.`, 'ok');
   notify(t('notify.boot'), t('notify.bootBody'), 'ok');

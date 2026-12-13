@@ -158,6 +158,12 @@ studio and shares no code with it.
   snake, a live QMinSky panel (qsim branch table + register trace), a
   2-qubit QNN lab, a Seed app (deterministic four-branch derivation), and a
   `qnn` shell command that trains the QNN asynchronously.
+- `site/desktop3d.js` — the spatial desktop: `3d on|off|toggle|status` (or the
+  topbar `3D` button) puts the window layer on a CSS-3D plane. A yaw/pitch
+  camera orbits the plane with pointer parallax; drag the empty desktop to
+  orbit, Esc or double-click to reset, click a window to bring it forward
+  (deeper windows dim and recede). Presentation only: geometry and hit-testing
+  are unchanged, and the flag persists in localStorage.
 - `site/nebula_app.js` — the Nebula app: 32k WebGL2 points on a sphere shell
   plus a tilted orbit ring, displaced by the live basis amplitudes the qsim
   scheduler publishes (`field_core` `pushAmps` → `subscribe`). Receipts fire a

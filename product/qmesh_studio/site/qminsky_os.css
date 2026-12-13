@@ -1677,3 +1677,29 @@ html[data-theme="light"] .shell-notify { background: rgba(255, 255, 255, 0.7); }
 }
 .nebula-fs:hover { border-color: rgba(111, 240, 255, 0.55); background: rgba(10, 26, 36, 0.9); }
 .nebula-fail { padding: 22px; color: #ffb86b; font: 12px/1.5 ui-monospace, monospace; }
+
+
+/* ---------- 3D spatial desktop ---------- */
+.desktop.d3d .windows-layer {
+  perspective: 1700px;
+  perspective-origin: 50% 42%;
+  transform-style: preserve-3d;
+}
+.desktop.d3d .window {
+  will-change: transform;
+  backface-visibility: hidden;
+}
+.desktop.d3d .window.d3d-active {
+  box-shadow: 0 46px 96px -30px rgba(0, 0, 0, 0.94), 0 0 0 1px rgba(111, 240, 255, 0.34),
+              0 0 42px rgba(77, 208, 225, 0.10);
+}
+.desktop.d3d .window.d3d-dim {
+  filter: brightness(0.82) saturate(0.85);
+  box-shadow: 0 26px 60px -26px rgba(0, 0, 0, 0.85);
+}
+.desktop.d3d::before { opacity: 0.55; }
+.d3d-btn.on {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  box-shadow: 0 0 12px rgba(77, 208, 225, 0.28);
+}
