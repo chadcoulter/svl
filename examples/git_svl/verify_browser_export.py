@@ -37,7 +37,8 @@ def main() -> int:
     ap.add_argument("--keep", action="store_true")
     args = ap.parse_args()
     data = json.load(open(args.vfs))
-    files = data["files"]
+    fs = data.get("fs") if isinstance(data.get("fs"), dict) else data
+    files = fs["files"]
     root = args.repo.rstrip("/")
     prefix = root + "/"
 
@@ -47,7 +48,10 @@ def main() -> int:
     os.makedirs(os.path.join(gitdir, "objects"), exist_ok=True)
 
     files_in_git = {}
-    for path, content in files.items():
+    for path, raw in files.items():
+        content = raw.get("content") if isinstance(raw, dict) else raw
+        if not isinstance(content, str):
+            continue
         if not path.startswith(prefix):
             continue
         rel = path[len(prefix):]
@@ -91,6 +95,12 @@ def main() -> int:
         return subprocess.run(["git", *a], cwd=repo, env=env, text=True,
                               capture_output=True, check=check).stdout
 
+    def read_text(p):
+        raw = files.get(p, "")
+        if isinstance(raw, dict):
+            raw = raw.get("content", "")
+        return (raw or "").strip()
+
     failures = 0
     def check(name, ok, detail=""):
         nonlocal failures
@@ -103,16 +113,16 @@ def main() -> int:
                           capture_output=True, text=True)
     check("git fsck --strict", fsck.returncode == 0, (fsck.stdout + fsck.stderr).strip())
 
-    head_text = (files.get(prefix + ".git/HEAD", "") or "").strip()
+    head_text = read_text(prefix + ".git/HEAD")
     m = re.match(r"ref: (refs/heads/.+)$", head_text)
     branch = m.group(1).split("/")[-1] if m else None
-    expected_head = (files.get(prefix + ".git/" + (m.group(1) if m else ""), "") or "").strip()
+    expected_head = read_text(prefix + ".git/" + (m.group(1) if m else ""))
     head = git("rev-parse", "HEAD").strip()
     check("HEAD matches the OS ref", head == expected_head, f"{head} != {expected_head}")
 
     def refs_under(kind):
         base = prefix + ".git/refs/" + kind + "/"
-        return {p[len(base):]: (c or "").strip() for p, c in files.items() if p.startswith(base)}
+        return {p[len(base):]: read_text(p) for p in files if p.startswith(base)}
 
     os_branches = refs_under("heads")
     git_branches = {}

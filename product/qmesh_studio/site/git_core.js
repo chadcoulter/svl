@@ -847,19 +847,40 @@
            `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} +0000`;
   }
 
+  async function commitParents(repo, oid) {
+    const canon = getObject(repo, oid);
+    const body = objBody(canon);
+    if (!body || objType(canon) !== 'commit') return null;
+    const parsed = await invoke('parse_commit_main', body);
+    return parsed.commits.length ? parsed.commits[0].parents : [];
+  }
+
   async function resolveRev(repo, rev) {
     if (!rev) {
       const head = readHead(repo);
       return head.oid;
     }
-    if (rev.endsWith('^')) {
-      const base = await resolveRev(repo, rev.slice(0, -1));
-      if (!base) return null;
-      const canon = getObject(repo, base);
-      const body = objBody(canon);
-      if (!body || objType(canon) !== 'commit') return null;
-      const parsed = await invoke('parse_commit_main', body);
-      return parsed.commits.length && parsed.commits[0].parents.length ? parsed.commits[0].parents[0] : null;
+    // revision suffixes: ~N walks first parents, ^N picks the N-th parent
+    const suf = rev.match(/^(.*?)((?:[\^~]\d*)+)$/);
+    if (suf && suf[1]) {
+      let oid = await resolveRev(repo, suf[1]);
+      if (!oid) return null;
+      for (const op of (suf[2].match(/[\^~]\d*/g) || [])) {
+        const n = op.length > 1 ? parseInt(op.slice(1), 10) : 1;
+        if (!Number.isFinite(n) || n < 1) return null;
+        if (op[0] === '^') {
+          const parents = await commitParents(repo, oid);
+          if (!parents || parents.length < n) return null;
+          oid = parents[n - 1];
+        } else {
+          for (let k = 0; k < n; k++) {
+            const parents = await commitParents(repo, oid);
+            if (!parents || !parents.length) return null;
+            oid = parents[0];
+          }
+        }
+      }
+      return oid;
     }
     const clean = rev;
     const head = readHead(repo);

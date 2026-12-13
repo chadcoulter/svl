@@ -43,7 +43,7 @@ git merge <branch>          git tag [-a] [-m msg] [-d] [name] [rev]
 git log [--oneline] [rev]   git show [--stat] [rev]
 git diff [--stat|--cached|--name-status] [rev] [rev] [-- path]
 git ls-files [-s]           git ls-tree [rev]
-git cat-file [-t|-p] <rev>  git rev-parse <rev>        (rev:path and rev^ work)
+git cat-file [-t|-p] <rev>  git rev-parse <rev>        (rev:path, rev^, rev~N, rev^N work)
 ```
 
 `.gitignore` at the repository root filters untracked files in `status`, `add`
