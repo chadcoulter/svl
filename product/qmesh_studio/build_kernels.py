@@ -37,6 +37,9 @@ KERNELS = [
      {"qminsky_qsim_batch_qsim_batch"}),
     (HERE / "qminsky_grover256.svl", HERE / "site/qminsky_grover256.wasm",
      {"grover_os_grover"}),
+    # many-body control-plane register (Ry layer + CNOT ring, state carry)
+    (REPO / "examples/qminsky_qsim_many.svl", HERE / "site/qminsky_qmany.wasm",
+     {"qminsky_qmany_evolve"}),
 ]
 
 

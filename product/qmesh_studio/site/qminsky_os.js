@@ -68,6 +68,8 @@ const OS = {
   lastMulti: null,
   // Two-bank multi-pass is on by default; `qsim multi off` returns to single.
   dual: true,
+  // 'legacy' = dual-bank marginal scheduler; 'qmany' = many-body register.
+  schedMode: 'legacy',
   fsListeners: [],
   commands: {},
   startedAt: 0,
@@ -2476,7 +2478,8 @@ const HELP = {
   python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
   pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'run one scheduler tick and show the qsim branch table (qsim multi on|off|toggle uses 2-bank multi-pass; qsim dual is an alias)',
+  qsim: 'scheduler: qsim | qsim many on|off | qsim field | qsim pin | qsim verify [seq] | qsim multi on|off (legacy 2-bank)',
+  qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
@@ -2510,7 +2513,11 @@ const HELP = {
 function selectedPids() {
   const s = new Set();
   if (OS.lastMulti) {
-    for (const r of OS.lastMulti.recs) if (r) s.add(r.selectedPid);
+    for (const r of OS.lastMulti.recs) {
+      if (!r) continue;
+      if (Array.isArray(r.dispatch) && r.dispatch.length) for (const d of r.dispatch) s.add(d.pid);
+      else if (r.selectedPid) s.add(r.selectedPid);
+    }
   } else {
     if (OS.lastRec) s.add(OS.lastRec.selectedPid);
     if (OS.lastRec2) s.add(OS.lastRec2.selectedPid);
@@ -2987,6 +2994,25 @@ Object.assign(OS.commands, {
   ssh: (tokens, sh) => sshCommand(tokens, sh),
   nmap: (tokens, sh) => nmapCommand(tokens, sh),
   qsim: (tokens, sh) => {
+    const sub = (tokens[1] || '').toLowerCase();
+    if (sub === 'many' || sub === 'field' || sub === 'pin' || sub === 'verify') {
+      if (!window.QMany) return [L('qsim many: qm_many.js failed to load', 'err')];
+      if (!QMany.ready()) return [L('qsim many: kernel not loaded (check qminsky_qmany.wasm)', 'err')];
+      if (sub === 'many') {
+        const arg = (tokens[2] || 'toggle').toLowerCase();
+        if (arg === 'on' || arg === 'off') OS.schedMode = arg === 'on' ? 'qmany' : 'legacy';
+        else OS.schedMode = OS.schedMode === 'qmany' ? 'legacy' : 'qmany';
+        const rec = schedulerTick(++OS.tickId, true);
+        if (!rec) return [L(`qsim many: ${OS.schedMode}`, 'ok'), L('no runnable processes', 'warn')];
+        if (OS.schedMode === 'qmany') return [L('many-body register engaged', 'ok'), ...QMany.report()];
+        return [L('legacy dual-bank scheduler restored', 'ok'), ...qsimMultiReport()];
+      }
+      if (!QMany.last()) schedulerTick(++OS.tickId, true);
+      if (sub === 'field') return QMany.field();
+      if (sub === 'pin') return QMany.pinLines();
+      const seq = tokens[2] ? parseInt(tokens[2].replace('#', ''), 10) : null;
+      return QMany.verifyLines(Number.isFinite(seq) ? seq : null);
+    }
     if (tokens[1] === 'multi' || tokens[1] === 'dual') {
       const arg = (tokens[2] || 'toggle').toLowerCase();
       if (arg === 'on') OS.dual = true;
@@ -3003,6 +3029,7 @@ Object.assign(OS.commands, {
     }
     const rec = schedulerTick(++OS.tickId, true);
     if (!rec) return [L('no runnable processes', 'warn')];
+    if (OS.schedMode === 'qmany' && window.QMany && QMany.ready()) return QMany.report();
     if (OS.dual && OS.lastMulti) return qsimMultiReport();
     return [
       L(`qsim tick ${rec.step}  pc ${rec.pc}  reg ${rec.reg}  ctr ${rec.ctr}  ctl ${rec.ctl}`, 'cyan'),
@@ -3010,6 +3037,11 @@ Object.assign(OS.commands, {
       ...qsimBranchRows(rec, runnableProcesses()),
       L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'),
     ];
+  },
+  qmany: (tokens, sh) => {
+    if (typeof QMany === 'undefined') return [L('qmany: qm_many.js failed to load', 'err')];
+    launch('qmany');
+    return [L('opened many-body control plane — press Engage to switch the scheduler', 'dim')];
   },
   top: (tokens, sh) => {
     const out = [L('PID  STATE   PRIO  MEM(KB) CPU TICK  NAME', 'cyan'), ...psLines().map((l) => L(l))];
@@ -4698,7 +4730,13 @@ function schedulerTick(tickId, force = false) {
   }
   let recs;
   try {
-    if (OS.dual) {
+    if (OS.schedMode === 'qmany' && window.QMany && QMany.ready()) {
+      const multi = QMany.tickAll(runnable, tickId);
+      recs = multi.recs;
+      OS.lastMulti = multi;
+      OS.lastDual = null;
+      OS.lastRec2 = null;
+    } else if (OS.dual) {
       qminskyMultiPassTick(runnable, tickId);
       recs = OS.lastMulti ? OS.lastMulti.recs : [];
     } else {
@@ -4725,19 +4763,23 @@ function schedulerTick(tickId, force = false) {
   OS.lastRec2 = recs[1] || null;
   const selected = new Map();
   for (const r of recs) {
-    if (!r || selected.has(r.selectedPid)) continue;
-    selected.set(r.selectedPid, r);
+    if (!r) continue;
+    if (Array.isArray(r.dispatch) && r.dispatch.length) {
+      for (const d of r.dispatch) if (!selected.has(d.pid)) selected.set(d.pid, { rec: r, d });
+    } else if (r.selectedPid && !selected.has(r.selectedPid)) {
+      selected.set(r.selectedPid, { rec: r, d: { pid: r.selectedPid, q: r.sel, p: r.p[r.sel] } });
+    }
   }
   for (const p of runnable) {
-    const r = selected.get(p.pid);
-    if (r) {
+    const hit = selected.get(p.pid);
+    if (hit) {
       p.state = 'running';
       p.ticks++;
-      p.cpu = Math.round(r.p[r.sel] * 100);
-      p.lastTick = r.step;
+      p.cpu = Math.round((Number(hit.d && hit.d.p) || 0) * 100);
+      p.lastTick = tickId;
       if (p.app && typeof p.app.onTick === 'function') {
         try {
-          const keep = p.app.onTick(p, r);
+          const keep = p.app.onTick(p, hit.rec);
           if (keep === false) p.state = 'terminated';
         } catch (e) {
           console.warn('onTick failed for', p.name, e);
@@ -9631,6 +9673,11 @@ appRegistry.set('qminsky', {
   desc: 'qsim · branch table · registers',
   create: makeQMinSky,
 });
+appRegistry.set('qmany', {
+  name: 'qmany', label: 'Control Plane', icon: '◈', kind: 'app', priority: 1, baseMem: 6144,
+  desc: 'many-body register · entropy · receipts',
+  create: () => QMany.makeApp(),
+});
 appRegistry.set('qnn', {
   name: 'qnn', label: 'QNN Lab', icon: '◈', kind: 'app', priority: 1, baseMem: 3072,
   desc: '2-qubit variational classifier · parameter-shift gradients',
@@ -10799,7 +10846,10 @@ async function boot() {
     console.warn('grover load failed', e);
     setBoot(0.44, 'grover module not found', 'qgrep will report an offline kernel');
   });
-  await Promise.all([qsimTask, groverTask]);
+  const qmanyTask = (window.QMany ? QMany.load() : Promise.resolve(false))
+    .then((ok) => { if (!ok) console.warn('many-body kernel unavailable'); })
+    .catch((e) => console.warn('many-body load failed', e));
+  await Promise.all([qsimTask, groverTask, qmanyTask]);
   bootMark('kernels');
   setBoot(0.58, OS.qsimEx && OS.groverEx ? 'kernels online' : 'kernels partially online',
     OS.qsimEx && OS.groverEx ? `${QSIM_PAGES}/${G_PAGES} wasm pages ready` : 'one kernel unavailable');

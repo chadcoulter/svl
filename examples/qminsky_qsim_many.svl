@@ -1,0 +1,117 @@
+// qminsky_qsim_many.svl — a many-body evolution step for the QMinSky
+// control-plane register.
+//
+// Unlike qsim_batch (one Ry per qubit, immediately re-initialised to |0..0>),
+// this kernel keeps the 2^bp state in the host buffer and applies a real
+// entangling circuit:
+//
+//   Ry(2*pi*u_q) on every qubit q   (u_q in [0, 131072), host-supplied)
+//   CNOT(q, q+1 mod bp) for every q  (a ring; skipped when bp < 2)
+//
+// The state is real throughout (Ry is real and CNOT is a permutation), so an
+// f32 array is exact up to fp32 rounding.  The host passes reset=1 at the
+// start of an epoch (|0..0>) and reset=0 afterwards, so the register carries
+// history across ticks.  Marginals for the first nmeas qubits are written to
+// out; the full amplitude buffer stays in place for the host to read, hash and
+// replay.
+//
+// Build: python3 product/qmesh_studio/build_qmany.py
+
+module qminsky_qmany {
+  extern "c" func cos_pi_u(u: i32) type f32
+  extern "c" func sin_pi_u(u: i32) type f32
+
+  // Ry(2*pi*u) on qubit q: [[c, -s], [s, c]] with c = cos(pi*u), s = sin(pi*u).
+  // Pairs are read before either is written, so the loop order is safe.
+  func ry(amps: [f32], n: int, q: int, c: f32, s: f32) type void {
+    let step: int = 1 << q
+    let i: int = 0
+    while i < n {
+      let j: int = i ^ step
+      if i < j then {
+        let a: f32 = amps[i]
+        let b: f32 = amps[j]
+        amps[i] = c * a - s * b
+        amps[j] = s * a + c * b
+      }
+      i += 1
+    }
+  }
+
+  // CNOT with control q and target t: flip t on every basis state whose q bit
+  // is set.  Swapping each pair once is the flip.  A self-target is a no-op.
+  func cnot(amps: [f32], n: int, q: int, t: int) type void {
+    if q == t then { return }
+    let cs: int = 1 << q
+    let ts: int = 1 << t
+    let i: int = 0
+    while i < n {
+      if (i & cs) != 0 then {
+        let j: int = i ^ ts
+        if i < j then {
+          let a: f32 = amps[i]
+          let b: f32 = amps[j]
+          amps[i] = b
+          amps[j] = a
+        }
+      }
+      i += 1
+    }
+  }
+
+  // One evolution step.  amps: [len, f32 * 2^bp]; out: [len, f32 * nmeas];
+  // angles: [len, i32 * bp] with each u in [0, 131072).  reset != 0 starts
+  // from |0..0>; ring != 0 enables the CNOT ring.
+  func evolve(amps: [f32], out: [f32], bp: int, nmeas: int, angles: [i32],
+              reset: int, ring: int) type int {
+    let n: int = 1 << bp
+    if reset != 0 then {
+      let i: int = 0
+      while i < n {
+        amps[i] = 0.0
+        i += 1
+      }
+      amps[0] = 1.0
+    }
+
+    let q: int = 0
+    while q < bp {
+      let c: f32 = cos_pi_u(angles[q])
+      let sn: f32 = sin_pi_u(angles[q])
+      ry(amps, n, q, c, sn)
+      q += 1
+    }
+
+    if ring != 0 then {
+      if bp > 1 then {
+        let q2: int = 0
+        while q2 < bp {
+          let t: int = (q2 + 1) % bp
+          cnot(amps, n, q2, t)
+          q2 += 1
+        }
+      }
+    }
+
+    let m: int = 0
+    while m < nmeas {
+      let step: int = 1 << m
+      let acc: f32 = 0.0
+      let k: int = 0
+      while k < n {
+        if ((k >> m) & 1) == 0 then {
+          let a: f32 = amps[k]
+          acc = acc + a * a
+        }
+        k += 1
+      }
+      out[m] = acc
+      m += 1
+    }
+    return bp
+  }
+
+  func main() type int {
+    return 0
+  }
+}

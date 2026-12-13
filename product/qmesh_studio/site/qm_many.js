@@ -1,0 +1,497 @@
+/*
+ * qm_many.js — the many-body control-plane register for QMinSky OS.
+ *
+ * The legacy scheduler reduces a 2^bp statevector to single-qubit marginals.
+ * This module keeps a real many-body register instead: an Ry layer whose
+ * angles come from each process's priority, memory and wait time, followed by
+ * a CNOT ring.  The state survives across ticks inside an epoch (8 steps), is
+ * measured once per tick, and the measured bitstring dispatches a correlated
+ * set of processes rather than one marginal pick.
+ *
+ * Every tick can be receipted (state SHA-256, angle history, dispatch) and
+ * replayed from the receipt with a fresh kernel instance.
+ */
+(function (global) {
+  'use strict';
+
+  const AMPS = 0x100000;
+  const OUT = 0xA00000;
+  const ANG = 0xB00000;
+  const PAGES = 192;
+  const MAXQ = 12;
+  const EPOCH = 8;
+
+  const state = {
+    module: null, ex: null, mem: null, calls: 0, totalMs: 0,
+    epoch: null, history: [], last: null,
+  };
+  let loadPromise = null;
+
+  function imports() {
+    return {
+      env: {
+        cos_pi_u: (u) => Math.cos((Math.PI * u) / 131072.0),
+        sin_pi_u: (u) => Math.sin((Math.PI * u) / 131072.0),
+      },
+    };
+  }
+
+  function grow(mem) {
+    const pages = mem.buffer.byteLength / 65536;
+    if (pages < PAGES) mem.grow(PAGES - pages);
+  }
+
+  async function load() {
+    if (state.ex) return true;
+    if (!loadPromise) {
+      loadPromise = fetch('qminsky_qmany.wasm', { cache: 'no-store' })
+        .then((r) => {
+          if (!r.ok) throw new Error('qminsky_qmany.wasm: HTTP ' + r.status);
+          return r.arrayBuffer();
+        })
+        .then((b) => {
+          state.module = new WebAssembly.Module(b);
+          return WebAssembly.instantiate(state.module, imports());
+        })
+        .then((inst) => {
+          state.ex = inst.exports || inst;
+          state.mem = state.ex.memory;
+          grow(state.mem);
+          return true;
+        })
+        .catch((e) => {
+          console.warn('QMany: kernel unavailable', e);
+          return false;
+        });
+    }
+    return loadPromise;
+  }
+
+  function ready() {
+    return !!(state.ex && state.mem);
+  }
+
+  function xs31(s) {
+    let x = s & 2147483647;
+    x ^= (x << 13) & 2147483647;
+    x ^= x >>> 17;
+    x ^= (x << 5) & 2147483647;
+    return x & 2147483647;
+  }
+
+  // Angles are integer u in [0, 131072): the kernel applies Ry(2*pi*u/131072).
+  // Workload-dependent and evolving: priority, memory, wait, pid and step.
+  function anglesFor(list, tickId, startTick, step) {
+    return list.map((p) => {
+      const prio = Math.min(1, Math.max(0, (Number(p.priority) || 5) / 10));
+      const mem = Math.min(1, Math.max(0, (Number(p.mem) || 0) / 8192));
+      const last = p.lastTick == null ? tickId : p.lastTick;
+      const wait = Math.min(1, Math.max(0, (tickId - last) / 16));
+      const phase = (p.pid * 0.6180339887498949 + prio * 0.37 + mem * 0.29 +
+        wait * 0.17 + step * 0.021 + ((p.pid % 7) * 0.013)) % 1;
+      return Math.floor(phase * 131072) % 131072;
+    });
+  }
+
+  function call(angles, bp, reset) {
+    const n = 1 << bp;
+    const dv = new DataView(state.mem.buffer);
+    dv.setInt32(AMPS, n, true);
+    dv.setInt32(OUT, bp, true);
+    dv.setInt32(ANG, bp, true);
+    for (let i = 0; i < bp; i++) dv.setInt32(ANG + 4 + 4 * i, angles[i] | 0, true);
+    const t0 = performance.now();
+    const ret = state.ex.qminsky_qmany_evolve(AMPS, OUT, bp, bp, ANG, reset ? 1 : 0, 1);
+    const dt = performance.now() - t0;
+    if (ret !== bp) throw new Error('qmany evolve returned ' + ret);
+    return {
+      p: new Float32Array(state.mem.buffer, OUT + 4, bp).slice(),
+      amps: new Float32Array(state.mem.buffer, AMPS + 4, n).slice(),
+      dt,
+    };
+  }
+
+  function entropy(amps) {
+    let norm = 0;
+    for (const a of amps) norm += a * a;
+    if (!(norm > 0)) return 0;
+    let h = 0;
+    for (const a of amps) {
+      const p = (a * a) / norm;
+      if (p > 1e-12) h -= p * Math.log2(p);
+    }
+    return h;
+  }
+
+  function binaryEntropy(p) {
+    p = Math.min(1 - 1e-9, Math.max(1e-9, p));
+    return -(p * Math.log2(p) + (1 - p) * Math.log2(1 - p));
+  }
+
+  function hashAmps(amps) {
+    const bytes = new Uint8Array(amps.buffer, amps.byteOffset, amps.byteLength);
+    if (global.QMSAudit && typeof QMSAudit.hashBytes === 'function') return QMSAudit.hashBytes(bytes);
+    // Deterministic FNV-1a fallback (only used if the audit core is absent).
+    let h = 2166136261 >>> 0;
+    for (const b of bytes) { h ^= b; h = Math.imul(h, 16777619) >>> 0; }
+    return ('00000000' + h.toString(16)).slice(-8);
+  }
+
+  function measure(amps, p, seed) {
+    let norm = 0;
+    for (const a of amps) norm += a * a;
+    const u = (xs31(seed) >>> 0) / 4294967296;
+    let cum = 0;
+    let idx = amps.length - 1;
+    if (norm > 0) {
+      for (let i = 0; i < amps.length; i++) {
+        cum += (amps[i] * amps[i]) / norm;
+        if (u <= cum) { idx = i; break; }
+      }
+    }
+    return { idx, bits: (q) => (idx >> q) & 1 };
+  }
+
+  function tick(list, tickId, pass) {
+    if (!ready() || !list.length) return null;
+    const bp = Math.min(MAXQ, list.length);
+    if (!state.epoch || state.epoch.step >= EPOCH) {
+      state.epoch = { start: tickId, step: 0, angles: [] };
+    }
+    const stepBefore = state.epoch.step;
+    const angles = anglesFor(list.slice(0, bp), tickId, state.epoch.start, stepBefore);
+    const { p, amps, dt } = call(angles, bp, stepBefore === 0);
+    state.epoch.angles.push(angles.slice());
+    state.epoch.step = stepBefore + 1;
+    state.calls += 1;
+    state.totalMs += dt;
+
+    const seed = (0x9e3779b9 ^ (tickId * 0x9e3779b1) ^ (pass * 0x85ebca6b)) | 0;
+    const m = measure(amps, p, seed);
+    const bits = [];
+    const dispatch = [];
+    for (let q = 0; q < bp; q++) {
+      const bit = m.bits(q);
+      bits.push(bit);
+      if (bit) dispatch.push({ pid: list[q].pid, name: list[q].name, q, p: p[q] });
+    }
+    if (!dispatch.length) {
+      let best = 0;
+      for (let q = 1; q < bp; q++) if (p[q] > p[best]) best = q;
+      dispatch.push({ pid: list[best].pid, name: list[best].name, q: best, p: p[best] });
+      bits[best] = 1;
+    }
+    let hm = 0;
+    for (const pq of p) hm += binaryEntropy(pq);
+    const H = entropy(amps);
+    const total = p.reduce((a, b) => a + b, 0) || 1;
+    const cum = [];
+    let acc = 0;
+    for (const pq of p) { acc += pq / total; cum.push(acc); }
+    const corr = Math.max(0, hm - H);
+    const hash = hashAmps(amps);
+    const rec = {
+      bank: 'Q', tick: tickId, pass: pass || 0, bp, n: amps.length,
+      p, amps, angles: angles.slice(), bits, idx: m.idx, dispatch,
+      selected: dispatch.map((d) => d.name).join(' + '),
+      selectedPid: dispatch[0].pid, sel: m.idx,
+      ones: bits.reduce((a, b) => a + b, 0),
+      dt, H, Hm: hm, corr, hash,
+      epoch: { start: state.epoch.start, step: state.epoch.step,
+        angles: state.epoch.angles.map((a) => a.slice()) },
+      // legacy-panel compatibility fields (the dual-bank view may be open)
+      step: tickId, pc: 0, reg: 0, ctr: 0, ctl: 0, draw: 0,
+      thrs: p.map(() => 0), cum, qminsky: null,
+      calls: state.calls,
+    };
+    state.history.unshift(rec);
+    if (state.history.length > 12) state.history.pop();
+    state.last = rec;
+    return rec;
+  }
+
+  function tickAll(runnable, tickId) {
+    const passes = Math.max(1, Math.ceil(runnable.length / MAXQ));
+    const recs = [];
+    const selected = new Set();
+    const covered = new Set();
+    for (let pass = 0; pass < passes; pass++) {
+      const chunk = runnable.slice(pass * MAXQ, pass * MAXQ + MAXQ);
+      const rec = tick(chunk, tickId, pass);
+      if (!rec) continue;
+      recs.push(rec);
+      for (const d of rec.dispatch) selected.add(d.pid);
+      for (const x of chunk) covered.add(x.pid);
+    }
+    return {
+      tickId, passes, recs, passLists: [], mode: 'qmany',
+      selectedPids: Array.from(selected), coveredPids: Array.from(covered),
+      dispatches: recs.reduce((a, r) => a + r.dispatch.length, 0),
+    };
+  }
+
+  function pin() {
+    const rec = state.last;
+    if (!rec) return { error: 'no many-body tick yet' };
+    const A = global.QMSAudit;
+    if (!A) return { error: 'audit core not loaded' };
+    const meta = {
+      kind: 'qminsky.many', mode: 'many',
+      tick: rec.tick, pass: rec.pass, bp: rec.bp, n: rec.n,
+      epochStart: rec.epoch.start, step: rec.epoch.step,
+      angles: rec.epoch.angles.map((a) => a.slice()),
+      dispatch: rec.dispatch.map((d) => ({ pid: d.pid, name: d.name, q: d.q, p: +d.p.toFixed(6) })),
+      entropy: +rec.H.toFixed(6), correlation: +rec.corr.toFixed(6),
+      dt: +rec.dt.toFixed(3), stateHash: rec.hash,
+    };
+    const r = A.append('scheduler.tick', meta, [], [{ stream: 'state', sha256: rec.hash, bytes: rec.n * 4 }]);
+    if (!r.ok) return { error: r.error };
+    return { seq: r.receipt.seq, hash: rec.hash, rec };
+  }
+
+  function replay(meta) {
+    if (!state.module) return { error: 'many-body kernel not loaded' };
+    const angs = meta.angles || [];
+    if (!angs.length) return { error: 'receipt has no angle history' };
+    let inst;
+    try {
+      inst = new WebAssembly.Instance(state.module, imports());
+    } catch (e) {
+      return { error: 'replay instance failed' };
+    }
+    const mem = inst.exports.memory;
+    grow(mem);
+    const dv = new DataView(mem.buffer);
+    for (let s = 0; s < angs.length; s++) {
+      const a = angs[s];
+      const bp = a.length;
+      const n = 1 << bp;
+      dv.setInt32(AMPS, n, true);
+      dv.setInt32(OUT, bp, true);
+      dv.setInt32(ANG, bp, true);
+      for (let i = 0; i < bp; i++) dv.setInt32(ANG + 4 + 4 * i, a[i] | 0, true);
+      const rc = inst.exports.qminsky_qmany_evolve(AMPS, OUT, bp, bp, ANG, s === 0 ? 1 : 0, 1);
+      if (rc !== bp) return { error: 'replay step failed' };
+    }
+    const bp = angs[angs.length - 1].length;
+    const amps = new Float32Array(mem.buffer, AMPS + 4, 1 << bp).slice();
+    return { hash: hashAmps(amps), entropy: entropy(amps), amps };
+  }
+
+  function verify(seq) {
+    const A = global.QMSAudit;
+    if (!A) return { error: 'audit core not loaded' };
+    let entries = [];
+    try {
+      const data = JSON.parse(A.exportJson() || '{}');
+      entries = Array.isArray(data.entries) ? data.entries : [];
+    } catch (e) {
+      return { error: 'audit log unreadable' };
+    }
+    let entry = null;
+    for (const e of entries) {
+      if (e.action !== 'scheduler.tick') continue;
+      if (seq == null || e.seq === seq) entry = e;
+    }
+    if (!entry) return { error: seq == null ? 'no scheduler receipt' : `no receipt at seq ${seq}` };
+    const meta = entry.meta || {};
+    const rep = replay(meta);
+    if (rep.error) return { error: rep.error, seq: entry.seq };
+    const want = (entry.outputs && entry.outputs[0] && entry.outputs[0].sha256) || meta.stateHash;
+    return { ok: rep.hash === want, got: rep.hash, want, seq: entry.seq, meta };
+  }
+
+  function report() {
+    const rec = state.last;
+    if (!rec) return [{ text: 'many-body: no tick yet (engage with `qsim many on`)', cls: 'warn' }];
+    const bits = rec.bits.join('');
+    return [
+      { text: `many-body tick ${rec.tick} · bp ${rec.bp} (2^${rec.bp} = ${rec.n}) · ${rec.dt.toFixed(3)} ms`, cls: 'cyan' },
+      { text: `  epoch ${rec.epoch.start} · step ${rec.epoch.step}/${EPOCH} · H ${rec.H.toFixed(4)} bits · I ${rec.corr.toFixed(4)} bits`, cls: 'dim' },
+      { text: `  measured |${bits}> · dispatch ${rec.dispatch.map((d) => d.name).join(', ')}`, cls: 'ok' },
+      { text: `  state ${rec.hash.slice(0, 24)}… · calls ${state.calls} · ${state.totalMs.toFixed(1)} ms total`, cls: 'dim' },
+    ];
+  }
+
+  function field() {
+    const rec = state.last;
+    if (!rec) return [{ text: 'many-body: no tick yet', cls: 'warn' }];
+    let norm = 0;
+    for (const a of rec.amps) norm += a * a;
+    const top = Array.from(rec.amps, (a, i) => ({ i, p: (a * a) / (norm || 1) }))
+      .sort((x, y) => y.p - x.p).slice(0, 8);
+    const out = [{ text: `amplitude field · ${rec.n} basis states · H ${rec.H.toFixed(4)} · I ${rec.corr.toFixed(4)}`, cls: 'cyan' }];
+    for (const t of top) {
+      const bits = t.i.toString(2).padStart(rec.bp, '0');
+      out.push({ text: `  |${bits}>  p ${(t.p * 100).toFixed(3)}%  amp ${rec.amps[t.i].toFixed(4)}${t.i === rec.idx ? '  ← measured' : ''}`, cls: t.i === rec.idx ? 'ok' : 'out' });
+    }
+    out.push({ text: `  dispatch ${rec.dispatch.map((d) => `${d.name} (q${d.q})`).join(', ')} · hash ${rec.hash.slice(0, 16)}…`, cls: 'dim' });
+    return out;
+  }
+
+  function pinLines() {
+    const r = pin();
+    if (r.error) return [{ text: `qsim pin: ${r.error}`, cls: 'err' }];
+    return [
+      { text: `pinned scheduler tick to seq ${r.seq}`, cls: 'ok' },
+      { text: `  state ${r.hash}`, cls: 'dim' },
+      { text: '  verify with: qsim verify ' + r.seq, cls: 'dim' },
+    ];
+  }
+
+  function verifyLines(seq) {
+    const r = verify(seq);
+    if (r.error) return [{ text: `qsim verify: ${r.error}`, cls: 'err' }];
+    const m = r.meta || {};
+    return [
+      { text: `qsim verify ${r.seq}: ${r.ok ? 'MATCH' : 'MISMATCH'}`, cls: r.ok ? 'ok' : 'err' },
+      { text: `  receipt ${r.want}`, cls: 'dim' },
+      { text: `  replay  ${r.got}`, cls: 'dim' },
+      { text: `  tick ${m.tick} · bp ${m.bp} · step ${m.step} · I ${m.correlation} bits`, cls: 'dim' },
+    ];
+  }
+
+  // ---------------------------------------------------------------- panel
+  function makeApp() {
+    const app = {
+      label: 'Control Plane', icon: '◈', defaultWidth: 1040, defaultHeight: 680, baseMem: 6144,
+      mount(body, win) {
+        body.innerHTML = `<div class="qm-many">
+          <div class="qm-many-head">
+            <div><div class="qm-title">many-body control plane</div>
+            <div class="qm-sub">Ry(workload) + CNOT ring · 2^bp amplitudes · state carried ${EPOCH} ticks</div></div>
+            <div class="qm-many-actions">
+              <span class="pill-soft" data-mode>legacy</span>
+              <button class="qm-btn" data-engage>Engage</button>
+              <button class="qm-btn" data-legacy>Legacy</button>
+              <button class="qm-btn" data-pin>Pin receipt</button>
+              <button class="qm-btn" data-verify>Verify</button>
+            </div>
+          </div>
+          <div class="qm-many-body">
+            <canvas width="640" height="380" data-canvas></canvas>
+            <div class="qm-many-side">
+              <div class="qm-kv"><span>bp / states</span><b data-bp>—</b></div>
+              <div class="qm-kv"><span>entropy H</span><b data-h>—</b></div>
+              <div class="qm-kv"><span>correlation I</span><b data-i>—</b></div>
+              <div class="qm-kv"><span>epoch</span><b data-epoch>—</b></div>
+              <div class="qm-kv"><span>kernel</span><b data-dt>—</b></div>
+              <div class="qm-kv"><span>state</span><b data-hash>—</b></div>
+              <div class="qm-kv"><span>receipt</span><b data-seq>—</b></div>
+              <div class="qm-dispatch" data-dispatch></div>
+              <div class="qm-hint" data-note>Engage switches the scheduler to the many-body register.</div>
+            </div>
+          </div>
+        </div>`;
+        this.body = body;
+        this.canvas = body.querySelector('[data-canvas]');
+        this.ctx = this.canvas.getContext('2d');
+        this.modeEl = body.querySelector('[data-mode]');
+        this.q = (s) => body.querySelector(s);
+        this.seq = null;
+        this.note = (t, cls) => { const n = this.q('[data-note]'); if (n) { n.textContent = t; n.className = 'qm-hint ' + (cls || ''); } };
+        this.syncMode();
+        body.querySelector('[data-engage]').addEventListener('click', async () => {
+          const ok = await QMany.load();
+          if (!ok) { this.note('kernel unavailable (offline?)', 'err'); return; }
+          OS.schedMode = 'qmany';
+          this.syncMode();
+          this.note('many-body register engaged · ticks now measure + dispatch a set', 'ok');
+        });
+        body.querySelector('[data-legacy]').addEventListener('click', () => {
+          OS.schedMode = 'legacy';
+          this.syncMode();
+          this.note('legacy dual-bank marginals restored', '');
+        });
+        body.querySelector('[data-pin]').addEventListener('click', () => {
+          const r = QMany.pin();
+          if (r.error) { this.note('pin: ' + r.error, 'err'); return; }
+          this.seq = r.seq;
+          this.q('[data-seq]').textContent = '#' + r.seq;
+          this.note('pinned state ' + r.hash.slice(0, 16) + '… at seq ' + r.seq, 'ok');
+        });
+        body.querySelector('[data-verify]').addEventListener('click', () => {
+          const r = QMany.verify(this.seq);
+          if (r.error) { this.note('verify: ' + r.error, 'err'); return; }
+          this.q('[data-seq]').textContent = '#' + r.seq;
+          this.note('replay ' + (r.ok ? 'MATCH' : 'MISMATCH') + ' · ' + r.got.slice(0, 16) + '…', r.ok ? 'ok' : 'err');
+        });
+        this.timer = setInterval(() => { try { this.render(); } catch (e) { /* closing */ } }, 500);
+        this.render();
+      },
+      syncMode() {
+        const on = OS.schedMode === 'qmany';
+        if (this.modeEl) {
+          this.modeEl.textContent = on ? 'many-body' : 'legacy';
+          this.modeEl.className = 'pill-soft ' + (on ? 'ok' : 'warn');
+        }
+      },
+      destroy() {
+        if (this.timer) clearInterval(this.timer);
+        this.timer = 0;
+        if (OS.schedMode === 'qmany') OS.schedMode = 'legacy';
+      },
+      render() {
+        this.syncMode();
+        const rec = QMany.last();
+        const ctx = this.ctx;
+        const W = this.canvas.width;
+        const H = this.canvas.height;
+        ctx.fillStyle = '#040b0f';
+        ctx.fillRect(0, 0, W, H);
+        if (!rec) {
+          ctx.fillStyle = '#7f99a8';
+          ctx.font = '12px ui-monospace, monospace';
+          ctx.fillText('waiting for a many-body tick — press Engage', 16, 28);
+          return;
+        }
+        this.q('[data-bp]').textContent = `${rec.bp} / ${rec.n}`;
+        this.q('[data-h]').textContent = rec.H.toFixed(3) + ' bits';
+        this.q('[data-i]').textContent = rec.corr.toFixed(3) + ' bits';
+        this.q('[data-epoch]').textContent = `${rec.epoch.start} · ${rec.epoch.step}/${EPOCH}`;
+        this.q('[data-dt]').textContent = rec.dt.toFixed(3) + ' ms';
+        this.q('[data-hash]').textContent = rec.hash.slice(0, 12) + '…';
+        this.q('[data-dispatch]').innerHTML = rec.dispatch.map((d) =>
+          `<div class="qm-dchip"><span>${esc(d.name)}</span><b>q${d.q} · ${(d.p * 100).toFixed(1)}%</b></div>`).join('');
+        const n = rec.n;
+        const cols = Math.ceil(Math.sqrt(n));
+        const rows = Math.ceil(n / cols);
+        const cw = W / cols;
+        const ch = H / rows;
+        let max = 0;
+        for (const a of rec.amps) max = Math.max(max, Math.abs(a));
+        max = max || 1;
+        for (let i = 0; i < n; i++) {
+          const a = rec.amps[i];
+          const mag = Math.abs(a) / max;
+          const x = (i % cols) * cw;
+          const y = Math.floor(i / cols) * ch;
+          const alpha = 0.10 + 0.90 * mag;
+          ctx.fillStyle = a >= 0
+            ? `rgba(77,208,225,${alpha.toFixed(3)})`
+            : `rgba(255,184,107,${alpha.toFixed(3)})`;
+          ctx.fillRect(x + 0.5, y + 0.5, Math.max(1, cw - 1), Math.max(1, ch - 1));
+          if (i === rec.idx) {
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1, y + 1, Math.max(2, cw - 2), Math.max(2, ch - 2));
+          }
+        }
+        ctx.fillStyle = '#4dd0e1';
+        ctx.font = 'bold 13px ui-monospace, monospace';
+        ctx.fillText(`|ψ|² field · ${n} states · measured |${rec.bits.join('')}>`, 12, 22);
+        ctx.fillStyle = '#7f99a8';
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText(`H ${rec.H.toFixed(3)} bits · I ${rec.corr.toFixed(3)} bits · ${rec.dt.toFixed(3)} ms · ${rec.hash.slice(0, 16)}…`, 12, 40);
+      },
+    };
+    return app;
+  }
+
+  global.QMany = {
+    MAXQ, EPOCH, load, ready, tick, tickAll, pin, verify, report, field,
+    pinLines, verifyLines, makeApp,
+    last: () => state.last,
+    stats: () => ({ calls: state.calls, totalMs: state.totalMs, epoch: state.epoch, history: state.history.length }),
+  };
+})(window);
