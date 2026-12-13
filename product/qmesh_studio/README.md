@@ -364,7 +364,16 @@ is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
   kernel and refuses to dispatch if the hash disagrees. Verified across two
   browser tabs: identical tick hashes, a flipped broadcast angle logged as
   `ok:false` (MISMATCH) and refused, and leader close → follower promotes at
-  the same epoch step (48→56 ticks, step 6) with receipts still matching.
+  the same epoch step (48→56 ticks, step 6) with receipts still matching. Snapshot / time travel: `qsim snap [path]` writes
+  `/var/qmany/snap-<tick>.json` (base64 float32 amplitudes, epoch angle
+  history, policy weights, SHA-256) and keeps the latest in localStorage;
+  `qsim restore [path|last]` rehydrates the kernel, refuses a payload whose
+  hash disagrees (a one-character amplitude edit is rejected), and resumes at
+  the saved epoch step; `qsim fork [path] [delta]` restores and shifts the
+  priority weight so the same state decides differently. Verified across a
+  page reload: restore reproduced `bdcb6045…` at step 1, the next live tick
+  advanced to step 2 with a new hash, repeated forks were byte-identical
+  (`28fcd2eb…`) and differed from the control branch (`d1f50522…`).
 
 - Shell toolset (pipelines + SVL hashing): the terminal now parses unquoted
   `|` pipelines (quote-aware) and resolves `>`/`>>` against the cwd; stderr

@@ -2478,7 +2478,7 @@ const HELP = {
   python: 'run Python 3.13 in the browser (Pyodide): python -c "<code>" | python <file.py>',
   pip: 'install/list/uninstall PyPI packages in the browser Python (pip/micropip)',
   hybrid: 'train/sample the tiny GPT with a quantum or classical embedding: hybrid train [file] [steps] [dModel] [layers] [quantum|quantum-train|classical] | hybrid compare | hybrid sample [prompt] [n] | hybrid help',
-  qsim: 'scheduler: qsim | qsim many on|off | qsim field | qsim pin | qsim verify [seq] | qsim multi on|off (legacy 2-bank)',
+  qsim: 'scheduler: qsim | qsim many on|off | qsim field | qsim pin | qsim verify [seq] | qsim snap [path] | qsim restore [path|last] | qsim fork [path|last] [delta] | qsim multi on|off',
   qmany: 'open the many-body control plane: entropy field, dispatch, receipts',
   top: 'process table and the last scheduler decisions',
   ps: 'process table',
@@ -2995,7 +2995,7 @@ Object.assign(OS.commands, {
   nmap: (tokens, sh) => nmapCommand(tokens, sh),
   qsim: (tokens, sh) => {
     const sub = (tokens[1] || '').toLowerCase();
-    if (sub === 'many' || sub === 'field' || sub === 'pin' || sub === 'verify') {
+    if (sub === 'many' || sub === 'field' || sub === 'pin' || sub === 'verify' || sub === 'snap' || sub === 'restore' || sub === 'fork') {
       if (!window.QMany) return [L('qsim many: qm_many.js failed to load', 'err')];
       if (!QMany.ready()) return [L('qsim many: kernel not loaded (check qminsky_qmany.wasm)', 'err')];
       if (sub === 'many') {
@@ -3006,6 +3006,26 @@ Object.assign(OS.commands, {
         if (!rec) return [L(`qsim many: ${OS.schedMode}`, 'ok'), L('no runnable processes', 'warn')];
         if (OS.schedMode === 'qmany') return [L('many-body register engaged', 'ok'), ...QMany.report()];
         return [L('legacy dual-bank scheduler restored', 'ok'), ...qsimMultiReport()];
+      }
+      if (sub === 'snap') {
+        const r = QMany.snapshotTo(tokens[2]);
+        if (r.error) return [L('qsim snap: ' + r.error, 'err')];
+        return [L('snapshot ' + r.path, 'ok'),
+          L(`  state ${r.hash}`, 'dim'),
+          L(`  tick ${r.tick} · epoch step ${r.step}/${QMany.EPOCH} · restore with: qsim restore ${r.path}`, 'dim')];
+      }
+      if (sub === 'restore') {
+        const r = QMany.restoreFrom(tokens[2] || 'last');
+        if (r.error) return [L('qsim restore: ' + r.error, 'err')];
+        return [L(`restored · state ${r.hash}`, 'ok'),
+          L(`  tick ${r.tick} · bp ${r.bp} · epoch step ${r.step}/${QMany.EPOCH} · next tick continues here`, 'dim')];
+      }
+      if (sub === 'fork') {
+        const r = QMany.forkFrom(tokens[2] || 'last', tokens[3] ? parseFloat(tokens[3]) : 0.15);
+        if (r.error) return [L('qsim fork: ' + r.error, 'err')];
+        return [L(`forked · state ${r.hash}`, 'ok'),
+          L(`  policy prio ${r.policy.prio.toFixed(2)} · mem ${r.policy.mem.toFixed(2)} · wait ${r.policy.wait.toFixed(2)}`, 'dim'),
+          L('  next tick measures a different branch; qsim pin to receipt it', 'dim')];
       }
       if (!QMany.last()) schedulerTick(++OS.tickId, true);
       if (sub === 'field') return QMany.field();

@@ -20,6 +20,8 @@
   const PAGES = 192;
   const MAXQ = 12;
   const EPOCH = 8;
+  // policy weights — a fork changes these so the same state decides differently
+  const policy = { prio: 1, mem: 1, wait: 1 };
 
   const state = {
     module: null, ex: null, mem: null, calls: 0, totalMs: 0,
@@ -87,8 +89,9 @@
       const mem = Math.min(1, Math.max(0, (Number(p.mem) || 0) / 8192));
       const last = p.lastTick == null ? tickId : p.lastTick;
       const wait = Math.min(1, Math.max(0, (tickId - last) / 16));
-      const phase = (p.pid * 0.6180339887498949 + prio * 0.37 + mem * 0.29 +
-        wait * 0.17 + step * 0.021 + ((p.pid % 7) * 0.013)) % 1;
+      const phase = (p.pid * 0.6180339887498949 + prio * 0.37 * policy.prio +
+        mem * 0.29 * policy.mem + wait * 0.17 * policy.wait + step * 0.021 +
+        ((p.pid % 7) * 0.013)) % 1;
       return Math.floor(phase * 131072) % 131072;
     });
   }
@@ -353,6 +356,150 @@
   }
 
 
+
+  // ---------------------------------------------------------- snapshots
+  // A snapshot is the state itself (amplitudes + epoch angle history),
+  // hashed.  Restore rehydrates the kernel and refuses a payload whose
+  // hash doesn't match, so a truncated or edited file never reaches the
+  // statevector.  Fork restores and then changes the policy weights, so
+  // the same state makes a different decision on the next tick.
+  const SNAP_KEY = 'qminsky_qmany_snap_v1';
+
+  function bytesOf(amps) {
+    return new Uint8Array(amps.buffer, amps.byteOffset, amps.byteLength).slice();
+  }
+
+  function b64enc(bytes) {
+    let s = '';
+    const CH = 0x8000;
+    for (let i = 0; i < bytes.length; i += CH) {
+      s += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+    }
+    return btoa(s);
+  }
+
+  function b64dec(str) {
+    const bin = atob(str);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function hashBytes(b) {
+    if (global.QMSAudit && QMSAudit.hashBytes) return QMSAudit.hashBytes(b);
+    const copy = new Float32Array(b.length / 4);
+    new Uint8Array(copy.buffer).set(b);
+    return hashAmps(copy);
+  }
+
+  function snapshot() {
+    const rec = state.last;
+    if (!rec || !state.epoch) return { error: 'no many-body state to snapshot (tick first)' };
+    const bytes = bytesOf(rec.amps);
+    return {
+      format: 'qminsky.qmany.snap.v1', ts: Date.now(),
+      tick: rec.tick, bp: rec.bp, n: rec.n, hash: hashBytes(bytes),
+      epoch: { start: rec.epoch.start, step: rec.epoch.step,
+        angles: rec.epoch.angles.map((a) => a.slice()) },
+      policy: { prio: policy.prio, mem: policy.mem, wait: policy.wait },
+      bits: rec.bits, idx: rec.idx, ones: rec.ones, H: rec.H, corr: rec.corr,
+      dispatch: (rec.dispatch || []).map((d) => ({ pid: d.pid, name: d.name, q: d.q, p: d.p })),
+      amps: b64enc(bytes),
+    };
+  }
+
+  function restore(src) {
+    let obj = src;
+    if (typeof src === 'string') {
+      try { obj = JSON.parse(src); } catch (e) { return { error: 'snapshot is not valid JSON' }; }
+    }
+    if (!obj || obj.format !== 'qminsky.qmany.snap.v1') return { error: 'not a qmany snapshot' };
+    const bp = obj.bp | 0;
+    const n = 1 << bp;
+    if (!(bp >= 1 && bp <= MAXQ)) return { error: 'snapshot bp out of range' };
+    if (obj.n !== n) return { error: 'snapshot state size mismatch' };
+    let bytes;
+    try { bytes = b64dec(obj.amps || ''); } catch (e) { return { error: 'snapshot payload is corrupt' }; }
+    if (bytes.length !== n * 4) return { error: 'snapshot amplitude length mismatch' };
+    const hash = hashBytes(bytes);
+    if (obj.hash && hash !== obj.hash) return { error: 'snapshot hash mismatch (tampered or truncated)' };
+    if (!ready()) return { error: 'many-body kernel not loaded' };
+    const angles = (obj.epoch && obj.epoch.angles) || [];
+    if (angles.length > EPOCH) return { error: 'snapshot epoch too long' };
+    if (!angles.every((a) => Array.isArray(a) && a.length === bp)) return { error: 'snapshot angles do not match bp' };
+    grow(state.mem);
+    new Uint8Array(state.mem.buffer, AMPS + 4, n * 4).set(bytes);
+    const amps = new Float32Array(bytes.buffer.slice(0), 0, n);
+    const p = new Float32Array(bp);
+    for (let i = 0; i < n; i++) {
+      const q2 = amps[i] * amps[i];
+      for (let q = 0; q < bp; q++) if ((i >> q) & 1) p[q] += q2;
+    }
+    const epoch = { start: (obj.epoch.start | 0), step: angles.length,
+      angles: angles.map((a) => a.slice()) };
+    state.epoch = epoch;
+    let acc = 0;
+    const total = p.reduce((a, b) => a + b, 0) || 1;
+    const cum = Array.from(p, (q) => (acc += q / total));
+    const rec = {
+      tick: obj.tick | 0, pass: 0, bp, n, p, amps,
+      angles: angles.length ? angles[angles.length - 1].slice() : [],
+      bits: obj.bits || [], idx: obj.idx | 0,
+      dispatch: obj.dispatch || [], selected: (obj.dispatch || []).map((d) => d.name).join(' + '),
+      selectedPid: obj.dispatch && obj.dispatch.length ? obj.dispatch[0].pid : null,
+      sel: obj.idx | 0, ones: obj.ones || 0, H: obj.H || entropy(amps), Hm: 0,
+      corr: obj.corr || 0, dt: 0, hash, epoch, step: obj.tick | 0,
+      pc: 0, reg: 0, ctr: 0, ctl: 0, draw: 0, thrs: Array.from(p, () => 0),
+      cum, qminsky: null, calls: state.calls,
+    };
+    state.last = rec;
+    state.history.unshift(rec);
+    if (state.history.length > 12) state.history.pop();
+    if (obj.policy) {
+      policy.prio = Number.isFinite(obj.policy.prio) ? obj.policy.prio : 1;
+      policy.mem = Number.isFinite(obj.policy.mem) ? obj.policy.mem : 1;
+      policy.wait = Number.isFinite(obj.policy.wait) ? obj.policy.wait : 1;
+    }
+    return { ok: true, hash, tick: rec.tick, step: epoch.step, bp };
+  }
+
+  function snapshotTo(path) {
+    const s = snapshot();
+    if (s.error) return s;
+    const json = JSON.stringify(s);
+    try { localStorage.setItem(SNAP_KEY, json); } catch (e) { /* quota */ }
+    const p = path || `/var/qmany/snap-${s.tick}.json`;
+    try {
+      if (global.writeFile) global.writeFile(p, json);
+      else return { error: 'filesystem writer unavailable' };
+    } catch (e) {
+      return { error: 'snapshot write failed: ' + e.message };
+    }
+    return { path: p, hash: s.hash, tick: s.tick, step: s.epoch.step };
+  }
+
+  function restoreFrom(path) {
+    let txt = null;
+    if (!path || path === 'last') {
+      try { txt = localStorage.getItem(SNAP_KEY); } catch (e) { /* no storage */ }
+    } else {
+      const f = ((typeof OS !== 'undefined') && OS.fs && OS.fs.files && OS.fs.files[path]);
+      if (f) txt = typeof f === 'string' ? f : f.content;
+      if (!txt) return { error: 'no snapshot at ' + path };
+    }
+    if (!txt) return { error: 'no snapshot stored (run qsim snap)' };
+    return restore(txt);
+  }
+
+  function forkFrom(path, delta) {
+    const r = restoreFrom(path || 'last');
+    if (r.error) return r;
+    const d = Number.isFinite(Number(delta)) ? Number(delta) : 0.15;
+    policy.prio = Math.max(0, Math.min(2, policy.prio + d));
+    return { ok: true, hash: r.hash, step: r.step, tick: r.tick,
+      policy: { prio: policy.prio, mem: policy.mem, wait: policy.wait } };
+  }
+
   // ------------------------------------------------------------- shared
   // One leader tab owns the register; every other window replays the tick
   // from its angle history and checks the hash before it dispatches.  The
@@ -561,6 +708,8 @@
               <button class="qm-btn" data-legacy>Legacy</button>
               <button class="qm-btn" data-pin>Pin receipt</button>
               <button class="qm-btn" data-verify>Verify</button>
+              <button class="qm-btn" data-snap>Snapshot</button>
+              <button class="qm-btn" data-fork>Fork</button>
             </div>
           </div>
           <div class="qm-many-body">
@@ -574,6 +723,7 @@
               <div class="qm-kv"><span>state</span><b data-hash>—</b></div>
               <div class="qm-kv"><span>receipt</span><b data-seq>—</b></div>
               <div class="qm-kv"><span>share</span><b data-share-state>solo</b></div>
+              <div class="qm-kv"><span>snapshot</span><b data-snap-state>—</b></div>
               <div class="qm-dispatch" data-dispatch></div>
               <div class="qm-hint" data-note>Engage switches the scheduler to the many-body register.</div>
             </div>
@@ -613,6 +763,17 @@
           this.note('replay ' + (r.ok ? 'MATCH' : 'MISMATCH') + ' · ' + r.got.slice(0, 16) + '…', r.ok ? 'ok' : 'err');
         });
         this.timer = setInterval(() => { try { this.render(); } catch (e) { /* closing */ } }, 500);
+        body.querySelector('[data-snap]').addEventListener('click', () => {
+          const r = QMany.snapshotTo();
+          if (r.error) { this.note('snapshot: ' + r.error, 'err'); return; }
+          this.q('[data-snap-state]').textContent = r.hash.slice(0, 12) + '… @' + r.step;
+          this.note('snapshot ' + r.path + ' · ' + r.hash.slice(0, 16) + '…', 'ok');
+        });
+        body.querySelector('[data-fork]').addEventListener('click', () => {
+          const r = QMany.forkFrom('last', 0.15);
+          if (r.error) { this.note('fork: ' + r.error, 'err'); return; }
+          this.note('forked from snapshot · policy prio ' + r.policy.prio.toFixed(2) + ' · next tick diverges', 'ok');
+        });
         body.querySelector('[data-share]').addEventListener('click', async () => {
           const was = QMany.shareState().on;
           const role = await QMany.share(!was);
@@ -707,6 +868,8 @@
     MAXQ, EPOCH, load, ready, tick, tickAll, pin, verify, report, field,
     pinLines, verifyLines, makeApp,
     share: shareOn, sharedTick, shareState,
+    snapshot, restore, snapshotTo, restoreFrom, forkFrom,
+    policy: () => ({ prio: policy.prio, mem: policy.mem, wait: policy.wait }),
     tamperNext: () => { share.tamperNext = true; },
     last: () => state.last,
     stats: () => ({ calls: state.calls, totalMs: state.totalMs, epoch: state.epoch, history: state.history.length }),
