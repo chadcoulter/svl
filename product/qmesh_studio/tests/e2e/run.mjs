@@ -1,0 +1,663 @@
+#!/usr/bin/env node
+/*
+ * QMinSky OS end-to-end acceptance suite.
+ *
+ * Boots a real Chromium against a local static server, drives the desktop
+ * apps through their UI, and asserts the numbers the apps claim. Exits
+ * non-zero on the first failed assertion (after reporting all of them).
+ *
+ * Usage:
+ *   node tests/e2e/run.mjs                 # smoke suite
+ *   node tests/e2e/run.mjs --with-qnn      # also train the QNN to completion
+ *   CHROME_BIN=/path/to/chrome node tests/e2e/run.mjs
+ *
+ * No npm dependencies: uses Node 22's global fetch + WebSocket.
+ */
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
+import { createHash } from 'node:crypto';
+import { readFile, mkdtemp, rm, writeFile, mkdir, readdir } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const PRODUCT = path.resolve(HERE, '..', '..');
+const SITE = path.join(PRODUCT, 'site');
+const WITH_QNN = process.argv.includes('--with-qnn');
+
+if (typeof WebSocket === 'undefined') {
+  console.error('Node 22+ required: this suite uses the built-in WebSocket client.');
+  process.exit(2);
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+};
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_BIN,
+    '/home/sudosudo/.hermes/tools/chromium-1248/chrome-linux64/chrome',
+    '/usr/bin/chromium-browser',
+    '/usr/bin/chromium',
+    '/usr/bin/google-chrome',
+  ].filter(Boolean);
+  for (const c of candidates) if (existsSync(c)) return c;
+  for (const name of ['chromium-browser', 'chromium', 'google-chrome', 'chrome']) {
+    const which = spawnSync('which', [name], { encoding: 'utf8' });
+    if (which.status === 0) return which.stdout.trim();
+  }
+  throw new Error('no Chromium/Chrome binary found; set CHROME_BIN');
+}
+
+function startStaticServer() {
+  const server = createServer(async (req, res) => {
+    try {
+      let rel = decodeURIComponent((req.url || '/').split('?')[0]);
+      if (rel === '/' || rel === '') rel = '/qminsky_os.html';
+      const abs = path.resolve(SITE, '.' + rel);
+      if (!abs.startsWith(SITE + path.sep)) { res.writeHead(403); res.end('forbidden'); return; }
+      const body = await readFile(abs);
+      res.writeHead(200, { 'content-type': MIME[path.extname(abs)] || 'application/octet-stream', 'cache-control': 'no-store' });
+      res.end(body);
+    } catch (e) {
+      res.writeHead(404); res.end('not found');
+    }
+  });
+  return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve(server)));
+}
+
+class CDP {
+  constructor(ws) {
+    this.ws = ws;
+    this.seq = 0;
+    this.pending = new Map();
+    this.events = [];
+    this.errors = [];
+    ws.onmessage = (ev) => {
+      const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString());
+      if (msg.id && this.pending.has(msg.id)) {
+        const p = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.method + ': ' + msg.error.message));
+        else p.resolve(msg.result);
+        return;
+      }
+      this.events.push(msg);
+      if (msg.method === 'Runtime.exceptionThrown') {
+        const d = msg.params?.exceptionDetails;
+        this.errors.push(d?.exception?.description || d?.text || 'exception');
+      } else if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
+        this.errors.push(msg.params.entry.text);
+      }
+    };
+  }
+  send(method, params = {}, timeoutMs = 30000) {
+    const id = ++this.seq;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP timeout: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject: (e) => { clearTimeout(timer); reject(e); },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
+    });
+  }
+  async evaluate(expression, awaitPromise = true) {
+    const r = await this.send('Runtime.evaluate', {
+      expression, returnByValue: true, awaitPromise, userGesture: true,
+    });
+    if (r.exceptionDetails) {
+      const d = r.exceptionDetails;
+      throw new Error('JS: ' + (d.exception?.description || d.text));
+    }
+    return r.result?.value;
+  }
+}
+
+async function openPage(port) {
+  const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+  let target = list.find((t) => t.type === 'page');
+  if (!target) {
+    await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: 'PUT' });
+    const again = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
+    target = again.find((t) => t.type === 'page');
+  }
+  if (!target) throw new Error('no page target');
+  const ws = new WebSocket(target.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error('ws connect failed')); });
+  return new CDP(ws);
+}
+
+async function waitFor(cdp, expr, timeoutMs = 20000, label = expr) {
+  const t0 = Date.now();
+  for (;;) {
+    let v;
+    try { v = await cdp.evaluate(expr); } catch { v = false; }
+    if (v) return v;
+    if (Date.now() - t0 > timeoutMs) throw new Error('timeout waiting for: ' + label);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+}
+
+/* Injected into every document (survives reloads). */
+const BOOT_HOOK = `
+window.__errs = [];
+window.addEventListener('error', (e) => __errs.push('error: ' + (e.message || e.type) + (e.error && e.error.stack ? ' @ ' + String(e.error.stack).split('\n')[1] : '')));
+window.addEventListener('unhandledrejection', (e) => __errs.push('rejection: ' + (e.reason && e.reason.message || e.reason)));
+(() => { const oe = console.error.bind(console); console.error = (...a) => { __errs.push('console.error: ' + a.map(String).join(' ')); oe(...a); }; })();
+`;
+
+const UI_HELPERS = `
+window.__e2e = {
+  closeAll() {
+    for (let i = 0; i < 40; i++) {
+      const ws = Array.from(document.querySelectorAll('.window'));
+      if (!ws.length) break;
+      const w = ws[ws.length - 1];
+      const x = Array.from(w.querySelectorAll('button')).find((b) => b.textContent.trim() === '\\u00d7');
+      if (!x) break;
+      x.click();
+    }
+    return document.querySelectorAll('.window').length;
+  },
+  open(app, label) {
+    this.label = label || '';
+    const el = document.querySelector('.desktop-icon[data-app="' + app + '"]');
+    if (!el) return 'no-icon';
+    el.click();
+    return true;
+  },
+  win() {
+    const ws = Array.from(document.querySelectorAll('.window'));
+    if (this.label) {
+      for (let i = ws.length - 1; i >= 0; i--) {
+        const t = (ws[i].querySelector('.win-title') || {}).innerText || '';
+        if (t.includes(this.label)) return ws[i];
+      }
+    }
+    return ws[ws.length - 1] || null;
+  },
+  click(label, occ = 1, exact = true) {
+    const w = this.win();
+    if (!w) return 'no-win';
+    const hits = Array.from(w.querySelectorAll('button')).filter((b) => {
+      const t = (b.innerText || '').trim();
+      return exact ? t === label : t.includes(label);
+    });
+    const b = hits[occ - 1];
+    if (!b) return 'missing:' + label;
+    b.click();
+    return 'ok';
+  },
+  set(sel, val) {
+    const w = this.win();
+    const el = w && w.querySelector(sel);
+    if (!el) return 'no-el:' + sel;
+    el.value = val;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return 'ok';
+  },
+  text() { const w = this.win(); return w ? w.innerText : ''; },
+  has(s) { return this.text().includes(s); },
+  match(re) { const m = this.text().match(new RegExp(re)); return m ? m[0] : null; },
+  winCount() { return document.querySelectorAll('.window').length; },
+  audit() { try { return window.QMSAudit ? QMSAudit.verify(undefined, false) : null; } catch (e) { return String(e); } },
+};
+`;
+
+const results = [];
+async function scenario(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    results.push({ name, ok: true, ms: Date.now() - t0 });
+    console.log(`PASS ${name} (${Date.now() - t0} ms)`);
+  } catch (e) {
+    results.push({ name, ok: false, ms: Date.now() - t0, error: e.message });
+    console.log(`FAIL ${name}: ${e.message}`);
+  }
+}
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+async function main() {
+  const chrome = findChrome();
+  const server = await startStaticServer();
+  const sitePort = server.address().port;
+  const base = `http://127.0.0.1:${sitePort}`;
+  const profile = await mkdtemp(path.join(tmpdir(), 'qms-e2e-'));
+  const chromeLog = path.join(profile, 'chrome.log');
+
+  const proc = spawn(chrome, [
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    '--no-first-run', '--no-default-browser-check',
+    '--disable-background-timer-throttling', '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows',
+    '--remote-debugging-port=0', `--user-data-dir=${profile}`,
+    'about:blank',
+  ], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let stderr = '';
+  proc.stderr.on('data', (d) => { stderr += d.toString(); });
+  proc.on('exit', (code) => { if (code !== 0 && code !== null) stderr += `\nchrome exited ${code}`; });
+
+  const cleanup = async () => {
+    try { proc.kill('SIGKILL'); } catch {}
+    server.close();
+    await rm(profile, { recursive: true, force: true }).catch(() => {});
+  };
+
+  try {
+    const portFile = path.join(profile, 'DevToolsActivePort');
+    const port = await (async () => {
+      const t0 = Date.now();
+      for (;;) {
+        if (existsSync(portFile)) {
+          const txt = (await readFile(portFile, 'utf8')).trim().split('\n');
+          if (txt[0]) return Number(txt[0]);
+        }
+        if (Date.now() - t0 > 20000) throw new Error('chrome did not open DevTools in 20s\n' + stderr);
+        await new Promise((r) => setTimeout(r, 100));
+      }
+    })();
+
+    const cdp = await openPage(port);
+    await cdp.send('Page.enable');
+    await cdp.send('Runtime.enable');
+    await cdp.send('Log.enable');
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source: BOOT_HOOK });
+    await cdp.send('Page.navigate', { url: `${base}/qminsky_os.html` });
+    await waitFor(cdp, `document.readyState === 'complete' && document.querySelectorAll('.desktop-icon').length > 0`, 30000, 'desktop boot');
+    await cdp.evaluate(UI_HELPERS);
+
+    const reloadHelpers = async () => { await cdp.evaluate(UI_HELPERS); };
+    const APP_LABEL = {
+      seed: 'Seed', circuits: 'Circuit Studio', 'vault-cluster': 'Vault Cluster',
+      qkd: 'QKD Chat', scheduler: 'Scheduler Lab', cluster: 'Cluster',
+      selfheal: 'Self-Healing Console', sysinfo: 'Tasks', qminsky: 'QMinSky', qnn: 'QNN Lab', audit: 'Audit Ledger',
+    };
+    const closeAllWindows = async () => {
+      let left = -1;
+      for (let i = 0; i < 30; i++) {
+        await cdp.evaluate('__e2e.closeAll()');
+        left = await cdp.evaluate(`document.querySelectorAll('.window').length`);
+        if (left === 0) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      if (left !== 0) {
+        const titles = await cdp.evaluate(`Array.from(document.querySelectorAll('.window')).map(w => (w.innerText || '').slice(0, 24))`);
+        throw new Error('windows did not close: ' + JSON.stringify(titles));
+      }
+    };
+    const openApp = async (labelOrApp) => {
+      const app = labelOrApp;
+      const label = APP_LABEL[app] || '';
+      await closeAllWindows();
+      const r = await cdp.evaluate(`__e2e.open(${JSON.stringify(app)}, ${JSON.stringify(label)})`);
+      assert(r === true, 'could not open app ' + app);
+      await waitFor(cdp, label
+        ? `Array.from(document.querySelectorAll('.window')).some(w => ((w.querySelector('.win-title') || {}).innerText || '').includes(${JSON.stringify(label)}))`
+        : `document.querySelectorAll('.window').length > 0`,
+      10000, 'window for ' + app);
+    };
+    const click = async (label, occ = 1, exact = true) => {
+      const r = await cdp.evaluate(`__e2e.click(${JSON.stringify(label)}, ${occ}, ${exact})`);
+      assert(r === 'ok', `click "${label}" -> ${r}`);
+    };
+    const set = async (sel, val) => {
+      const r = await cdp.evaluate(`__e2e.set(${JSON.stringify(sel)}, ${JSON.stringify(val)})`);
+      assert(r === 'ok', `set ${sel} -> ${r}`);
+    };
+    const text = () => cdp.evaluate('__e2e.text()');
+    const waitText = async (s, ms = 20000) => {
+      try {
+        return await waitFor(cdp, `__e2e.text().includes(${JSON.stringify(s)})`, ms, `text ${JSON.stringify(s)}`);
+      } catch (e) {
+        const t = await text();
+        throw new Error(e.message + ' | tail: ' + t.slice(-400).replace(/\n/g, ' | '));
+      }
+    };
+
+    await scenario('boot renders 24 app icons', async () => {
+      const n = await cdp.evaluate(`document.querySelectorAll('.desktop-icon').length`);
+      assert(n === 24, 'icon count ' + n);
+      const chip = await cdp.evaluate(`(() => {
+        const el = document.getElementById('whoamiChip');
+        return el ? { present: true, hidden: el.hidden, text: el.textContent } : { present: false };
+      })()`);
+      assert(chip.present && chip.hidden === true, 'identity chip should stay hidden without /whoami: ' + JSON.stringify(chip));
+      const errs = await cdp.evaluate('window.__errs || []');
+      assert(errs.length === 0, 'boot errors: ' + JSON.stringify(errs));
+    });
+
+    await scenario('seed derives SHA-256 branches', async () => {
+      await openApp('seed');
+      await waitText('4 branches ·', 15000); // initial mount derive must finish first
+      const input = '42|alice,bob|carol,dave';
+      await set('[data-seed-input]', input);
+      await click('Derive');
+      try {
+        await waitText('4 branches · 23 input byte(s)', 10000);
+      } catch (e) {
+        await set('[data-seed-input]', input);
+        await click('Derive');
+        await waitText('4 branches · 23 input byte(s)', 8000);
+      }
+      const t = await text();
+      const digest = createHash('sha256').update(input).digest();
+      const expect = [];
+      for (let b = 0; b < 4; b++) {
+        const [b0, b1, b2, b3] = digest.subarray(b * 4, b * 4 + 4);
+        expect.push({
+          intensity: (b0 % 1000) / 1000, bit: b1 & 1,
+          ta: Math.floor((b2 * 360) / 256), tb: Math.floor((b3 * 360) / 256),
+        });
+      }
+      for (let b = 0; b < 4; b++) {
+        const e = expect[b];
+        const row = new RegExp(
+          `branch ${b + 1}\\s*\\|?\\s*intensity ${e.intensity.toFixed(3)}[\\s\\S]{0,40}?bit ${e.bit}[\\s\\S]{0,40}?θA ${e.ta}°[\\s\\S]{0,20}?θB ${e.tb}°`
+        );
+        assert(row.test(t.replace(/\n/g, ' | ')), `branch ${b + 1} mismatch (want ${JSON.stringify(e)})`);
+      }
+    });
+
+    await scenario('circuit Bell preset gives 0.5/0.5 on 00 and 11', async () => {
+      await openApp('circuits');
+      await click('Bell');
+      await click('Run');
+      await waitText('RUN COMPLETE');
+      const t = await text();
+      assert(/"bits": "00",\s*"prob": 0\.49/.test(t) || /00\s*\|?\s*50\.0%/.test(t), 'no 00 at 50%');
+      assert(/"bits": "11",\s*"prob": 0\.49/.test(t) || /11\s*\|?\s*50\.0%/.test(t), 'no 11 at 50%');
+      assert(/"seq": \d+/.test(t), 'no receipt seq');
+    });
+
+    await scenario('circuit Grover-4 finds target in 3 iterations at 96.1%', async () => {
+      await openApp('circuits');
+      await click('Grover 4');
+      await click('Run');
+      await waitText('RUN COMPLETE');
+      const t = await text();
+      assert(/Grover\s*3\s*iter/i.test(t), 'iteration count wrong');
+      assert(/"iterations": 3/.test(t), 'receipt iterations wrong');
+      assert(/"target": "0101"/.test(t), 'target wrong');
+      assert(/"targetProb": 0\.96/.test(t), 'targetProb not ~0.961');
+      assert(/target 0101\s*\|?\s*\d+\/1024/.test(t), 'target hit line missing');
+    });
+
+    await scenario('vault-cluster migrates legacy localStorage once', async () => {
+      await cdp.evaluate(`(() => {
+        localStorage.setItem('qms_vc_nodes_v1', JSON.stringify({ 1: { alive: true }, 2: { alive: true }, 3: { alive: true }, 4: { alive: false } }));
+        localStorage.setItem('qms_vc_files_v1', '{}');
+        localStorage.setItem('qms_vc_v1_legacyfile_1', JSON.stringify({ fileShardB64: 'AAAA', keyShardB64: 'AAAA', ts: 1 }));
+        return true;
+      })()`);
+      await openApp('vault-cluster');
+      await waitFor(cdp, `__e2e.text().includes('3/4 online')`, 15000, 'migrated node state');
+      const t = await text();
+      assert(/Migrated legacy localStorage/.test(t), 'migration log line missing');
+      await click('Reset cluster');
+      await waitText('Cluster reset');
+    });
+
+    await scenario('vault-cluster survives 2 node kills and rejects old key', async () => {
+      await openApp('vault-cluster');
+      const payload = 'e2e payload · production pilot';
+      await set('input[placeholder="evidence.txt"]', 'evidence.txt');
+      await set('textarea', payload);
+      await click('Write to cluster');
+      await waitText('Written to 4 nodes');
+      const meta = await cdp.evaluate(`(async () => {
+        const files = await window.QMSVaultStore.getKV('files', {});
+        const ids = Object.keys(files);
+        const shards = ids.length ? (await window.QMSVaultStore.shardsFor(ids[0])).length : 0;
+        return { ids, meta: files[ids[0]] || {}, shards };
+      })()`);
+      assert(meta.shards === 4, 'expected 4 shard records, got ' + meta.shards);
+      assert(!('keyB64' in meta.meta) && !('ctB64' in meta.meta), 'metadata still stores key/ciphertext: ' + JSON.stringify(Object.keys(meta.meta)));
+      assert(/50 B ciphertext|44 B ciphertext|4[0-9] B ciphertext/.test(await text()), 'no ciphertext size');
+      await click('Kill', 2);
+      await click('Kill', 3);
+      await waitFor(cdp, `__e2e.text().includes('2/4 online')`, 10000, 'two nodes dead');
+      await click('Read current', 1);
+      await waitText('Read OK from 2 shard');
+      const t = await text();
+      assert(t.includes(payload), 'plaintext preview did not match');
+      await click('Rotate key');
+      await waitText('old ciphertext rejected');
+      await waitText('new readback matches');
+    });
+
+    await scenario('vault-cluster persists shards and node state across reload', async () => {
+      await closeAllWindows(); // empty workspace snapshot: no restore race
+      const origin = await cdp.evaluate('performance.timeOrigin');
+      await cdp.send('Page.reload', { ignoreCache: true });
+      await waitFor(cdp, `performance.timeOrigin !== ${origin} && document.readyState === 'complete' && document.querySelectorAll('.desktop-icon').length > 0`, 30000, 'reload boot');
+      await cdp.evaluate(UI_HELPERS);
+      try { await openApp('vault-cluster'); } catch (e) {
+        const dbg = await cdp.evaluate(`({icons: document.querySelectorAll('.desktop-icon').length, wins: Array.from(document.querySelectorAll('.window')).map(w => (w.innerText || '').slice(0, 30)), errs: window.__errs})`);
+        throw new Error(e.message + ' | ' + JSON.stringify(dbg));
+      }
+      await waitFor(cdp, `__e2e.text().includes('2/4 online')`, 20000, 'node state restored');
+      await waitFor(cdp, `__e2e.text().includes('Vault Cluster ready.')`, 20000, 'vault init complete');
+      const vaultWins = () => cdp.evaluate(`Array.from(document.querySelectorAll('.window')).filter(w => ((w.querySelector('.win-title') || {}).innerText || '').includes('Vault Cluster')).length`);
+      assert((await vaultWins()) === 1, 'expected one vault window, got ' + (await vaultWins()));
+      await click('Read current', 1);
+      try {
+        await waitText('Read OK from 2 shard', 8000);
+      } catch (e) {
+        await click('Read current', 1);
+        await waitText('Read OK from 2 shard', 8000);
+      }
+      const t = await text();
+      if (!t.includes('e2e payload · production pilot')) {
+        const dbg = await cdp.evaluate(`(async () => ({ files: Object.keys(await window.QMSVaultStore.getKV('files', {})), wins: Array.from(document.querySelectorAll('.window')).map(w => (w.innerText || '').slice(0, 18)) }))()`);
+        throw new Error('payload not recovered after reload | ' + JSON.stringify(dbg) + ' | ' + t.slice(-300).replace(/\n/g, ' | '));
+      }
+      assert((await vaultWins()) === 1, 'vault window duplicated during read');
+    });
+
+    await scenario('vault bundle exports and imports across a reset', async () => {
+      const dl = path.join(profile, 'downloads');
+      await mkdir(dl, { recursive: true });
+      try { await cdp.send('Browser.setDownloadBehavior', { behavior: 'allow', downloadPath: dl, eventsEnabled: true }); }
+      catch (e) { await cdp.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: dl }); }
+      await openApp('vault-cluster');
+      await waitFor(cdp, `__e2e.text().includes('Vault Cluster ready.')`, 20000, 'vault init');
+      await click('Export bundle');
+      await waitText('Exported vault bundle', 15000);
+      let file = null;
+      for (let i = 0; i < 60 && !file; i++) {
+        const names = await readdir(dl).catch(() => []);
+        file = names.find((n) => n.startsWith('qms-vault-') && n.endsWith('.json')) || null;
+        if (!file) await new Promise((r) => setTimeout(r, 100));
+      }
+      assert(file, 'no bundle download appeared');
+      const bundle = JSON.parse(await readFile(path.join(dl, file), 'utf8'));
+      assert(bundle.format === 'qms-vault-bundle', 'bundle format ' + bundle.format);
+      assert(Array.isArray(bundle.shards) && bundle.shards.length >= 4, 'bundle shards ' + (bundle.shards && bundle.shards.length));
+      assert(Object.keys(bundle.kv.files || {}).length === 1, 'bundle file count');
+      await click('Reset cluster');
+      await waitText('Cluster reset', 10000);
+      const doc = await cdp.send('DOM.getDocument', { depth: -1 });
+      const q = await cdp.send('DOM.querySelector', { nodeId: doc.root.nodeId, selector: 'input[data-import-file]' });
+      assert(q.nodeId, 'import input not found');
+      await cdp.send('DOM.setFileInputFiles', { files: [path.join(dl, file)], nodeId: q.nodeId });
+      try {
+        await waitText('Imported 1 file(s)', 5000);
+      } catch (e) {
+        await cdp.evaluate(`document.querySelector('input[data-import-file]').dispatchEvent(new Event('change', { bubbles: true }))`);
+        await waitText('Imported 1 file(s)', 8000);
+      }
+      await click('Read current', 1);
+      await waitText('Read OK from 2 shard', 10000);
+      const t = await text();
+      assert(t.includes('e2e payload · production pilot'), 'payload not recovered from imported bundle');
+      assert(t.includes('2/4 online'), 'imported node state not applied');
+    });
+
+    await scenario('qkd derives a key, encrypts, rotates and rejects old ciphertext', async () => {
+      await openApp('qkd');
+      await click('Run ceremony (no Eve)');
+      await waitText('BB84 accepted');
+      const t0 = await text();
+      assert(/QBER 0\.00%/.test(t0), 'QBER not zero');
+      await set('input[placeholder*="Alice sends"]', 'pilot message');
+      await click('Send');
+      await waitText('decrypted · same key');
+      await click('Rotate key');
+      await waitText('old ciphertext rejected by the new key');
+      await set('input[placeholder*="Alice sends"]', 'after rotation');
+      await click('Send');
+      await waitFor(cdp, `(__e2e.text().match(/decrypted · same key/g) || []).length >= 2`, 10000, 'second decrypt');
+    });
+
+    await scenario('scheduler comparison matches RR q=4 metrics', async () => {
+      await openApp('scheduler');
+      await click('Compare');
+      await waitText('Comparison receipt');
+      const t = (await text()).replace(/[\n\t]/g, ' | ');
+      const m = t.match(/RR q=4\s*\|\s*17\.0\s*\|\s*24\.5\s*\|\s*8\.0\s*\|\s*0\.13\s*\|\s*100\.0%\s*\|\s*10/);
+      assert(m, 'RR q=4 row mismatch: ' + (t.match(/RR q=4[^|]*\|[^|]*\|[^|]*\|[^|]*/) || ['none'])[0]);
+      assert(/SJF\s*\|\s*10\.0\s*\|\s*17\.5/.test(t), 'SJF row mismatch');
+    });
+
+    await scenario('cluster map-reduce verifies and freezes completed elapsed', async () => {
+      await openApp('cluster');
+      await click('Start coordinator');
+      await waitFor(cdp, `Array.from(__e2e.win().querySelectorAll('button')).some(b => b.innerText.trim() === 'Leave coordinator')`, 10000, 'coordinator role');
+      await new Promise((r) => setTimeout(r, 300));
+      await click('Run map-reduce');
+      await waitText('job complete in', 30000);
+      await waitFor(cdp, `__e2e.text().includes('verify PASS')`, 30000, 'verify PASS');
+      const t = await text();
+      assert(/300,000 tokens/.test(t), 'token total missing');
+      const e1 = t.match(/job complete in ([\d.]+) (ms|s)/);
+      assert(e1, 'no completion line');
+      await new Promise((r) => setTimeout(r, 3000));
+      const t2 = await text();
+      const e2 = t2.match(/job complete in ([\d.]+) (ms|s)/);
+      assert(e2 && e1[0] === e2[0], `completed elapsed moved: "${e1[0]}" -> "${e2 && e2[0]}"`);
+    });
+
+    await scenario('self-heal restores baseline and verifies', async () => {
+      await openApp('selfheal');
+      await click('Run auto incident');
+      try {
+        await waitFor(cdp, `__e2e.text().toLowerCase().includes('restore verified')`, 30000, 'self-heal result');
+      } catch (e) {
+        throw new Error(e.message + ' | tail: ' + (await text()).slice(-500).replace(/\n/g, ' | '));
+      }
+      try {
+        await waitFor(cdp, `(() => { const t = __e2e.text().replace(/\\s+/g, ' '); return /Drift none/i.test(t); })()`, 8000, 'drift clears');
+      } catch (e) {
+        throw new Error('drift did not clear after restore: ' + (await text()).slice(-300).replace(/\n/g, ' | '));
+      }
+      const t = await text();
+      assert(/restore verified/i.test(t), 'no restore-verified result');
+      assert(/Baseline 3 files/.test(t), 'baseline file count missing');
+    });
+
+    await scenario('tasks shows live processes and ticks', async () => {
+      await openApp('sysinfo');
+      const t1 = await text();
+      const m1 = t1.match(/step A (\d+)/);
+      assert(m1, 'tick counter missing');
+      await new Promise((r) => setTimeout(r, 1500));
+      const t2 = await text();
+      const m2 = t2.match(/step A (\d+)/);
+      assert(m2 && Number(m2[1]) > Number(m1[1]), 'tick did not advance');
+      assert(/PROCESSES \(\d+\)/i.test(t2), 'process table missing');
+    });
+
+    await scenario('qminsky dual-bank machine advances', async () => {
+      await openApp('qminsky');
+      const norm = (s) => s.replace(/[\n\t]/g, ' | ');
+      const t1 = norm(await text());
+      const m1 = t1.match(/CALLS\s*\|\s*A (\d+) · B (\d+)/);
+      assert(m1, 'call counters missing');
+      await new Promise((r) => setTimeout(r, 1500));
+      const t2 = norm(await text());
+      const m2 = t2.match(/CALLS\s*\|\s*A (\d+) · B (\d+)/);
+      assert(m2 && Number(m2[1]) > Number(m1[1]), 'call counter did not advance');
+    });
+
+    if (WITH_QNN) {
+      await scenario('qnn trains to completion', async () => {
+        await openApp('qnn');
+        await click('Train');
+        await waitFor(cdp, `__e2e.text().includes('done ·')`, 180000, 'qnn done');
+        const t = await text();
+        const m = t.match(/val ([\d.]+)% · test ([\d.]+)%/);
+        assert(m, 'no val/test line');
+        assert(Number(m[2]) >= 80, 'test accuracy ' + m[2] + '% < 80%');
+      });
+    }
+
+    await scenario('audit app verifies and pins the chain', async () => {
+      await openApp('audit');
+      await waitFor(cdp, `__e2e.text().includes('chain OK')`, 15000, 'audit status');
+      await click('Pin head');
+      await waitFor(cdp, `/pin: count \\d+/.test(__e2e.text())`, 10000, 'head pin written');
+      await click('Verify pinned');
+      await waitText('Verified:', 10000);
+      const t = await text();
+      assert(/chain OK/.test(t), 'chain not OK after pin verify');
+    });
+
+    await scenario('audit chain verifies after the run', async () => {
+      const v = await cdp.evaluate('__e2e.audit()');
+      assert(v && v.ok === true, 'audit verify failed: ' + JSON.stringify(v));
+      assert(v.errors && v.errors.length === 0, 'audit errors: ' + JSON.stringify(v.errors));
+      assert(v.count > 0, 'audit ledger empty');
+    });
+
+    await scenario('no uncaught page errors', async () => {
+      const errs = await cdp.evaluate('window.__errs || []');
+      assert(errs.length === 0, JSON.stringify(errs.slice(0, 5)));
+    });
+
+    const report = {
+      ts: new Date().toISOString(),
+      chrome: chrome,
+      base: base,
+      withQnn: WITH_QNN,
+      results,
+      ok: results.every((r) => r.ok),
+      chromeErrors: cdp.errors.slice(0, 10),
+    };
+    await mkdir(path.join(HERE, 'out'), { recursive: true });
+    await writeFile(path.join(HERE, 'out', 'report.json'), JSON.stringify(report, null, 2));
+    if (!report.ok) {
+      console.log('\nFAILED');
+      process.exitCode = 1;
+    } else {
+      console.log(`\nOK — ${results.length} scenarios passed`);
+    }
+  } finally {
+    await cleanup();
+  }
+}
+
+main().catch(async (e) => {
+  console.error('E2E runner error:', e.message);
+  process.exitCode = 2;
+});

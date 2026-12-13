@@ -1,6 +1,7 @@
 PYTHON ?= python3
+NODE ?= node
 
-.PHONY: all build presets verify kernels serve clean
+.PHONY: all build presets test-core test-e2e test-qnn check verify kernels serve clean
 
 all: build presets verify kernels
 
@@ -18,6 +19,30 @@ verify-kernels:
 
 verify:
 	$(PYTHON) verify.py
+
+# Fast deterministic core tests (no browser).
+test-core:
+	$(NODE) test_qnn_core.js
+	$(NODE) test_seed_core.js
+	$(NODE) test_qnn_text.js
+
+# Browser acceptance suite: drives every demo app through its UI and asserts
+# the numbers it prints. Needs CHROME_BIN or chrome/chromium on PATH.
+test-e2e:
+	$(NODE) tests/e2e/run.mjs
+
+test-qnn:
+	$(NODE) tests/e2e/run.mjs --with-qnn
+
+# Host-service guard tests: auth, SSRF refusal, anchor log, rate limits.
+test-host:
+	$(PYTHON) tests/host/test_proxy_guard.py
+	$(PYTHON) tests/host/test_accounts.py
+	$(PYTHON) tests/host/test_app_transports.py
+	$(PYTHON) tests/host/test_collab_relay.py
+
+# The pilot gate: wasm/model verification + core tests + host + real-browser e2e.
+check: verify test-core test-host test-e2e
 
 serve:
 	$(PYTHON) proxy_server.py --port 8000

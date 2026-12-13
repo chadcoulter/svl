@@ -194,6 +194,17 @@ a { color: var(--cyan); }
   font-size: 12px;
   white-space: nowrap;
 }
+.tb-ident {
+  font: 11px ui-monospace, SFMono-Regular, monospace;
+  color: var(--cyan);
+  border: 1px solid rgba(77, 208, 225, 0.35);
+  border-radius: 999px;
+  padding: 1px 8px;
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .tb-right { gap: 8px; }
 .pill {
   display: inline-flex;

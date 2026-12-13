@@ -17,7 +17,7 @@
   <link rel="manifest" href="manifest.json" />
   <link rel="icon" href="icon-192.png" sizes="192x192" />
   <link rel="apple-touch-icon" href="icon-192.png" />
-  <link rel="stylesheet" href="qminsky_os.css?v=6" />
+  <link rel="stylesheet" href="qminsky_os.css?v=7" />
   <link rel="stylesheet" href="cluster_app.css" />
   <link rel="stylesheet" href="raft_app.css" />
   <link rel="stylesheet" href="mission.css" />
@@ -54,6 +54,7 @@
         <div class="tb-clock" id="clock">--:--:--</div>
       </div>
       <div class="tb-right">
+        <span class="tb-ident" id="whoamiChip" hidden></span>
         <span class="pill" id="osStatus"><span class="dot"></span><span id="osStatusText">booting…</span></span>
         <span class="tb-metrics" id="tbMetrics">cpu 0% · mem 0 / 16 MB</span>
         <button id="qsimBtn" class="tb-btn" type="button">QMinSky</button>
@@ -188,27 +189,30 @@
   <script src="qnn_core.js?v=5" defer></script>
   <script src="qnn_text.js?v=5" defer></script>
   <script src="llm_core.js?v=7" defer></script>
-  <script src="svl_fetch.js?v=2" defer></script>
-  <script src="svl_browser.js?v=8" defer></script>
+  <script src="qms_auth.js?v=1" defer></script>
+  <script src="qms_bus.js?v=1" defer></script>
+  <script src="svl_fetch.js?v=3" defer></script>
+  <script src="svl_browser.js?v=9" defer></script>
   <script src="tinybrowser/client.js?v=15" defer></script>
   <script src="audit_core.js?v=3" defer></script>
-  <script src="qminsky_os.js?v=172" defer></script>
+  <script src="qminsky_os.js?v=175" defer></script>
   <script src="cluster_app.js?v=4" defer></script>
   <script src="raft_app.js?v=6" defer></script>
   <!-- agent_brain.js disabled per request (re-enable by restoring the script tag) -->
   <script src="vault_app.js?v=18" defer></script>
-  <script src="audit_app.js?v=3" defer></script>
+  <script src="audit_app.js?v=6" defer></script>
   <script src="circuit_core.js?v=1" defer></script>
   <script src="circuit_app.js?v=4" defer></script>
   <script src="mission_app.js?v=8" defer></script>
   <script src="chaos_app.js?v=3" defer></script>
-  <script src="vault_cluster_app.js?v=4" defer></script>
+  <script src="qms_store.js?v=1" defer></script>
+  <script src="vault_cluster_app.js?v=6" defer></script>
   <script src="qkd_chat_app.js?v=5" defer></script>
   <script src="grover_lab_app.js?v=2" defer></script>
   <script src="snapshot_app.js?v=5" defer></script>
   <script src="scheduler_lab_app.js?v=2" defer></script>
   <script src="selfheal_app.js?v=2" defer></script>
-  <script src="collab_app.js?v=2" defer></script>
-  <script src="qkdlink_app.js?v=9" defer></script>
+  <script src="collab_app.js?v=4" defer></script>
+  <script src="qkdlink_app.js?v=10" defer></script>
 </body>
 </html>

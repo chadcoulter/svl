@@ -4692,7 +4692,8 @@ function makeBrowserApp(opts = {}) {
     if (depth > 2 || seen.has(url)) return '';
     seen.add(url);
     try {
-      const res = await fetch('/proxy?url=' + encodeURIComponent(url), { credentials: 'same-origin' });
+      const doFetch = (window.QMSAUTH && window.QMSAUTH.fetch) ? window.QMSAUTH.fetch : fetch;
+      const res = await doFetch('/proxy?url=' + encodeURIComponent(url), { credentials: 'same-origin' });
       if (!res.ok) return '';
       const css = await res.text();
       if (!css || css.length > SVL_MAX_CSS_BYTES) return '';
@@ -7225,8 +7226,14 @@ function makeNmapApp(opts = {}) {
     setStatus('scanning…');
     try {
       const url = '/scan?targets=' + encodeURIComponent(targets) + '&ports=' + encodeURIComponent(ports) + '&flags=' + encodeURIComponent(flags);
-      const r = await fetch(url, { signal: abort.signal });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const doFetch = (window.QMSAUTH && window.QMSAUTH.fetch) ? window.QMSAUTH.fetch : fetch;
+      const r = await doFetch(url, { signal: abort.signal });
+      if (!r.ok) {
+        const why = (window.QMSAUTH && window.QMSAUTH.describe)
+          ? window.QMSAUTH.describe(r, await r.text().catch(() => ''))
+          : 'HTTP ' + r.status;
+        throw new Error(why);
+      }
       const devices = await r.json();
       render(devices);
       const nports = devices.reduce((n, d) => n + ((d.portlist || []).length), 0);
@@ -7244,8 +7251,14 @@ function makeNmapApp(opts = {}) {
     abort = new AbortController();
     setStatus('parsing…');
     try {
-      const r = await fetch('/scan', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text, signal: abort.signal });
-      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const doFetch = (window.QMSAUTH && window.QMSAUTH.fetch) ? window.QMSAUTH.fetch : fetch;
+      const r = await doFetch('/scan', { method: 'POST', headers: { 'Content-Type': 'text/plain' }, body: text, signal: abort.signal });
+      if (!r.ok) {
+        const why = (window.QMSAUTH && window.QMSAUTH.describe)
+          ? window.QMSAUTH.describe(r, await r.text().catch(() => ''))
+          : 'HTTP ' + r.status;
+        throw new Error(why);
+      }
       const devices = await r.json();
       render(devices);
       setStatus(`${devices.length} device(s) parsed from pasted output`);
@@ -7845,12 +7858,30 @@ function makeFileManager(opts = {}) {
         if (p !== '/') { path = p; this.previewPath = null; render(); }
       });
       body.querySelector('[data-refresh]').addEventListener('click', render);
-      body.querySelector('[data-mkdir]').addEventListener('click', () => {
-        const name = window.prompt('New folder name');
-        if (!name) return;
-        const p = normalizePath(path + '/' + name, '/');
-        if (mkdir(p)) { this.previewPath = null; render(); notifyFSListeners(); }
-        else toast(`could not create ${p}`, 'error');
+      const mkBtn = body.querySelector('[data-mkdir]');
+      let mkInput = null;
+      mkBtn.addEventListener('click', () => {
+        if (mkInput) { mkInput.focus(); mkInput.select(); return; }
+        mkInput = document.createElement('input');
+        mkInput.className = 'input';
+        mkInput.placeholder = 'folder name';
+        mkInput.setAttribute('aria-label', 'New folder name');
+        mkInput.style.cssText = 'width:140px';
+        mkBtn.parentNode.insertBefore(mkInput, mkBtn.nextSibling);
+        mkInput.focus();
+        const commit = (ok) => {
+          const name = ok ? (mkInput ? mkInput.value : '').trim() : '';
+          if (mkInput && mkInput.parentNode) mkInput.parentNode.removeChild(mkInput);
+          mkInput = null;
+          if (!name) return;
+          const p = normalizePath(path + '/' + name, '/');
+          if (mkdir(p)) { this.previewPath = null; render(); notifyFSListeners(); }
+          else toast(`could not create ${p}`, 'error');
+        };
+        mkInput.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') commit(true);
+          else if (e.key === 'Escape') commit(false);
+        });
       });
       this.pathEl.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') { path = normalizePath(this.pathEl.value, '/'); this.previewPath = null; render(); }
@@ -8748,6 +8779,7 @@ function makeSeedApp(opts = {}) {
   let core = null;
   let corePromise = null;
   let dead = false;
+  let deriveSeq = 0;
   let inputEl = null;
   let statusEl = null;
   let resultsEl = null;
@@ -8782,9 +8814,13 @@ function makeSeedApp(opts = {}) {
   const derive = async () => {
     if (dead || !inputEl || !statusEl || !resultsEl) return;
     const text = inputEl.value;
+    const mySeq = ++deriveSeq;
     statusEl.textContent = 'loading SVL core…';
     try {
       const ex = await ensureCore();
+      // A newer Derive click may have started while the core was loading;
+      // drop this stale run instead of overwriting the newer result.
+      if (dead || mySeq !== deriveSeq) return;
       statusEl.textContent = 'deriving…';
       const bytes = new TextEncoder().encode(text);
       const inH = ex.qminsky_seed_alloc(bytes.length + 16);
@@ -10079,6 +10115,26 @@ function wireShellPanel() {
 }
 
 /* ================================================================ boot */
+async function loadIdentityChip() {
+  const el = $('#whoamiChip');
+  if (!el) return;
+  try {
+    const r = (window.QMSAUTH && window.QMSAUTH.fetch) ? await window.QMSAUTH.fetch('/whoami', { cache: 'no-store' }) : await fetch('/whoami', { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    if (!j || !j.authenticated || !j.account || !j.account.label) return;
+    const q = j.account.quotas || {};
+    const u = j.usage || {};
+    el.textContent = 'signed in: ' + j.account.label;
+    el.title = 'signed in as ' + j.account.label +
+      ' · ' + (q.requests_per_min || 0) + ' req/min' +
+      ' · ' + (q.scans_per_hour || 0) + ' scans/h' +
+      ' · ' + (q.anchors_per_hour || 0) + ' anchors/h' +
+      ' · ' + (u.requests_last_min || 0) + ' req last min';
+    el.hidden = false;
+  } catch (e) { /* identity endpoint not served (static dev server) */ }
+}
+
 async function boot() {
   const t0 = performance.now();
   window.__bootMarks = [];
@@ -10157,6 +10213,7 @@ async function boot() {
   bootMark('before-restore');
   window.addEventListener('beforeunload', saveWorkspace);
   restoreWorkspace();
+  loadIdentityChip();
 
   OS.ready = true;
   OS.running = true;

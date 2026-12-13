@@ -439,7 +439,7 @@
     function renderJob() {
       if (!els.jobTitle) return;
       if (job) {
-        const elapsed = job.startedAt ? now() - job.startedAt : 0;
+        const elapsed = job.result && job.result.elapsedMs != null ? job.result.elapsedMs : (job.startedAt ? now() - job.startedAt : 0);
         els.jobTitle.textContent = `Job ${job.id} · ${job.status}`;
         els.jobState.textContent = job.status + (job.verify ? ` · verify ${job.verify.pass ? 'PASS' : 'FAIL'}` : '');
         els.jobState.className = 'cluster-pill ' + (job.status === 'completed' ? 'ok' : job.status === 'error' ? 'bad' : job.status === 'verifying' ? 'warn' : '');

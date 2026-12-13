@@ -1,17 +1,28 @@
 /* QMinSky Vault Cluster — a small erasure-coded vault spread over four nodes.
  *
- * Each node owns an isolated localStorage shard store. A file is AES-256-GCM
- * encrypted; the ciphertext and the key are Reed-Solomon encoded (2 data +
- * 2 parity) and distributed as one file/key shard pair per node. Killing a
- * node destroys its shard store; two surviving nodes reconstruct both the
- * ciphertext and the key, so reads keep working. Rotating the key re-encrypts
- * and redistributes, and the old ciphertext is rejected by the new key.
+ * Each node owns an isolated shard set in IndexedDB (qms_store.js): a file is
+ * AES-256-GCM encrypted; the ciphertext and the key are Reed-Solomon encoded
+ * (2 data + 2 parity) and distributed as one file/key shard pair per node.
+ * Killing a node destroys its shard records; two surviving nodes reconstruct
+ * both the ciphertext and the key, so reads keep working. Rotating the key
+ * re-encrypts and redistributes, and the old ciphertext is rejected by the
+ * new key.
  *
- * This is a same-browser, same-machine demonstration. The nodes are isolated
- * workers, not physical machines; the network failure model is node death.
+ * Metadata (names, sizes, IVs) lives in the same IndexedDB database but never
+ * stores the raw AES key or a second copy of the ciphertext: the only copy of
+ * the key is the Reed-Solomon shard set, so killing nodes really does remove
+ * the data. Legacy localStorage shards are migrated once on first open.
  */
 (function () {
   if (window.makeVaultClusterApp) return;
+
+  var STORE = window.QMSVaultStore || null;
+  function vaultStore() {
+    if (!STORE) STORE = window.QMSVaultStore;
+    if (!STORE) throw new Error('vault storage unavailable (qms_store.js not loaded)');
+    return STORE;
+  }
+
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
@@ -164,9 +175,9 @@
     return { data, missing };
   }
 
-  const NS = 'qms_vc_v1_';
-  const FILES_KEY = 'qms_vc_files_v1';
-  const NODES_KEY = 'qms_vc_nodes_v1';
+  const LEGACY_NS = 'qms_vc_v1_';
+  const LEGACY_FILES = 'qms_vc_files_v1';
+  const LEGACY_NODES = 'qms_vc_nodes_v1';
 
   function makeVaultClusterApp(opts) {
     opts = opts || {};
@@ -191,6 +202,7 @@
           oldCipher: null,
           busy: false,
         };
+        let readyPromise = null;
 
         body.innerHTML = '<div class="lab-app">' +
           '<div class="lab-head">' +
@@ -201,6 +213,9 @@
               '<button class="lab-btn" data-act="read">Read current</button>' +
               '<button class="lab-btn" data-act="rotate">Rotate key</button>' +
               '<button class="lab-btn" data-act="reset">Reset cluster</button>' +
+              '<button class="lab-btn" data-act="export">Export bundle</button>' +
+              '<button class="lab-btn" data-act="import">Import bundle</button>' +
+              '<input type="file" data-import-file accept="application/json,.json" style="display:none" />' +
             '</div>' +
           '</div>' +
           '<div class="lab-status" data-status>Idle. Write an encrypted file, then kill nodes and read.</div>' +
@@ -257,6 +272,7 @@
         const logEl = $('[data-log]');
         const nameInput = $('input[data-name]');
         const textInput = $('textarea[data-text]');
+        const importFile = $('input[data-import-file]');
 
         function setStatus(text, cls) {
           statusEl.className = 'lab-status' + (cls ? ' ' + cls : '');
@@ -274,38 +290,51 @@
           try { return window.QMSAudit.append(action, meta || {}, inputs || [], outputs || []); }
           catch (e) { return { ok: false, error: e && e.message ? e.message : String(e) }; }
         }
-        function saveNodes() { try { localStorage.setItem(NODES_KEY, JSON.stringify(state.nodes)); } catch (e) { /* ignore */ } }
-        function loadNodes() {
+        function saveNodes() { return vaultStore().setKV('nodes', state.nodes).catch(function () {}); }
+        async function loadNodes() {
           try {
-            const raw = localStorage.getItem(NODES_KEY);
-            if (raw) {
-              const parsed = JSON.parse(raw);
-              for (const k of Object.keys(parsed)) if (state.nodes[k]) state.nodes[k] = Object.assign(state.nodes[k], parsed[k]);
+            const parsed = await vaultStore().getKV('nodes', null);
+            if (parsed) for (const k of Object.keys(parsed)) if (state.nodes[k]) state.nodes[k] = Object.assign(state.nodes[k], parsed[k]);
+          } catch (e) { /* keep defaults */ }
+        }
+        function saveFiles() { return vaultStore().setKV('files', state.files).catch(function () {}); }
+        async function loadFiles() {
+          try { state.files = (await vaultStore().getKV('files', {})) || {}; }
+          catch (e) { state.files = {}; }
+          if (!state.current) {
+            const ids = Object.keys(state.files);
+            if (ids.length) {
+              ids.sort(function (a, b) {
+                return String(state.files[b].createdAt || '').localeCompare(String(state.files[a].createdAt || ''));
+              });
+              state.current = ids[0];
+            }
+          }
+        }
+        function clearLegacyShards(node) {
+          try {
+            const suffix = '_' + node;
+            for (let i = localStorage.length - 1; i >= 0; i--) {
+              const k = localStorage.key(i);
+              if (k && k.startsWith(LEGACY_NS) && k.endsWith(suffix)) localStorage.removeItem(k);
             }
           } catch (e) { /* ignore */ }
         }
-        function saveFiles() { try { localStorage.setItem(FILES_KEY, JSON.stringify(state.files)); } catch (e) { /* ignore */ } }
-        function loadFiles() {
-          try {
-            const raw = localStorage.getItem(FILES_KEY);
-            if (raw) state.files = JSON.parse(raw) || {};
-          } catch (e) { state.files = {}; }
-        }
-        function shardKey(fileId, n) { return NS + fileId + '_' + n; }
-        function collectShards(fileId) {
+        async function collectShards(fileId) {
+          if (!fileId) return [];
+          let rows = [];
+          try { rows = await vaultStore().shardsFor(fileId); } catch (e) { rows = []; }
           const out = [];
-          for (let n = 1; n <= 4; n++) {
-            if (!state.nodes[n].alive) continue;
-            const raw = localStorage.getItem(shardKey(fileId, n));
-            if (!raw) continue;
-            try {
-              const o = JSON.parse(raw);
-              out.push({ idx: n - 1, file: unb64(o.fileShardB64), key: unb64(o.keyShardB64) });
-            } catch (e) { /* skip corrupt store */ }
+          for (const o of rows) {
+            const n = Number(o.node);
+            if (!(n >= 1 && n <= 4) || !state.nodes[n] || !state.nodes[n].alive) continue;
+            try { out.push({ idx: n - 1, node: n, file: unb64(o.fileShardB64), key: unb64(o.keyShardB64) }); }
+            catch (e) { /* skip corrupt shard record */ }
           }
+          out.sort(function (a, b) { return a.idx - b.idx; });
           return out;
         }
-        function aliveCount(fileId) { return collectShards(fileId).length; }
+        async function aliveCount(fileId) { return (await collectShards(fileId)).length; }
         function importAesKey(raw) { return crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']); }
         async function encrypt(keyRaw, plaintextBytes) {
           const iv = crypto.getRandomValues(new Uint8Array(12));
@@ -315,7 +344,8 @@
         }
         async function decrypt(keyRaw, ivB64, ctB64) {
           const key = await importAesKey(keyRaw);
-          const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(ivB64) }, key, unb64(ctB64)));
+          const ct = ctB64 instanceof Uint8Array ? ctB64 : unb64(ctB64);
+          const pt = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(ivB64) }, key, ct));
           return pt;
         }
         function renderNodes() {
@@ -331,20 +361,21 @@
             '</div>';
           }).join('');
         }
-        function renderFile() {
+        async function renderFile() {
           const meta = state.current ? state.files[state.current] : null;
           fileStateEl.textContent = meta ? 'encrypted' : 'empty';
           nameEl.textContent = meta ? meta.name : '—';
           plainBytesEl.textContent = meta ? meta.plainBytes : '—';
           ctBytesEl.textContent = meta ? meta.ctBytes : '—';
-          shardsAliveEl.textContent = meta ? aliveCount(meta.fileId) + '/4' : '—';
+          shardsAliveEl.textContent = meta ? (await aliveCount(meta.fileId)) + '/4' : '—';
           lastReadEl.textContent = state.lastRead ? (state.lastRead.at + ' · ' + state.lastRead.shards + ' shards') : '—';
           oldKeyEl.textContent = state.oldCipher ? 'old ciphertext rejected by new key' : '—';
           previewEl.textContent = state.lastRead ? state.lastRead.plaintext.slice(0, 4000) : '—';
         }
-        function render() { renderNodes(); renderFile(); }
+        async function render() { renderNodes(); await renderFile(); }
 
         async function writeCurrent(name, text) {
+          if (readyPromise) await readyPromise;
           if (state.busy) return;
           state.busy = true;
           setStatus('Encrypting and distributing shards…', 'warn');
@@ -355,37 +386,33 @@
             const fileShards = encodeShards(padSplit(ct, 2), 2, 2);
             const keyShards = encodeShards(padSplit(keyRaw, 2), 2, 2);
             const fileId = 'f' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+            const shardRows = [];
             for (let i = 0; i < 4; i++) {
               const n = i + 1;
-              localStorage.setItem(shardKey(fileId, n), JSON.stringify({
-                fileShardB64: b64(fileShards[i]),
-                keyShardB64: b64(keyShards[i]),
-                ts: Date.now(),
-              }));
+              shardRows.push({ node: n, fileShardB64: b64(fileShards[i]), keyShardB64: b64(keyShards[i]), ts: Date.now() });
               state.nodes[n].alive = true;
               state.nodes[n].lastFileId = fileId;
               state.nodes[n].shardIndex = i;
             }
-            saveNodes();
+            await vaultStore().putShards(fileId, shardRows);
+            await saveNodes();
             const meta = {
               fileId, name: name || ('evidence-' + Date.now().toString(36)),
               k: 2, m: 2,
               plainBytes: plainBytes.length,
               ctBytes: ct.length,
               ivB64: b64(iv),
-              ctB64: b64(ct),
-              keyB64: b64(keyRaw),
               createdAt: new Date().toISOString(),
             };
             state.files[fileId] = meta;
-            saveFiles();
+            await saveFiles();
             state.current = fileId;
             state.plaintext = text;
             state.lastRead = null;
             state.oldCipher = null;
-            render();
-            setStatus('Written to 4 nodes: ' + name + ' · ' + plainBytes.length + ' B plaintext · ' + ct.length + ' B ciphertext · RS 2+2.', 'ok');
-            logLine('ok', 'Wrote ' + name + ': plaintext ' + plainBytes.length + ' B, ciphertext ' + ct.length + ' B, 4 shard pairs distributed.');
+            await render();
+            setStatus('Written to 4 nodes: ' + meta.name + ' · ' + plainBytes.length + ' B plaintext · ' + ct.length + ' B ciphertext · RS 2+2.', 'ok');
+            logLine('ok', 'Wrote ' + meta.name + ': plaintext ' + plainBytes.length + ' B, ciphertext ' + ct.length + ' B, 4 shard pairs distributed.');
             receipt('cluster.write', { fileId, name: meta.name, plainBytes: plainBytes.length, ctBytes: ct.length, nodes: 4, k: 2, m: 2 }, [], [{ stream: 'cluster.write', sha256: b64(ct).slice(0, 24) }]);
           } catch (e) {
             setStatus('Write failed: ' + (e && e.message ? e.message : e), 'bad');
@@ -395,24 +422,32 @@
           }
         }
 
-        async function readCurrent() {
-          if (state.busy) return;
+        async function readCurrent(force) {
+          if (readyPromise) await readyPromise;
+          if (state.busy && !force) return false;
           const meta = state.current ? state.files[state.current] : null;
           if (!meta) { setStatus('No current file. Write one first.', 'warn'); return; }
           state.busy = true;
-          setStatus('Reconstructing from ' + aliveCount(meta.fileId) + ' node shard(s)…', 'warn');
+          setStatus('Reconstructing from ' + (await aliveCount(meta.fileId)) + ' node shard(s)…', 'warn');
           try {
-            const avail = collectShards(meta.fileId);
+            const avail = await collectShards(meta.fileId);
             if (avail.length < meta.k) throw new Error('need ' + meta.k + ' shards, have ' + avail.length + ' (nodes dead or shards missing)');
             const fileRec = decodeShards(avail.map((a) => ({ idx: a.idx, shard: a.file })), meta.k, meta.m);
             const keyRec = decodeShards(avail.map((a) => ({ idx: a.idx, shard: a.key })), meta.k, meta.m);
             const ct = concatShards(fileRec.data).slice(0, meta.ctBytes);
             const keyRaw = concatShards(keyRec.data).slice(0, 32);
-            const plainBytes = await decrypt(keyRaw, meta.ivB64, meta.ctB64);
+            let plainBytes;
+            try {
+              plainBytes = await decrypt(keyRaw, meta.ivB64, ct);
+            } catch (e) {
+              // Legacy records kept a ciphertext copy in metadata; try it once.
+              if (meta.ctB64) plainBytes = await decrypt(keyRaw, meta.ivB64, meta.ctB64);
+              else throw e;
+            }
             const plaintext = new TextDecoder().decode(plainBytes);
             state.lastRead = { at: new Date().toISOString(), shards: avail.length, plaintext };
             state.plaintext = plaintext;
-            render();
+            await render();
             setStatus('Read OK from ' + avail.length + ' shard(s): ' + meta.name + ' · ' + plainBytes.length + ' B.', 'ok');
             logLine('ok', 'Read ' + meta.name + ' from ' + avail.length + ' shard(s); ' + plainBytes.length + ' B recovered.');
             receipt('cluster.read', { fileId: meta.fileId, name: meta.name, shards: avail.length, bytes: plainBytes.length }, [], [{ stream: 'cluster.read', sha256: b64(plainBytes).slice(0, 24) }]);
@@ -424,25 +459,25 @@
           }
         }
 
-        function killNode(n) {
+        async function killNode(n) {
+          if (readyPromise) await readyPromise;
           if (!state.nodes[n] || !state.nodes[n].alive) return;
-          const prefix = NS;
-          const suffix = '_' + n;
-          for (let i = localStorage.length - 1; i >= 0; i--) {
-            const k = localStorage.key(i);
-            if (k && k.startsWith(prefix) && k.endsWith(suffix)) localStorage.removeItem(k);
-          }
+          try { await vaultStore().deleteShardsForNode(n); }
+          catch (e) { logLine('bad', 'Could not delete node ' + n + ' shards: ' + (e && e.message ? e.message : e)); }
+          clearLegacyShards(n);
           state.nodes[n].alive = false;
           state.nodes[n].lastFileId = null;
           state.nodes[n].shardIndex = null;
-          saveNodes();
-          render();
-          setStatus('Node ' + n + ' killed; its shard store destroyed. ' + aliveCount(state.current || '') + '/4 shards remain for the current file.', 'warn');
-          logLine('warn', 'Killed node ' + n + '; destroyed its localStorage shards.');
+          await saveNodes();
+          await render();
+          const remaining = await aliveCount(state.current || '');
+          setStatus('Node ' + n + ' killed; its shard store destroyed. ' + remaining + '/4 shards remain for the current file.', 'warn');
+          logLine('warn', 'Killed node ' + n + '; destroyed its IndexedDB shard records.');
           receipt('cluster.kill', { node: n, alive: Object.values(state.nodes).filter((x) => x.alive).length }, [], []);
         }
 
         async function rotateKey() {
+          if (readyPromise) await readyPromise;
           if (state.busy) return;
           const meta = state.current ? state.files[state.current] : null;
           if (!meta) { setStatus('No current file. Write one first.', 'warn'); return; }
@@ -451,47 +486,51 @@
           try {
             let plaintext = state.plaintext;
             if (plaintext === null) {
-              const r = await readCurrent();
-              if (!r) throw new Error('could not read current file before rotation');
-              plaintext = state.lastRead ? state.lastRead.plaintext : '';
+              state.busy = false;
+              await readCurrent(true);
+              state.busy = true;
+              if (!state.lastRead) throw new Error('could not read current file before rotation');
+              plaintext = state.lastRead.plaintext;
             }
-            const oldCipher = { ivB64: meta.ivB64, ctB64: meta.ctB64, keyB64: meta.keyB64 };
+            // Reconstruct the old ciphertext so we can prove the new key rejects it.
+            const oldAvail = await collectShards(meta.fileId);
+            if (oldAvail.length < meta.k) throw new Error('not enough shards before rotation');
+            const oldFile = decodeShards(oldAvail.map((a) => ({ idx: a.idx, shard: a.file })), meta.k, meta.m);
+            const oldCt = concatShards(oldFile.data).slice(0, meta.ctBytes);
+            const oldIv = meta.ivB64;
             const plainBytes = new TextEncoder().encode(plaintext);
             const newKey = crypto.getRandomValues(new Uint8Array(32));
             const { iv, ct } = await encrypt(newKey, plainBytes);
             const fileShards = encodeShards(padSplit(ct, 2), 2, 2);
             const keyShards = encodeShards(padSplit(newKey, 2), 2, 2);
+            const rows = [];
             for (let i = 0; i < 4; i++) {
-              const n = i + 1;
-              localStorage.setItem(shardKey(meta.fileId, n), JSON.stringify({
-                fileShardB64: b64(fileShards[i]),
-                keyShardB64: b64(keyShards[i]),
-                ts: Date.now(),
-              }));
+              rows.push({ node: i + 1, fileShardB64: b64(fileShards[i]), keyShardB64: b64(keyShards[i]), ts: Date.now() });
             }
+            await vaultStore().putShards(meta.fileId, rows);
             meta.ivB64 = b64(iv);
-            meta.ctB64 = b64(ct);
-            meta.keyB64 = b64(newKey);
             meta.ctBytes = ct.length;
-            saveFiles();
-            state.oldCipher = oldCipher;
+            delete meta.ctB64;
+            delete meta.keyB64;
+            await saveFiles();
+            state.oldCipher = { ivB64: oldIv, ctBytes: oldCt.length };
             // Verify the new key cannot decrypt the old ciphertext.
             let oldRejected = false;
-            try { await decrypt(newKey, oldCipher.ivB64, oldCipher.ctB64); }
+            try { await decrypt(newKey, oldIv, oldCt); }
             catch (e) { oldRejected = true; }
             if (!oldRejected) throw new Error('new key unexpectedly decrypts the old ciphertext');
             // Read back through the new shards.
-            const avail = collectShards(meta.fileId);
+            const avail = await collectShards(meta.fileId);
             if (avail.length < meta.k) throw new Error('not enough shards after rotation');
             const fileRec = decodeShards(avail.map((a) => ({ idx: a.idx, shard: a.file })), meta.k, meta.m);
             const keyRec = decodeShards(avail.map((a) => ({ idx: a.idx, shard: a.key })), meta.k, meta.m);
             const newCt = concatShards(fileRec.data).slice(0, meta.ctBytes);
             const newKeyRaw = concatShards(keyRec.data).slice(0, 32);
-            const newPlain = new TextDecoder().decode(await decrypt(newKeyRaw, meta.ivB64, meta.ctB64));
+            const newPlain = new TextDecoder().decode(await decrypt(newKeyRaw, meta.ivB64, newCt));
             if (newPlain !== plaintext) throw new Error('rotated readback mismatch');
             state.plaintext = plaintext;
             state.lastRead = { at: new Date().toISOString(), shards: avail.length, plaintext };
-            render();
+            await render();
             setStatus('Key rotated. New key cannot read old ciphertext; new readback matches (' + avail.length + ' shards).', 'ok');
             logLine('ok', 'Rotated key; new key cannot read old ciphertext; new readback matches (' + avail.length + ' shards).');
             receipt('cluster.rotate', { fileId: meta.fileId, oldKeyRejected: oldRejected, newKeyRejectsOldCipher: oldRejected, shards: avail.length }, [], [{ stream: 'cluster.rotate', sha256: b64(ct).slice(0, 24) }]);
@@ -504,15 +543,13 @@
         }
 
         async function reset() {
+          if (readyPromise) await readyPromise;
           if (state.busy) return;
           state.busy = true;
           try {
+            await vaultStore().clearShards();
             for (let n = 1; n <= 4; n++) {
-              const suffix = '_' + n;
-              for (let i = localStorage.length - 1; i >= 0; i--) {
-                const k = localStorage.key(i);
-                if (k && k.startsWith(NS) && k.endsWith(suffix)) localStorage.removeItem(k);
-              }
+              clearLegacyShards(n);
               state.nodes[n] = { alive: true, lastFileId: null, shardIndex: null };
             }
             state.files = {};
@@ -520,9 +557,9 @@
             state.plaintext = null;
             state.lastRead = null;
             state.oldCipher = null;
-            saveNodes();
-            saveFiles();
-            render();
+            await saveNodes();
+            await saveFiles();
+            await render();
             setStatus('Cluster reset: all nodes online, all shard stores and file metadata cleared.', 'ok');
             logLine('ok', 'Cluster reset.');
             receipt('cluster.reset', {}, [], []);
@@ -532,6 +569,65 @@
             state.busy = false;
           }
         }
+
+        async function exportBundle() {
+          if (readyPromise) await readyPromise;
+          try {
+            const bundle = await vaultStore().exportBundle();
+            const json = JSON.stringify(bundle);
+            const blob = new Blob([json], { type: 'application/json' });
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = 'qms-vault-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.json';
+            document.body.appendChild(a);
+            a.click();
+            setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+            const nFiles = Object.keys(bundle.kv && bundle.kv.files || {}).length;
+            setStatus('Exported vault bundle: ' + nFiles + ' file(s), ' + bundle.shards.length + ' shard record(s).', 'ok');
+            logLine('ok', 'Exported vault bundle (' + nFiles + ' file(s), ' + bundle.shards.length + ' shard records).');
+            receipt('cluster.export', { files: nFiles, shards: bundle.shards.length }, [], []);
+          } catch (e) {
+            setStatus('Export failed: ' + (e && e.message ? e.message : e), 'bad');
+            logLine('bad', 'Export failed: ' + (e && e.message ? e.message : e));
+          }
+        }
+
+        function armImport() {
+          if (state.busy) return;
+          if (!armImport.armed) {
+            armImport.armed = true;
+            setStatus('Import replaces every shard and metadata record. Click “Import bundle” again to choose a bundle file.', 'warn');
+            return;
+          }
+          armImport.armed = false;
+          if (nameInput) nameInput.blur();
+          if (textInput) textInput.blur();
+          importFile.click();
+        }
+
+        async function importBundleFile() {
+          const file = importFile.files && importFile.files[0];
+          if (!file) return;
+          setStatus('Importing vault bundle…', 'warn');
+          try {
+            const text = await file.text();
+            const bundle = JSON.parse(text);
+            const out = await vaultStore().importBundle(bundle);
+            await loadNodes();
+            await loadFiles();
+            await render();
+            setStatus('Imported ' + out.files + ' file(s), ' + out.shards + ' shard record(s) from ' + bundle.exportedAt + '.', 'ok');
+            logLine('ok', 'Imported ' + out.files + ' file(s), ' + out.shards + ' shard record(s).');
+            receipt('cluster.import', { files: out.files, shards: out.shards }, [], []);
+          } catch (e) {
+            setStatus('Import failed: ' + (e && e.message ? e.message : e), 'bad');
+            logLine('bad', 'Import failed: ' + (e && e.message ? e.message : e));
+          } finally {
+            importFile.value = '';
+          }
+        }
+
+        importFile.addEventListener('change', importBundleFile);
 
         body.addEventListener('click', (e) => {
           const kill = e.target.closest('[data-kill]');
@@ -554,12 +650,30 @@
           else if (act === 'rotate') rotateKey();
           else if (act === 'rotate-submit') rotateKey();
           else if (act === 'reset') reset();
+          else if (act === 'export') exportBundle();
+          else if (act === 'import') armImport();
         });
 
-        loadNodes();
-        loadFiles();
-        render();
-        logLine('dim', 'Vault Cluster ready. Four isolated node stores; RS 2+2 can lose any two nodes.');
+        readyPromise = (async function init() {
+          try {
+            await vaultStore().open();
+            const mig = await vaultStore().migrate();
+            if (mig && mig.migrated) {
+              logLine('dim', 'Migrated legacy localStorage: ' + mig.shards + ' shard record(s)' + (mig.files ? ' + file metadata' : '') + '.');
+            }
+            await loadNodes();
+            await loadFiles();
+            await render();
+            const health = await vaultStore().integrity();
+            if (!health.ok) {
+              logLine('warn', 'Integrity: ' + health.problems.length + ' file(s) below the repair threshold; Read will attempt recovery.');
+            }
+            logLine('dim', 'Vault Cluster ready. Four isolated node stores; RS 2+2 can lose any two nodes.');
+          } catch (e) {
+            setStatus('Vault storage unavailable: ' + (e && e.message ? e.message : e), 'bad');
+            logLine('bad', 'Vault storage unavailable: ' + (e && e.message ? e.message : e));
+          }
+        })();
       },
     };
     return app;

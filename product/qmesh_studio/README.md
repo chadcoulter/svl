@@ -564,3 +564,96 @@ on modes 2/3, not a complex single-mode phase; the studio's mesh is real
 SO(4). The 129-point table is the shipped table; the 2π table profile is
 not used by this studio. All numbers are code/tests/model measurements, not
 hardware measurements.
+
+## Pilot operations
+
+`make check` is the gate: `verify.py` (wasm/model truth table), the fast core
+tests (`test_qnn_core.js`, `test_seed_core.js`, `test_qnn_text.js`), the host
+guard tests (`tests/host/test_proxy_guard.py`) and the browser acceptance suite.
+`make test-e2e` alone runs the suite; `make test-qnn` adds the full QNN training
+pass. The suite needs Node 22+ (`WebSocket`) and `CHROME_BIN` or a
+chromium/chrome on `PATH`, boots a clean profile, serves `site/` on a random
+port, and drives 17 scenarios through the real UI: SHA-256 seed branches, Bell
+0.5/0.5, Grover 96.1%, vault write/kill/read/rotate, reload persistence, legacy
+migration, bundle export/import across a reset, QKD key/send/rotate, scheduler
+RR q=4 metrics, cluster map-reduce verify and frozen completion time, self-heal
+restore, live tasks, the qminsky register machine, the audit viewer's pin and
+verify, and the audit chain. It fails on any `window.__errs` entry.
+
+Vault storage is IndexedDB (`site/qms_store.js`): `kv` holds node state and
+file metadata (name, sizes, IV only — no key or ciphertext copies), `shards`
+holds one record per node and a file's four shards commit in one transaction.
+Legacy `qms_vc_*` localStorage records are imported once on first open.
+`QMSVaultStore.integrity()` reports files below the repair threshold, and the
+app's Export/Import buttons move a whole vault (metadata + every shard) as one
+JSON bundle, which is how a pilot moves data between browser profiles or
+machines without a backend.
+
+Host services are gated for pilots: `--token` (or `QMS_PROXY_TOKEN`) requires a
+valid token on `/proxy`, `/img`, `/scan`, `/api/hop` and `/anchors`; open
+`/qminsky_os.html?token=<token>` once to receive the HttpOnly cookie.
+`--tokens-file` accepts `label:token` lines so a small pilot team has named
+tokens (labels are recorded with every host anchor). Per-client rate limits
+apply (120 proxy requests/10 s, 6 scans/min, 10 anchors/min), POST bodies are
+capped, and responses carry `X-Content-Type-Options: nosniff` and
+`Referrer-Policy: no-referrer`. Proxy targets that resolve to loopback,
+private, link-local or reserved addresses are refused by default; pass
+`--allow-private` only for local development. Keep the listener on 127.0.0.1
+unless a token is set and the exposure is intentional.
+
+Audit heads can be pinned outside the browser: the Audit Ledger's “Pin host”
+POSTs the current count/head to `/anchors`, which appends a JSON line to
+`--anchor-file` (default `~/.qms/anchors.jsonl`) and fsyncs it; “Verify host”
+re-checks the live chain against that host-side pin. This closes the
+profile-local-pin gap — the log and the pin no longer live in the same
+storage — and each record names the token label that wrote it.
+
+Per-user accounts and quotas: `tools/qms_accounts.py` manages an accounts JSON
+(`--accounts-file`), storing only SHA-256 token hashes and printing each token
+once. Quotas are per account: requests/min, scans/hour, anchors/hour,
+collab events/min for the relay, and proxy MB/day. The server reloads the file
+when its mtime changes, so `add`,
+`disable`, `enable` and `rotate` take effect without a restart; a disabled
+account gets 403, a rotated-out token stops working immediately, and quota
+violations return 429 with `Retry-After` and a JSON body naming the scope,
+limit and used count. Usage is appended to `--usage-file` and replayed into the
+rolling counters at startup, so a restart does not reset quotas. Clients can
+read their identity and usage from `/whoami`; the desktop shows the signed-in
+account in the top bar when the server provides one.
+
+Multi-session collaboration: two browsers (or two accounts) share a room
+through the host relay, not BroadcastChannel (which only spans one profile).
+`GET /collab/stream?room=…&sid=…&since=…` is an SSE stream authorized by the
+same cookie; `POST /collab/publish {room, sid, event}` appends one event and
+the server stamps `seq` plus the author's account label (a client cannot claim
+another identity). A room keeps the last 300 events plus the latest document
+snapshot, so a session that joins late receives the current text immediately
+and can replay what it missed; EventSource reconnects replay through
+`Last-Event-ID`. Guardrails: room names `[A-Za-z0-9._-]{1,64}`, 16 clients per
+room, 64 rooms (LRU), 96 KB per event, 256 KB per document, and
+`collab_per_min` (default 900) counted per account and rebuilt from the usage
+log after a restart. The Collaborative Editor joins room `meeting-notes` (room
+field in its header) and QKD Link joins `qkd-link`; both keep BroadcastChannel
+for same-profile tabs and dedupe the same message arriving over both
+transports by `msgId`. Cluster and Raft remain single-profile protocol
+simulations — they model nodes inside one browser, so relaying them would
+misrepresent what is being tested. Access logs redact `token=` so the
+bootstrap credential never lands in a log line.
+
+
+How the apps authenticate: the bootstrap response sets an HttpOnly,
+SameSite=Strict `qms_token` cookie (30-day Max-Age, so an installed desktop or
+a reopened tab still works; `rotate`/`disable` revoke it immediately because
+the server matches the hash). Every app transport — the Browser's
+`/proxy?url=…`, the Audit Ledger's `/anchors` POST/GET, the Nmap app's `/scan`,
+TinyBrowser's `/api/hop`, `innerHTML` images via `/img` — is a same-origin
+request and therefore authorized by that cookie, with no token in the page and
+no header plumbing per app. `site/qms_auth.js` adds the remaining pieces:
+it captures a `?token=` from the address bar once (then strips it), sends
+`X-QMS-Token` for hosts that authorize by header, and turns unsuccessful host
+responses into readable reasons — "not signed in…", "host service refused:
+account disabled", or "account quota reached: anchors_per_hour 1/1 — retry in
+3559s". `tests/host/test_app_transports.py` drives the real bootstrap with a
+cookie jar and asserts `/whoami`, `/proxy`, `/anchors` POST/GET work with the
+cookie alone while `/scan` without it is refused.
+

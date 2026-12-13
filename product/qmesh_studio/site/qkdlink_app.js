@@ -74,11 +74,14 @@
         var lastTable = null;
         var logLines = [];
         var timers = [];
+        var relay = null;
+        var msgSeq = 0;
+        var seen = {};
 
         body.innerHTML = '<div class="lab-app qkdlink-app">' +
           '<div class="lab-head">' +
             '<div><div class="lab-title">QKD Link — BB84 + AES-256-GCM</div>' +
-            '<div class="lab-sub">Alice/Bob windows · simulated qubits · Eve intercept · sifting · public sample · locally derived key · real AES-GCM messages</div></div>' +
+            '<div class="lab-sub">Alice/Bob sessions · host relay or local tabs · simulated qubits · Eve intercept · sifting · public sample · locally derived key · real AES-GCM messages</div></div>' +
             '<div class="lab-actions">' +
               '<button class="lab-btn primary" data-act="peer">Open peer window</button>' +
               '<button class="lab-btn" data-act="run">Run link</button>' +
@@ -159,9 +162,13 @@
           }).join('');
         }
         function send(kind, extra) {
-          if (!channel) return;
-          var msg = Object.assign({ type: kind, linkId: 'main', windowId: myId, ts: Date.now() }, extra || {});
-          try { channel.postMessage(msg); } catch (e) {}
+          if (!channel && !relay) return;
+          var msg = Object.assign({ type: kind, linkId: 'main', windowId: myId, ts: Date.now(),
+            msgId: myId + ':' + (++msgSeq) }, extra || {});
+          if (channel) { try { channel.postMessage(msg); } catch (e) {} }
+          if (relay && relay.status === 'live') {
+            relay.publish(msg).catch(function () { /* quota/network: status line shows relay state */ });
+          }
         }
         function roleText() { return role === 'auto' ? 'auto' : role; }
         function updateLinkUI() {
@@ -341,17 +348,26 @@
           }
         }
         function onMessage(ev) {
-          var d = ev.data;
-          if (!d || d.windowId === myId || d.linkId !== 'main') return;
+          var d = ev && ev.data ? ev.data : ev;
+          if (!d || typeof d !== 'object' || d.windowId === myId || d.linkId !== 'main') return;
+          if (d.msgId) {
+            if (seen[d.msgId]) return;
+            seen[d.msgId] = 1;
+            var keys = Object.keys(seen);
+            if (keys.length > 300) delete seen[keys[0]];
+          }
           if (d.type === 'qkd-alice') onAliceMessage(d);
           else if (d.type === 'qkd-bob') onBobMessage(d);
           else if (d.type === 'qkd-result') onResult(d);
           else if (d.type === 'qkd-announce') {
+            var firstContact = !peerId || peerId !== d.windowId;
             if (d.windowId !== myId) peerId = d.windowId;
             peerRole = d.role || '';
             if (role === 'auto' && peerId) role = myId < peerId ? 'Alice' : 'Bob';
             updateLinkUI();
-            send('qkd-announce', { role: roleText() });
+            // Answer once per newly seen peer; answering every announce made
+            // two windows ping-pong forever.
+            if (firstContact) send('qkd-announce', { role: roleText() });
           } else if (d.type === 'qkd-eve') {
             eveOn = !!d.eve;
             updateLinkUI();
@@ -370,12 +386,27 @@
           }
         }
         function boot() {
-          if (!channel) {
-            setStatus('BroadcastChannel unavailable. Serve QMinSky over http(s), not file://, so two windows can coordinate.', 'bad');
+          if (!channel && !window.QMSBus) {
+            setStatus('No collaboration transport: BroadcastChannel is unavailable and the host relay is not loaded. Serve QMinSky over http(s).', 'bad');
             return;
           }
+          if (window.QMSBus) {
+            relay = window.QMSBus.create({
+              room: 'qkd-link',
+              onEvent: function (ev) { onMessage(ev); },
+              onStatus: function (st, detail, bus) {
+                if (st === 'live') {
+                  logLine('Host relay live · room qkd-link · ' + ((bus && bus.label) || 'user'), 'ok');
+                  send('qkd-announce', { role: roleText() });
+                } else if (st === 'offline') {
+                  logLine('Host relay offline: ' + detail, 'warn');
+                }
+                updateLinkUI();
+              }
+            });
+          }
           window.addEventListener('message', onMessage);
-          channel.addEventListener('message', onMessage);
+          if (channel) channel.addEventListener('message', onMessage);
           // Auto-role: the smaller window id is Alice, the larger is Bob.
           // Both windows learn the peer from the announce handshake, so the
           // choice is asymmetric even when they start at the same time.
@@ -383,7 +414,7 @@
             if (role === 'auto' && peerId) role = myId < peerId ? 'Alice' : 'Bob';
             updateLinkUI();
             send('qkd-announce', { role: roleText() });
-            if (!peerId) setStatus('Waiting for a peer window… (open a second QKD Link window)', 'warn');
+            if (!peerId) setStatus('Waiting for a peer (another window, or a second browser in the relay room)…', 'warn');
           }, 1500);
           timers.push(setInterval(function () {
             if (role === 'auto' && peerId) role = myId < peerId ? 'Alice' : 'Bob';
@@ -392,7 +423,7 @@
               if (!key && !lastTable) setStatus('Alice ready. Click Run link to start the BB84 exchange.', 'ok');
             } else if (peerId && role === 'Bob') {
               if (!key && !lastTable) setStatus('Bob ready. Waiting for Alice to start the link.', 'ok');
-            } else setStatus('Waiting for a peer window…', 'warn');
+            } else setStatus('Waiting for a peer (another window or a second browser)…', 'warn');
           }, 1200));
           send('qkd-announce', { role: roleText() });
         }
@@ -428,11 +459,13 @@
         logLine('QKD link ready. Window ' + short(myId, 8) + ' role ' + roleText() + '.', 'ok');
         this._timers = timers;
         this._channel = channel;
+        this._relay = relay;
       },
 
       destroy: function () {
         if (this._timers) this._timers.forEach(clearInterval);
         if (this._channel) { try { this._channel.close(); } catch (e) {} }
+        if (this._relay) { try { this._relay.close(); } catch (e) {} }
       }
     };
     return app;

@@ -18,6 +18,7 @@
   var CHANNEL = 'qminsky-collab-v1';
   var STORE = 'qminsky:collab:doc:v1';
   var NAME_STORE = 'qminsky:collab:name:v1';
+  var ROOM_STORE = 'qminsky:collab:room:v1';
   var DEFAULT_TEXT =
     'QMinSky collaborative demo\n' +
     '\n' +
@@ -101,7 +102,12 @@
         var myId = stableId();
         var myName = '';
         try { myName = localStorage.getItem(NAME_STORE) || ''; } catch (e) {}
+        var autoName = false;
+        try { autoName = !localStorage.getItem(NAME_STORE); } catch (e) { autoName = true; }
         if (!myName) myName = 'User ' + (Math.random() < 0.5 ? 'A' : 'B');
+        var roomName = '';
+        try { roomName = localStorage.getItem(ROOM_STORE) || ''; } catch (e) {}
+        if (!roomName) roomName = 'meeting-notes';
         var myColor = colorFor(myId);
         var channel = null;
         try { channel = ('BroadcastChannel' in window) ? new BroadcastChannel(CHANNEL) : null; } catch (e) { channel = null; }
@@ -118,11 +124,15 @@
         var peerTexts = {};
         var timers = [];
         var logLines = [];
+        var relay = null;      // QMSBus room connection (host relay)
+        var msgSeq = 0;
+        var seen = {};         // msgId -> 1, dedupes the same message over two transports
+        var relayErrAt = 0;
 
         body.innerHTML = '<div class="lab-app collab-app">' +
           '<div class="lab-head">' +
             '<div><div class="lab-title">Collaborative Editor</div>' +
-            '<div class="lab-sub">two windows · same-origin BroadcastChannel · live presence · shared text · independent SHA-256 convergence</div></div>' +
+            '<div class="lab-sub">local tabs + host relay · live presence across sessions · shared text · independent SHA-256 convergence</div></div>' +
             '<div class="lab-actions">' +
               '<button class="lab-btn primary" data-act="peer">Open peer window</button>' +
               '<button class="lab-btn" data-act="reset">Reset document</button>' +
@@ -134,7 +144,8 @@
               '<div class="lab-panel-head"><div class="lab-panel-title">Shared document</div><span class="lab-pill lab-mono" data-peer-pill>solo</span></div>' +
               '<div class="collab-bar">' +
                 '<label class="collab-label">Name <input data-name class="collab-name" value="' + esc(myName) + '" spellcheck="false" /></label>' +
-                '<span class="collab-doc" data-docname>document: meeting-notes</span>' +
+                '<label class="collab-label">Room <input data-room class="collab-name" style="width:120px" value="' + esc(roomName) + '" spellcheck="false" /></label>' +
+                '<span class="collab-doc" data-docname>document: ' + esc(roomName) + '</span>' +
               '</div>' +
               '<textarea data-editor class="collab-editor" spellcheck="false">' + esc(DEFAULT_TEXT) + '</textarea>' +
               '<div class="collab-foot"><span data-caret>line 1, col 1</span><span data-sel>selection —</span><span data-hash class="lab-mono">hash —</span></div>' +
@@ -172,6 +183,7 @@
         var logEl = $('[data-log]');
         var editor = $('[data-editor]');
         var nameInput = $('[data-name]');
+        var roomEl = $('[data-room]');
         var caretEl = $('[data-caret]');
         var selEl = $('[data-sel]');
         var hashEl = $('[data-hash]');
@@ -190,10 +202,10 @@
           }).join('');
         }
         function send(kind, extra) {
-          if (!channel) return;
+          if (!channel && !relay) return;
           var msg = Object.assign({
             type: kind,
-            docId: 'meeting-notes',
+            docId: roomName,
             windowId: myId,
             name: state.name,
             color: state.color,
@@ -201,9 +213,19 @@
             version: state.version,
             text: state.text,
             caret: state.caret,
-            hash: hashText(state.text)
+            hash: hashText(state.text),
+            msgId: myId + ':' + (++msgSeq)
           }, extra || {});
-          try { channel.postMessage(msg); } catch (e) {}
+          if (channel) { try { channel.postMessage(msg); } catch (e) {} }
+          if (relay && relay.status === 'live') {
+            relay.publish(msg).catch(function (e) {
+              var now = Date.now();
+              if (now - relayErrAt > 5000) {
+                relayErrAt = now;
+                logLine('relay: ' + (e && e.message ? e.message : e), 'bad');
+              }
+            });
+          }
         }
         function persist() {
           try {
@@ -333,17 +355,44 @@
           send('presence', { caret: state.caret, hash: hashText(state.text), text: state.text });
         }
         function onMessage(ev) {
-          var d = ev.data;
-          if (!d || d.windowId === myId) return;
+          var d = ev && ev.data ? ev.data : ev;
+          if (!d || typeof d !== 'object') return;
+          if (d.windowId === myId) return;
+          if (d.msgId) {
+            if (seen[d.msgId]) return;   // the same edit can arrive over both transports
+            seen[d.msgId] = 1;
+            var keys = Object.keys(seen);
+            if (keys.length > 300) delete seen[keys[0]];
+          }
+          var viaRelay = !!(d.by && d.by.label);
           function remember() {
             peers[d.windowId] = {
-              name: d.name || 'Peer',
+              name: viaRelay ? d.by.label : (d.name || 'Peer'),
               color: d.color || colorFor(d.windowId),
               caret: d.caret || { line: 0, col: 0 },
               ts: d.ts || Date.now(),
               hash: d.hash || hashText(d.text || ''),
-              text: d.text || ''
+              text: d.text || '',
+              via: viaRelay ? 'host relay' : 'local tab'
             };
+          }
+          // The relay sends the room snapshot on connect/reconnect.
+          if (d.type === 'hello' && d.doc && typeof d.doc.text === 'string') {
+            var dn = (d.doc.by && d.doc.by.label) || 'peer';
+            var snap = {
+              windowId: d.doc.sid || ('doc:' + dn),
+              name: dn,
+              color: '#5fd7ff',
+              caret: { line: 1, col: 1 },
+              ts: d.doc.ts || Date.now(),
+              hash: hashText(d.doc.text),
+              text: d.doc.text
+            };
+            if (snap.text !== state.text) {
+              if (isNewer(snap, state)) applyState(snap, { force: false });
+              else send('sync', { text: state.text, version: state.version, ts: state.ts, caret: state.caret, hash: hashText(state.text) });
+            }
+            return;
           }
           if (d.type === 'state') {
             if (isNewer(d, state)) { remember(); applyState(d); }
@@ -358,12 +407,54 @@
             renderConvergence();
           }
         }
-        if (!channel) {
-          setStatus('BroadcastChannel unavailable. Serve QMinSky over http(s), not file://, so two windows can coordinate.', 'bad');
+        if (!channel && !window.QMSBus) {
+          setStatus('No collaboration transport: BroadcastChannel is unavailable and the host relay is not loaded. Serve QMinSky over http(s).', 'bad');
           editor.disabled = true;
-          logLine('BroadcastChannel is unavailable; collaboration cannot start.', 'bad');
+          logLine('No collaboration transport available; collaboration cannot start.', 'bad');
           return;
         }
+
+        function refreshStatus() {
+          var ids = Object.keys(peers).filter(function (id) { return Date.now() - (peers[id].ts || 0) < 8000; });
+          var mode;
+          if (relay) {
+            mode = relay.status === 'live'
+              ? 'relay live · ' + (relay.label || 'user')
+              : 'relay ' + relay.status;
+          } else {
+            mode = 'local tabs only';
+          }
+          if (ids.length) {
+            setStatus('Live with ' + ids.length + ' peer(s) · ' + mode + ' · version ' + state.version +
+              ' · SHA-256 diff ' + (hashText(state.text) === (peerHashEntry() && peerHashEntry().hash) ? '0' : 'pending'), 'ok');
+          } else if (!statusEl.classList.contains('bad')) {
+            setStatus('Solo in room ' + roomName + ' · ' + mode +
+              '. Open a second window, or another browser with the same room and token.', 'warn');
+          }
+        }
+
+        function makeRelay() {
+          if (!window.QMSBus) return null;
+          return window.QMSBus.create({
+            room: roomName,
+            onEvent: function (ev) { onMessage({ data: ev }); },
+            onStatus: function (st, detail, bus) {
+              if (st === 'live') {
+                logLine('Host relay live · room ' + roomName + ' · ' + ((bus && bus.label) || 'user'), 'ok');
+                if (autoName && bus && bus.label) {
+                  state.name = bus.label;
+                  if (nameInput) nameInput.value = state.name;
+                }
+                // Publish the local document so a room that starts empty (or a
+                // reconnect after the stream expired) keeps a fresh snapshot.
+                send('hello', { text: state.text, version: state.version, ts: state.ts, name: state.name, caret: state.caret, hash: hashText(state.text) });
+              } else if (st === 'offline') logLine('Host relay offline: ' + detail, 'warn');
+              else if (st === 'reconnecting') logLine('Host relay reconnecting…', 'warn');
+              refreshStatus();
+            }
+          });
+        }
+        relay = makeRelay();
 
         // Bootstrap from the shared localStorage mirror, then announce presence.
         var stored = readStore();
@@ -391,17 +482,11 @@
         timers.push(setInterval(function () {
           renderPresence();
           renderConvergence();
-          var ids = Object.keys(peers).filter(function (id) { return Date.now() - (peers[id].ts || 0) < 8000; });
-          if (ids.length) setStatus('Live with ' + ids.length + ' peer(s) · version ' + state.version + ' · SHA-256 diff ' + (hashText(state.text) === (peerHashEntry() && peerHashEntry().hash) ? '0' : 'pending'), 'ok');
-          else if (!statusEl.classList.contains('bad')) setStatus('Solo mode. Open a second window of this app to collaborate; both windows share the document and presence.', 'warn');
+          refreshStatus();
         }, 2500));
         timers.push(setTimeout(function () {
           render();
-          if (!Object.keys(peers).length) {
-            setStatus('Solo mode. Open a second window of this app to collaborate; both windows share the document and presence.', 'warn');
-          } else {
-            setStatus('Live with ' + Object.keys(peers).length + ' peer(s) · version ' + state.version + ' · diff ' + (hashText(state.text) === (peerHashEntry() && peerHashEntry().hash) ? '0' : 'pending'), 'ok');
-          }
+          refreshStatus();
         }, 1200));
         editor.addEventListener('input', onInput);
         editor.addEventListener('keyup', onPresence);
@@ -438,19 +523,39 @@
           send('state', { text: state.text, version: state.version, ts: Date.now(), caret: state.caret, name: state.name, hash: hashText(state.text) });
           logLine('Name changed to ' + state.name + '.', 'local');
         });
+        if (roomEl) {
+          roomEl.addEventListener('change', function () {
+            var v = (roomEl.value || '').trim().replace(/[^A-Za-z0-9._-]/g, '-').replace(/^-+|-+$/g, '').slice(0, 64) || 'meeting-notes';
+            if (v === roomName) { roomEl.value = v; return; }
+            roomName = v;
+            roomEl.value = v;
+            var docEl = $('[data-docname]');
+            if (docEl) docEl.textContent = 'document: ' + v;
+            try { localStorage.setItem(ROOM_STORE, v); } catch (e) {}
+            if (relay) { try { relay.close(); } catch (e) {} }
+            relay = makeRelay();
+            peers = {};
+            logLine('Switched to room ' + v + '.', 'ok');
+            send('hello', { text: state.text, version: state.version, ts: state.ts, caret: state.caret, hash: hashText(state.text) });
+            render();
+            refreshStatus();
+          });
+        }
 
         render();
         logLine('Collaborative editor ready. Window ' + short(myId, 8) + ' · ' + state.name + '.', 'ok');
         this._timers = timers;
         this._channel = channel;
+        this._relay = relay;
         if (!Object.keys(peers).length) {
-          setStatus('Solo mode. Open a second window of this app to collaborate; both windows share the document and presence.', 'warn');
+          refreshStatus();
         }
       },
 
       destroy: function () {
         if (this._timers) this._timers.forEach(clearInterval);
         if (this._channel) { try { this._channel.close(); } catch (e) {} }
+        if (this._relay) { try { this._relay.close(); } catch (e) {} }
       }
     };
     // Track timers/channel so destroy can clean them up.

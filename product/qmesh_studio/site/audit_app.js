@@ -14,6 +14,18 @@
     });
   }
   function short(h, n) { return h ? String(h).slice(0, n || 16) + '…' : '—'; }
+
+  // Host calls carry the QMS auth token when one is available (the HttpOnly
+  // cookie covers the common case) and turn 401/403/429 into a readable reason.
+  function hostFetch(url, opts) {
+    return (window.QMSAUTH && window.QMSAUTH.fetch) ? window.QMSAUTH.fetch(url, opts) : fetch(url, opts);
+  }
+  function hostWhy(resp, text) {
+    return (window.QMSAUTH && window.QMSAUTH.describe) ? window.QMSAUTH.describe(resp, text) : 'HTTP ' + resp.status;
+  }
+  function failed(r) {
+    return r.text().then(function (t) { throw new Error(hostWhy(r, t)); });
+  }
   function when(iso) {
     if (!iso) return '—';
     var d = new Date(iso);
@@ -53,6 +65,8 @@
               '<button class="btn primary" data-act="verify">Verify</button>' +
               '<button class="btn" data-act="pin">Pin head</button>' +
               '<button class="btn" data-act="verify-pinned">Verify pinned</button>' +
+              '<button class="btn" data-act="pin-host">Pin host</button>' +
+              '<button class="btn" data-act="verify-host">Verify host</button>' +
               '<button class="btn" data-act="export">Export</button>' +
               '<button class="btn danger" data-act="clear">Clear</button>' +
             '</div>' +
@@ -94,7 +108,7 @@
 
             '<div class="audit-panel">' +
               '<div class="panel-title">Anchor / tail truncation</div>' +
-              '<div class="app-hint">A log alone cannot detect a trimmed tail. Pin the current count/head to <span class="audit-mono">/tmp/audit_head.json</span>, then “Verify pinned” fails if the log is shortened or the head changes. The mission report carries the final head as an external pin.</div>' +
+              '<div class="app-hint">A log alone cannot detect a trimmed tail. Pin the current count/head to <span class="audit-mono">/tmp/audit_head.json</span>, then “Verify pinned” fails if the log is shortened or the head changes. “Pin host” also writes the head to the host-side /anchors log, which survives the browser profile; “Verify host” checks against it.</div>' +
               '<div class="audit-mono" data-anchor>No pin.</div>' +
             '</div>' +
           '</div>' +
@@ -141,6 +155,8 @@
         if (act === 'verify') { this.verifyLive(false); return; }
         if (act === 'pin') { this.pinHead(); return; }
         if (act === 'verify-pinned') { this.verifyLive(true); return; }
+        if (act === 'pin-host') { this.pinHost(); return; }
+        if (act === 'verify-host') { this.verifyHostPin(); return; }
         if (act === 'export') { this.exportLog(); return; }
         if (act === 'clear') { this.clearLog(); return; }
         if (act === 'drill') { this.runDrill(); return; }
@@ -324,6 +340,48 @@
         this.logApp('audit.head-pin', { actor: 'audit-app', process: 'audit', count: v.count, head: last.hash }, [{ path: '/tmp/audit_head.json' }], [window.QMSAudit.fileBinding('/tmp/audit_head.json')]);
         this.setBanner('Head pinned: count ' + v.count + ', head ' + short(last.hash, 24) + '. “Verify pinned” will detect truncation or a head change.', 'ok');
         this.render();
+      },
+
+      pinHost: function () {
+        var self = this;
+        var v = window.QMSAudit.verify(undefined, false);
+        if (!v.ok) { this.setBanner('Cannot pin: the live chain is not intact. ' + (v.firstError && v.firstError.error), 'bad'); return; }
+        var last = v.last;
+        var body = JSON.stringify({ count: v.count, head: last.hash, ts: new Date().toISOString(), key: window.QMSAudit.key });
+        hostFetch('/anchors', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: body })
+          .then(function (r) { return r.ok ? r.json() : failed(r); })
+          .then(function (j) {
+            var a = j.anchor || {};
+            self.logApp('audit.host-pin', { actor: 'audit-app', process: 'audit', count: a.count, head: a.head, at: a.at }, [], []);
+            self.render();
+            self.setBanner('Host pin stored: count ' + esc(a.count) + ', head ' + short(a.head, 24) + ' at ' + esc(a.at) + '.', 'ok');
+          })
+          .catch(function (e) {
+            var m = e && e.message ? e.message : String(e);
+            var hint = /Failed to fetch|NetworkError|load failed/i.test(m) ? ' (no host service at /anchors?)' : '';
+            self.setBanner('Host pin failed: ' + esc(m) + hint, 'bad');
+          });
+      },
+
+      verifyHostPin: function () {
+        var self = this;
+        hostFetch('/anchors', { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : failed(r); })
+          .then(function (j) {
+            if (!j.exists || !j.anchor) { self.setBanner('No host anchor yet. Click “Pin host” first.', 'warn'); return; }
+            var pin = j.anchor;
+            var v = window.QMSAudit.verify(undefined, true, pin, pin.count);
+            var summary = { pinned: true, source: 'host', count: v.count, totalCount: v.totalCount, ok: v.ok, chainOk: v.chainOk, fileOk: v.fileOk, errorCount: v.errorCount, firstError: v.firstError };
+            self.logApp('audit.verify-host-pinned', { actor: 'audit-app', process: 'audit', ok: v.ok, count: v.count }, [], [{ stream: 'summary', sha256: window.QMSAudit.hashText(JSON.stringify(summary)), bytes: JSON.stringify(summary).length }]);
+            self.render();
+            if (v.ok) self.setBanner('Verified against the host pin: ' + v.count + ' receipts, chain intact.', 'ok');
+            else self.setBanner('Host-pin verification failed: <b>' + esc(v.firstError && v.firstError.error) + '</b>.', 'bad');
+          })
+          .catch(function (e) {
+            var m = e && e.message ? e.message : String(e);
+            var hint = /Failed to fetch|NetworkError|load failed/i.test(m) ? ' (no host service at /anchors?)' : '';
+            self.setBanner('Host pin read failed: ' + esc(m) + hint, 'bad');
+          });
       },
 
       runDrill: function () {

@@ -243,10 +243,14 @@
     } else if (options.headers) {
       init.headers = options.headers;
     }
-    const resp = await fetch('/proxy?url=' + encodeURIComponent(url), init);
+    const doFetch = (root.QMSAUTH && root.QMSAUTH.fetch) ? root.QMSAUTH.fetch : fetch;
+    const resp = await doFetch('/proxy?url=' + encodeURIComponent(url), init);
     if (!resp.ok) {
       const text = await resp.text().catch(() => '');
-      throw new Error(`host proxy HTTP ${resp.status}${text ? ': ' + text.trim() : ''}`);
+      const why = (root.QMSAUTH && root.QMSAUTH.describe)
+        ? root.QMSAUTH.describe(resp, text)
+        : `host proxy HTTP ${resp.status}${text ? ': ' + text.trim() : ''}`;
+      throw new Error(why);
     }
     const raw = new Uint8Array(await resp.arrayBuffer());
     return { raw, meta: parseRawResponse(raw) };
