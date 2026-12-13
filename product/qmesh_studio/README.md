@@ -815,6 +815,13 @@ claims timing or energy measurements on real hardware.
 
 ## Limits
 
+Scheduler fairness: with 10 runnable processes the masked joint sampler is
+biased by the pid-derived phases, and some high-index bits were starved in a
+measured run (job8 appeared in every dispatch over 120 ticks while job6, job7
+and the trainer appeared in none). With 6 processes all bits are selected.
+The bias comes from the angle map, not from the mask (the mask renormalises
+correctly); it is a known open issue before claiming fairness at scale.
+
 Real SO(4) only: no complex phases, no 8/16-mode scaling, no loss/noise/
 drift, no calibration. The "phase plate" preset is a real 0.90 rad rotation
 on modes 2/3, not a complex single-mode phase; the studio's mesh is real
