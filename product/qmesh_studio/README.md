@@ -564,7 +564,28 @@ command prints the same caveat.
 
 `hybrid compare [file] [steps] [dModel] [layers]` runs all three modes on one
 corpus/seed and prints the val-loss ranking, parameter counts and ms/step. In a
-hidden tab the comparison keeps running on throttled timers and says so.
+hidden tab the comparison keeps running on throttled timers and says so; the
+reported ms/step is compute time inside the step loop, with wall time shown
+separately so throttled ticks are not mistaken for slow arithmetic.
+
+Training defaults changed with this pass:
+
+- **Warmup + cosine decay** are on by default (`lr` → `lr/10`, linear warmup of
+  5% of the run). `flat` disables the decay; `lr=0.003` overrides the base rate.
+- **Best-on-validation checkpoint**: validation is measured every `steps/8`
+  (minimum 25) and the lowest-loss parameter snapshot is restored before
+  sampling and reporting. This matters because a 100k model on the 742-char demo
+  corpus turns up after ~250 steps: measured 2.681 at step 250, 6.33 at step
+  1,000, restored 2.681. The final state is no longer reported as the result.
+- **Tanakh default lr is now 0.01, not 0.1.** At 800 steps with d32/L8 (103,916
+  params): lr 0.01 → val 2.6980, lr 0.1 → val 3.0454. Both are stable under the
+  schedule; 0.01 learns more per step.
+- The command warns when the parameter count exceeds the training-token count,
+  because that is exactly when the best checkpoint starts to matter.
+
+`test_hybrid_core.js` now also asserts the warmup/cosine shape (warmup reaches
+the base rate, decay is monotonic, the floor is `minLr`) and that `restoreBest`
+reproduces the snapshotted parameters exactly.
 Zero-token input (`llm train` on an empty file) now prints
 `llm train: corpus must be a non-empty string` and leaves the shell responsive;
 a 7-character corpus still auto-selects block 2 and trains.
@@ -649,14 +670,22 @@ tests (`test_qnn_core.js`, `test_seed_core.js`, `test_qnn_text.js`,
 ~3 min) on demand. `make test-e2e` alone runs the suite; `make test-qnn` adds
 the full QNN training pass. The suite needs Node 22+ (`WebSocket`) and
 `CHROME_BIN` or a chromium/chrome on `PATH`, boots a clean profile, serves
-`site/` on a random port, and drives 19 scenarios through the real UI: boot and
+`site/` on a random port, and drives 20 scenarios through the real UI: boot and
 24 app icons, crash isolation, SHA-256 seed branches, Bell 0.5/0.5, Grover
 96.1%, vault write/kill/read/rotate, reload persistence, legacy migration,
 bundle export/import across a reset, QKD key/send/rotate, scheduler RR q=4
 metrics, cluster map-reduce verify and frozen completion time, self-heal
-restore, the hybrid three-way comparison, live tasks, the qminsky register
-machine, the audit viewer's pin and verify, and the audit chain. It fails on
-any `window.__errs` entry.
+restore, the hybrid three-way comparison, the agent planning a cold goal and
+writing a real file, live tasks, the qminsky register machine, the audit
+viewer's pin and verify, and the audit chain. It fails on any `window.__errs`
+entry.
+
+The built-in `agent` command is deterministic first: `agent run <goal>` parses
+ordinary file instructions (write, append, read, list, copy, move, delete) and
+executes them on the OS filesystem with no model in the loop, so it works on a
+cold profile. `agent eval` scores eight held-out file tasks (8/8 via plans);
+`agent eval model` measures the same tasks with only the 31k-parameter GPT and
+is expected to be weak — the plan path is the shipped behaviour.
 
 Vault storage is IndexedDB (`site/qms_store.js`): `kv` holds node state and
 file metadata (name, sizes, IV only — no key or ciphertext copies), `shards`

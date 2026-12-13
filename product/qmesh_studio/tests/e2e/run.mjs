@@ -604,6 +604,43 @@ async function main() {
       assert(/Baseline 3 files/.test(t), 'baseline file count missing');
     });
 
+    await scenario('hybrid compare ranks three embeddings', async () => {
+      await openApp('terminal');
+      await cdp.evaluate(`(() => {
+        const i = document.querySelector('.terminal-input');
+        if (!i) return false;
+        i.focus();
+        i.value = 'hybrid compare demo 10 16 1';
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+        i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        return true;
+      })()`);
+      await waitFor(cdp, `document.querySelector('.windows-layer').innerText.includes('compare finished')`, 60000, 'hybrid compare');
+      const t = await cdp.evaluate(`document.querySelector('.windows-layer').innerText`);
+      assert(/quantum-train:/.test(t), 'quantum-train row missing');
+      assert(/val loss ranking/.test(t), 'ranking missing');
+      assert(/not a claim of a general quantum advantage/.test(t), 'caveat missing');
+    });
+
+    await scenario('agent plans a cold goal and writes a real file', async () => {
+      await openApp('terminal');
+      const send = async (line) => cdp.evaluate(`(() => {
+        const i = document.querySelector('.terminal-input');
+        if (!i) return false;
+        i.focus();
+        i.value = ${JSON.stringify(line)};
+        i.dispatchEvent(new Event('input', { bubbles: true }));
+        i.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }));
+        return true;
+      })()`);
+      await send('agent run put the text E2E AGENT into /tmp/agente2e/note.txt and read /tmp/agente2e/note.txt');
+      await waitFor(cdp, `document.querySelector('.windows-layer').innerText.includes('finished in 3 step(s)')`, 30000, 'agent plan run');
+      await send('cat /tmp/agente2e/note.txt');
+      await waitFor(cdp, `document.querySelector('.windows-layer').innerText.includes('E2E AGENT')`, 10000, 'agent file contents');
+      await send('agent eval plan');
+      await waitFor(cdp, `document.querySelector('.windows-layer').innerText.includes('score: 8/8')`, 30000, 'agent plan eval');
+    });
+
     await scenario('tasks shows live processes and ticks', async () => {
       await openApp('sysinfo');
       const t1 = await text();

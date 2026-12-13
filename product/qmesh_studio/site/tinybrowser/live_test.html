@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>tinybrowser live test</title></head>
+<body>
+<h1>tinybrowser live test</h1>
+<pre id="out">running…</pre>
+<script src="/tinybrowser/client.js"></script>
+<script>
+window.TinyBrowserApp.open().then(async (s) => {
+  const st = await s.navigate('https://example.com/');
+  document.getElementById('out').textContent = JSON.stringify({
+    ok: true,
+    url: st && st.url,
+    title: st && st.title,
+    htmlLen: st && (st.html || '').length,
+    shot: st && (st.screenshot || '').length,
+  }, null, 2);
+}).catch((e) => {
+  document.getElementById('out').textContent = 'ERR ' + (e && e.stack || e);
+});
+</script>
+</body></html>

@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>SVL browser reuse test</title>
+<style>body{font:14px monospace;padding:16px}</style>
+<script src="svl_browser.js?v=2"></script>
+<pre id="out">running...</pre>
+<script>
+(async () => {
+  const out = document.getElementById('out');
+  try {
+    const resp = await fetch('/testpage.html', { cache: 'no-store' });
+    const body = new Uint8Array(await resp.arrayBuffer());
+    const head = 'HTTP/1.1 ' + resp.status + ' OK\r\n' +
+      Array.from(resp.headers).map(([k, v]) => k + ': ' + v + '\r\n').join('') + '\r\n';
+    const headBytes = new TextEncoder().encode(head);
+    const raw = new Uint8Array(headBytes.length + body.length);
+    raw.set(headBytes, 0);
+    raw.set(body, headBytes.length);
+    const wasm = new Uint8Array(await (await fetch('browser.wasm?v=2', { cache: 'no-store' })).arrayBuffer());
+    const r1 = await SvlBrowser.runResponse(raw, wasm);
+    const r2 = await SvlBrowser.runResponse(raw, wasm);
+    const r3 = await SvlBrowser.runResponse(raw, wasm);
+    out.textContent = JSON.stringify({
+      rc: r1.rc,
+      rcDom: r1.rcDom,
+      stable: r1.output === r2.output && r2.output === r3.output &&
+              r1.dom === r2.dom && r2.dom === r3.dom,
+      outLen: r1.output.length,
+      domLen: r1.dom.length,
+      links: (r1.output.match(/^LINK /gm) || []).length,
+      hasHeapReset: typeof SvlBrowser.runResponse === 'function',
+      head: r1.output.slice(0, 120),
+      domHead: r1.dom.slice(0, 120)
+    }, null, 2);
+  } catch (e) {
+    out.textContent = 'ERROR ' + (e && e.stack || e);
+  }
+})();
+</script>

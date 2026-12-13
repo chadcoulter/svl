@@ -368,9 +368,26 @@
       }
       let da;
       if (embed.mode === 'quantum') {
-        const J = quantumJacobian(e.a, embed.qQubits, embed.qLayers, embed.fixedParams, qDim);
+        const circuit = embed.qTheta ? P.qTheta : embed.fixedParams;
+        const J = quantumJacobian(e.a, embed.qQubits, embed.qLayers, circuit, qDim);
         da = new Float64Array(qDim);
         for (let c = 0; c < qDim; c++) for (let j = 0; j < qDim; j++) da[j] += dFeat[c] * J[c * qDim + j];
+        if (embed.qTheta) {
+          // Exact parameter-shift for the trainable circuit angles. The
+          // encoding angles are multiplied by pi inside the circuit, so the
+          // encoding Jacobian keeps its pi/2 scale while a raw circuit angle
+          // shifts by +/- pi/2 and divides by two.
+          const nTheta = embed.qTheta.length;
+          for (let k = 0; k < nTheta; k++) {
+            const pp = Float64Array.from(circuit); pp[k] += Math.PI / 2;
+            const pm = Float64Array.from(circuit); pm[k] -= Math.PI / 2;
+            const fp = quantumFeatures(QNN.evalDistribution(pp, embed.qQubits, embed.qLayers, e.a), embed.qQubits, qDim);
+            const fm = quantumFeatures(QNN.evalDistribution(pm, embed.qQubits, embed.qLayers, e.a), embed.qQubits, qDim);
+            let s = 0;
+            for (let c = 0; c < qDim; c++) s += dFeat[c] * (fp[c] - fm[c]) * 0.5;
+            grads.qTheta[k] += s;
+          }
+        }
       } else {
         da = dFeat;
       }
@@ -405,7 +422,8 @@
         }
         let feats;
         if (embed.mode === 'quantum') {
-          const probs = QNN.evalDistribution(embed.fixedParams, embed.qQubits, embed.qLayers, a);
+          const circuit = embed.qTheta ? P.qTheta : embed.fixedParams;
+          const probs = QNN.evalDistribution(circuit, embed.qQubits, embed.qLayers, a);
           feats = quantumFeatures(probs, embed.qQubits, qDim);
         } else {
           feats = a;
@@ -559,12 +577,16 @@
 
   // ------------------------------------------------------------------- model
 
-  // A fixed, deterministic ansatz for the quantum feature map.  The trainable
-  // parameters are the classical projections qW/qProj; the quantum circuit is
-  // a fixed feature map, so its parameter-shift Jacobian is exact but cheap.
+  // A deterministic ansatz for the quantum feature map.  By default the
+  // circuit is fixed and the trainable parameters are the classical
+  // projections qW/qProj.  With config.quantumTrainable the 12 circuit
+  // angles are added to the parameter set and updated with exact
+  // parameter-shift gradients, which makes it a true hybrid embedding.
+  const Q_QUBITS = 3;
+  const Q_LAYERS = 2;
   const Q_FIXED = (() => {
     const rnd = QNN.mulberry32(0x51ed270b);
-    const p = QNN.buildParams(3, 2);
+    const p = QNN.buildParams(Q_QUBITS, Q_LAYERS);
     for (let i = 0; i < p.length; i++) p[i] = (rnd() * 2 - 1) * 0.55;
     return p;
   })();
@@ -598,12 +620,14 @@
     let embed = null;
     if (config.embedMode) {
       const qDim = config.qDim || 3;
+      const trainable = config.quantumTrainable === true;
       embed = {
         mode: config.embedMode,
         qDim,
-        qQubits: 3,
-        qLayers: 2,
-        fixedParams: Q_FIXED,
+        qQubits: Q_QUBITS,
+        qLayers: Q_LAYERS,
+        fixedParams: trainable ? null : Q_FIXED,
+        qTheta: trainable ? Float64Array.from(Q_FIXED) : null,
         qW: randn(rng, dModel * qDim, 1 / Math.sqrt(dModel)),
         qProj: randn(rng, dModel * qDim, 1 / Math.sqrt(dModel)),
         qBias: zeros(dModel),
@@ -611,6 +635,7 @@
       add('qW', embed.qW);
       add('qProj', embed.qProj);
       add('qBias', embed.qBias);
+      if (trainable) add('qTheta', embed.qTheta);
     }
     const model = {
       config, P, params, embed,
@@ -626,6 +651,7 @@
     if (config.embedMode) {
       const qDim = config.qDim || 3;
       n += 2 * dModel * qDim + dModel;
+      if (config.quantumTrainable) n += Q_QUBITS * Q_LAYERS * 2;
     }
     for (let l = 0; l < layers; l++) {
       n += 2 * dModel;             // ln1 g/b
@@ -647,6 +673,11 @@
     const batchSize = opts.batch == null ? 8 : opts.batch;
     const weightDecay = opts.weightDecay == null ? 0.01 : opts.weightDecay;
     const clip = opts.clip == null ? 1.0 : opts.clip;
+    const totalSteps = opts.totalSteps || 0;
+    const warmup = Math.max(0, opts.warmup == null ? 0 : opts.warmup);
+    const minLr = opts.minLr == null ? lr * 0.1 : opts.minLr;
+    const useCosine = opts.cosine !== false && totalSteps > 0;
+    const evalEvery = Math.max(0, opts.evalEvery || 0);
     const model = createModel(config, opts.seed || 1);
     const grads = zeroGrads(model);
     const m = model.params.map((p) => zeros(p.data.length));
@@ -679,6 +710,16 @@
       return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     }
 
+    // Effective learning rate: linear warmup, then cosine decay to minLr.
+    // With no totalSteps (tests, benchmarks) this is the constant base lr.
+    function currentLr() {
+      if (warmup > 0 && stepCount < warmup) return lr * (stepCount + 1) / warmup;
+      if (!useCosine) return lr;
+      const span = Math.max(1, totalSteps - warmup);
+      const t = Math.min(1, Math.max(0, (stepCount - warmup) / span));
+      return minLr + 0.5 * (lr - minLr) * (1 + Math.cos(Math.PI * t));
+    }
+
     function step() {
       const { inputs, targets } = sampleBatch();
       for (let i = 0; i < model.params.length; i++) grads[model.params[i].name].fill(0);
@@ -704,6 +745,7 @@
         for (const p of model.params) { const g = grads[p.name]; for (let i = 0; i < g.length; i++) g[i] *= s; }
       }
       stepCount++;
+      const lrNow = currentLr();
       const b1 = 0.9, b2 = 0.999, eps = 1e-8;
       for (let i = 0; i < model.params.length; i++) {
         const p = model.params[i];
@@ -715,10 +757,13 @@
           vi[k] = b2 * vi[k] + (1 - b2) * gi * gi;
           const mh = mi[k] / (1 - Math.pow(b1, stepCount));
           const vh = vi[k] / (1 - Math.pow(b2, stepCount));
-          p.data[k] -= lr * mh / (Math.sqrt(vh) + eps);
-          if (weightDecay) p.data[k] -= lr * weightDecay * p.data[k];
+          p.data[k] -= lrNow * mh / (Math.sqrt(vh) + eps);
+          // Circuit angles are not decayed toward zero: that would bias the
+          // ansatz to the identity rather than regularize it.
+          if (weightDecay && p.name !== 'qTheta') p.data[k] -= lrNow * weightDecay * p.data[k];
         }
       }
+      if (evalEvery > 0 && stepCount % evalEvery === 0) evaluateBest({ tokens: valTokens });
       return loss;
     }
 
@@ -793,8 +838,30 @@
       return out;
     }
 
+    // Best-on-validation checkpoint. The end of a run is not necessarily the
+    // best model: late divergence on a small corpus is common, so keep the
+    // lowest-val snapshot and restore it before sampling or reporting.
+    let best = null;
+    function evaluateBest(dataset) {
+      const e = evaluate(dataset || { tokens: valTokens });
+      if (!best || e.loss < best.loss) {
+        best = {
+          loss: e.loss, ppl: e.ppl, accuracy: e.accuracy, step: stepCount,
+          params: model.params.map((p) => p.data.slice()),
+        };
+      }
+      return e;
+    }
+    function restoreBest() {
+      if (!best) return null;
+      for (let i = 0; i < model.params.length; i++) model.params[i].data.set(best.params[i]);
+      return best;
+    }
+
     return {
-      model, config, step, evaluate, generate,
+      model, config, step, evaluate, generate, evaluateBest, restoreBest,
+      get best() { return best; },
+      get lr() { return currentLr(); },
       get stepCount() { return stepCount; },
       get params() { return model.params; },
     };

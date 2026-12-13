@@ -3516,6 +3516,8 @@ function hybridUsage() {
     L('  steps 10-2000 (default 300); dModel 16-128 (default 64); layers 1-6 (default 4)', 'dim'),
     L('  embedding defaults to quantum (fixed 3-qubit feature map); quantum-train also trains the 12 circuit angles', 'dim'),
     L('  classical is the matched control; hybrid compare runs all three at one budget', 'dim'),
+    L('  options: lr=0.003 overrides the learning rate; flat disables cosine decay', 'dim'),
+    L('  default: linear warmup + cosine decay, best-on-validation checkpoint restored before sampling', 'dim'),
     L('  hybrid compare [file] [steps] [dModel] [layers]', 'dim'),
     L('  hybrid sample [prompt] [n] [temperature]   generate from the last hybrid model', 'dim'),
     L('  hybrid train > /hybrid_report.txt   redirect the report', 'dim'),
@@ -3599,7 +3601,8 @@ function llmTrainAsync(args, sh, redirectPath, append) {
     while (step < vals.steps && performance.now() - t0 < 100) { lastLoss = trainer.step(); step++; }
     if (step < vals.steps) {
       while (nextReport <= step && nextReport < vals.steps) {
-        emit(`step ${nextReport}/${vals.steps} · loss ${lastLoss.toFixed(4)} · ${Math.round(performance.now() - started)} ms`, 'dim');
+        const bestNow = trainer.best;
+        emit(`step ${nextReport}/${vals.steps} · loss ${lastLoss.toFixed(4)} · lr ${trainer.lr.toFixed(5)}${bestNow ? ` · best ${bestNow.loss.toFixed(4)}` : ''} · ${Math.round(performance.now() - started)} ms`, 'dim');
         nextReport += 100;
       }
       setTimeout(chunk, 0);
@@ -3648,9 +3651,20 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
     else mode = m;
     ni++;
   }
-  if (ni !== args.length) return [L(`hybrid train: unexpected argument '${args[ni]}' (try hybrid help)`, 'err')];
-  let lr = 0.01;
-  if (path === 'tanakh') lr = 0.1;
+  let lrOverride = null;
+  let useCosine = true;
+  while (ni < args.length) {
+    const tok = args[ni];
+    const lm = /^lr=([0-9.]+)$/.exec(tok);
+    if (lm) {
+      const v = Number(lm[1]);
+      if (!(v > 0 && v <= 1)) return [L(`hybrid train: lr must be in (0, 1], got '${tok}'`, 'err')];
+      lrOverride = v; ni++; continue;
+    }
+    if (tok === 'flat') { useCosine = false; ni++; continue; }
+    return [L(`hybrid train: unexpected argument '${tok}' (try hybrid help)`, 'err')];
+  }
+  let lr = lrOverride == null ? 0.01 : lrOverride;
   let corpus;
   if (path === 'tanakh') {
     if (!OS.llmTanakh) return [L('hybrid train tanakh: corpus still loading, retry in a moment', 'err')];
@@ -3668,7 +3682,12 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
   }
   const cfg = { vocab: prepared.vocabSize, block: prepared.block, dModel: vals.dModel, heads: 8, layers: vals.layers, embedMode: mode, qDim: 3, quantumTrainable: trainable };
   if (cfg.dModel % cfg.heads !== 0) return [L(`hybrid train: dModel ${vals.dModel} not divisible by 8 heads`, 'err')];
-  const trainer = LLMCore.createTrainer(prepared, cfg, { lr, batch: 8, seed: 1 });
+  const warmup = Math.min(20, Math.max(1, Math.floor(vals.steps * 0.05)));
+  const evalEvery = Math.max(25, Math.floor(vals.steps / 8));
+  const trainer = LLMCore.createTrainer(prepared, cfg, {
+    lr, batch: 8, seed: 1, totalSteps: vals.steps, warmup,
+    minLr: lr * 0.1, evalEvery, cosine: useCosine,
+  });
   OS.hybridTrainer = trainer;
   OS.hybridPrepared = prepared;
   const lines = [];
@@ -3677,6 +3696,10 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
   const before = trainer.evaluate(prepared.val);
   emit(`hybrid train: vocab ${prepared.vocabSize} block ${prepared.block} dModel ${vals.dModel} heads 8 layers ${vals.layers} embedding ${mode}${trainable ? ' (trainable circuit)' : ''} params ${LLMCore.countParams(cfg)}`, 'dim');
   emit(`val loss before ${before.loss.toFixed(4)}`, 'dim');
+  emit(`schedule: ${useCosine ? 'cosine' : 'flat'} lr ${lr}${useCosine ? ' → ' + (lr * 0.1).toFixed(4) : ''} · warmup ${warmup} · eval every ${evalEvery} · best-on-val checkpoint`, 'dim');
+  if (LLMCore.countParams(cfg) > prepared.train.tokens.length) {
+    emit(`note: ${LLMCore.countParams(cfg)} params for ${prepared.train.tokens.length} training tokens — on a corpus this small validation can turn up after a few hundred steps; the best checkpoint is restored before sampling`, 'dim');
+  }
   let step = 0;
   let paused = false;
   let lastLoss = NaN;
@@ -3696,15 +3719,20 @@ function hybridTrainAsync(args, sh, redirectPath, append) {
     while (step < vals.steps && performance.now() - t0 < 100) { lastLoss = trainer.step(); step++; }
     if (step < vals.steps) {
       while (nextReport <= step && nextReport < vals.steps) {
-        emit(`step ${nextReport}/${vals.steps} · loss ${lastLoss.toFixed(4)} · ${Math.round(performance.now() - started)} ms`, 'dim');
+        const bestNow = trainer.best;
+        emit(`step ${nextReport}/${vals.steps} · loss ${lastLoss.toFixed(4)} · lr ${trainer.lr.toFixed(5)}${bestNow ? ` · best ${bestNow.loss.toFixed(4)}` : ''} · ${Math.round(performance.now() - started)} ms`, 'dim');
         nextReport += 100;
       }
       setTimeout(chunk, 0);
       return;
     }
-    const after = trainer.evaluate(prepared.val);
+    let after = trainer.evaluate(prepared.val);
+    const best = trainer.best;
+    let restored = false;
+    if (best && best.loss < after.loss) { trainer.restoreBest(); after = trainer.evaluate(prepared.val); restored = true; }
     const sample = hybridGenerateWithFallback(trainer, 'QMin', 40, { temperature: 0.8, topK: 10, seed: 1 });
     emit(`val loss after ${after.loss.toFixed(4)} (ppl ${after.ppl.toFixed(2)})`, 'ok');
+    if (best) emit(`best val ${best.loss.toFixed(4)} @ step ${best.step}${restored ? ' — restored' : ' (final state kept)'}`, 'dim');
     emit(`trained ${step} steps in ${Math.round(performance.now() - started)} ms`, 'dim');
     emit(`sample: ${JSON.stringify(sample.text)}`, 'out');
     if (redirectPath) {
@@ -3752,7 +3780,7 @@ function hybridCompareAsync(args, sh, redirectPath, append) {
   const lines = [];
   const emit = (text, cls) => { lines.push({ text: String(text), cls: cls || 'out' }); sh.printLine(text, cls || 'out'); };
   const rows = [];
-  let mi = -1, step = 0, trainer = null, before = null, t0 = 0, cfg = null;
+  let mi = -1, step = 0, trainer = null, before = null, t0 = 0, busy = 0, cfg = null;
   const started = performance.now();
   emit(`hybrid compare: vocab ${prepared.vocabSize} block ${prepared.block} dModel ${vals.dModel} heads 8 layers ${vals.layers} · ${vals.steps} steps · batch 8 · lr 0.01 · seed 1`, 'dim');
   function beginNext() {
@@ -3772,9 +3800,13 @@ function hybridCompareAsync(args, sh, redirectPath, append) {
     const name = modes[mi][0], trainable = modes[mi][1];
     cfg = { vocab: prepared.vocabSize, block: prepared.block, dModel: vals.dModel, heads: 8, layers: vals.layers,
       embedMode: name === 'classical' ? 'classical' : 'quantum', qDim: 3, quantumTrainable: trainable };
-    trainer = LLMCore.createTrainer(prepared, cfg, { lr: 0.01, batch: 8, seed: 1 });
+    const warm = Math.min(10, Math.max(1, Math.floor(vals.steps * 0.1)));
+    trainer = LLMCore.createTrainer(prepared, cfg, {
+      lr: 0.01, batch: 8, seed: 1, totalSteps: vals.steps, warmup: warm,
+      minLr: 0.001, evalEvery: Math.max(5, Math.floor(vals.steps / 2)),
+    });
     before = trainer.evaluate(prepared.val);
-    step = 0; t0 = performance.now();
+    step = 0; t0 = performance.now(); busy = 0;
     emit(`  ${name}: ${LLMCore.countParams(cfg)} params · val ${before.loss.toFixed(4)}`, 'dim');
     return true;
   }
@@ -3785,13 +3817,18 @@ function hybridCompareAsync(args, sh, redirectPath, append) {
       notedHidden = true;
       emit('note: this tab is hidden, so timers are throttled; the comparison continues in slow ticks', 'dim');
     }
-    const slice = performance.now();
-    while (step < vals.steps && performance.now() - slice < 80) { trainer.step(); step++; }
+    const spent0 = performance.now();
+    while (step < vals.steps && performance.now() - spent0 < 80) { trainer.step(); step++; }
+    busy += performance.now() - spent0;
     if (step < vals.steps) { setTimeout(chunk, 0); return; }
-    const after = trainer.evaluate(prepared.val);
+    const afterRaw = trainer.evaluate(prepared.val);
     const ms = performance.now() - t0;
-    rows.push({ name: modes[mi][0], params: LLMCore.countParams(cfg), before: before.loss, after: after.loss, ppl: after.ppl, msPer: ms / vals.steps });
-    emit(`  ${modes[mi][0]}: val ${before.loss.toFixed(4)} -> ${after.loss.toFixed(4)} · ppl ${after.ppl.toFixed(2)} · ${Math.round(ms)} ms`, 'ok');
+    const msPer = busy / vals.steps;
+    const best = trainer.best;
+    if (best && best.loss < afterRaw.loss) trainer.restoreBest();
+    const after = best && best.loss < afterRaw.loss ? trainer.evaluate(prepared.val) : afterRaw;
+    rows.push({ name: modes[mi][0], params: LLMCore.countParams(cfg), before: before.loss, after: after.loss, ppl: after.ppl, msPer });
+    emit(`  ${modes[mi][0]}: val ${before.loss.toFixed(4)} -> ${after.loss.toFixed(4)} · ppl ${after.ppl.toFixed(2)} · ${msPer.toFixed(1)} ms/step compute (${Math.round(ms)} ms wall)${best ? ` · best ${best.loss.toFixed(4)} @ ${best.step}` : ''}`, 'ok');
     if (modes[mi][1]) { OS.hybridTrainer = trainer; OS.hybridPrepared = prepared; }
     trainer = null;
     if (beginNext()) setTimeout(chunk, 0);
