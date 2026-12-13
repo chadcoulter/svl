@@ -1463,5 +1463,29 @@
     return dec.decode(rep.texts[0] || new Uint8Array());
   }
 
-  global.GitSVL = { run, dispatch, selftest, encode: (s) => enc.encode(s) };
+  // Standalone `diff a b` in the shell: the kernel computes the line ops, the
+  // host formats them as a unified diff.
+  async function diffFiles(aText, bText, aLabel, bLabel, opts) {
+    const ab = enc.encode(String(aText));
+    const bb = enc.encode(String(bText));
+    const rep = await invoke('diff_main', cat(be32(ab.length), ab, be32(bb.length), bb));
+    const ops = rep.dlines.map(([kind, bytes]) => ({ kind, text: dec.decode(bytes) }));
+    const out = [];
+    if (opts && opts.stat) {
+      const ins = ops.filter((o) => o.kind === '+').length;
+      const del = ops.filter((o) => o.kind === '-').length;
+      out.push(L(` ${aLabel} -> ${bLabel} | ${ins + del} ${'+'.repeat(Math.min(ins, 40))}${'-'.repeat(Math.min(del, 40))}`, 'out'));
+      out.push(L(` 1 file changed, ${ins} insertion${ins === 1 ? '' : 's'}(+), ${del} deletion${del === 1 ? '' : 's'}(-)`, 'dim'));
+      return out;
+    }
+    out.push(L(`--- ${aLabel}`, 'dim'), L(`+++ ${bLabel}`, 'dim'));
+    if (rep.diff_meta && rep.diff_meta.fallback) {
+      out.push(L(`diff: ${rep.diff_meta.old}x${rep.diff_meta.new} lines, using whole-file replacement`, 'dim'));
+    }
+    if (ops.every((o) => o.kind === ' ')) return [L('(files are identical)', 'dim')];
+    out.push(...formatHunks(ops, 3));
+    return out;
+  }
+
+  global.GitSVL = { run, dispatch, selftest, diffFiles, encode: (s) => enc.encode(s) };
 })(window);
