@@ -1,0 +1,837 @@
+// wg_core.svl — workgroup identity/connection database engine.
+//
+// SVL owns the schema, records, authorization decisions and the compact
+// snapshot format.  The host (proxy_server.py) owns transport, credential
+// verification and the durable file; it passes the whole database as a
+// length-prefixed int array and writes the snapshot returned by wg_save.
+//
+// Record layout (one 192-word slot):
+//   0 kind, 1 id, 2 ref_a, 3 ref_b, 4 role, 5 state,
+//   6 created_at, 7 updated_at,
+//   8 text_a_len, 9..72 text_a (64 UTF-8 byte words),
+//   73 text_b_len, 74..169 text_b (96 UTF-8 byte words),
+//   170..177 fingerprint (8 words), 178..191 reserved.
+//
+// kinds: 1 user, 2 workgroup, 3 connection, 4 device.
+// connection state: 0 pending, 1 active, 2 revoked.
+
+module wg_core {
+  const MAGIC: int = 1464288322
+  const VERSION: int = 1
+  const HEADER_WORDS: int = 32
+  const SLOT_WORDS: int = 192
+  const TEXT_A: int = 64
+  const TEXT_B: int = 96
+  const FP_WORDS: int = 8
+  const MAX_SLOTS: int = 2048
+
+  func slot_off(slot: int) type int {
+    return HEADER_WORDS + slot * SLOT_WORDS
+  }
+
+  func bytes_eq(a: [int], alen: int, b: [int], blen: int) type int {
+    if alen != blen then { return 0 }
+    let i: int = 0
+    while i < alen {
+      if a[i] != b[i] then { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  func copy_text(db: [int], slot: int, text_off: int, text: [int], tlen: int,
+                max_text: int) type int {
+    let base: int = slot_off(slot) + text_off - 1
+    if tlen < 0 || tlen > max_text then { return -1 }
+    let i: int = 0
+    while i < max_text {
+      db[base + 1 + i] = 0
+      i += 1
+    }
+    db[base] = tlen
+    i = 0
+    while i < tlen {
+      db[base + 1 + i] = text[i]
+      i += 1
+    }
+    return 0
+  }
+
+  func read_text(db: [int], slot: int, text_off: int, out: [int], out_cap: int,
+                max_text: int) type int {
+    let base: int = slot_off(slot) + text_off - 1
+    let tlen: int = db[base]
+    if tlen < 0 || tlen > max_text || tlen > out_cap then { return -1 }
+    let i: int = 0
+    while i < tlen {
+      out[i] = db[base + 1 + i]
+      i += 1
+    }
+    return tlen
+  }
+
+  func alloc_slot(db: [int], slot_count: int) type int {
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 0 then { return s }
+      s += 1
+    }
+    return -1
+  }
+
+  func find_slot(db: [int], slot_count: int, kind: int, id: int) type int {
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == kind && db[slot_off(s) + 1] == id then { return s }
+      s += 1
+    }
+    return -1
+  }
+
+  func wg_user_id(db: [int], name: [int], namelen: int) type int {
+    let slot_count: int = db[2]
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 1 then {
+        let tlen: int = db[slot_off(s) + 8]
+        if tlen == namelen then {
+          let ok: int = 1
+          let i: int = 0
+          while i < namelen {
+            if db[slot_off(s) + 9 + i] != name[i] then { ok = 0 }
+            i += 1
+          }
+          if ok == 1 then { return db[slot_off(s) + 1] }
+        }
+      }
+      s += 1
+    }
+    return 0
+  }
+
+  func wg_workgroup_id(db: [int], slug: [int], slen: int) type int {
+    let slot_count: int = db[2]
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 2 then {
+        let tlen: int = db[slot_off(s) + 8]
+        if tlen == slen then {
+          let ok: int = 1
+          let i: int = 0
+          while i < slen {
+            if db[slot_off(s) + 9 + i] != slug[i] then { ok = 0 }
+            i += 1
+          }
+          if ok == 1 then { return db[slot_off(s) + 1] }
+        }
+      }
+      s += 1
+    }
+    return 0
+  }
+
+  func wg_create_user(db: [int], name: [int], namelen: int, display: [int],
+                     displen: int, auth_ref: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    if namelen < 0 || namelen > TEXT_A || displen < 0 || displen > TEXT_B then { return -1 }
+    let existing: int = wg_user_id(db, name, namelen)
+    if existing != 0 then { return existing }
+    let s: int = alloc_slot(db, slot_count)
+    if s < 0 then { return -1 }
+    let base: int = slot_off(s)
+    db[base] = 1
+    db[base + 1] = db[7]
+    db[base + 2] = auth_ref
+    db[base + 3] = 0
+    db[base + 4] = 0
+    db[base + 5] = 0
+    db[base + 6] = now
+    db[base + 7] = now
+    if copy_text(db, s, 9, name, namelen, TEXT_A) < 0 then { return -1 }
+    if copy_text(db, s, 74, display, displen, TEXT_B) < 0 then { return -1 }
+    db[7] = db[7] + 1
+    db[3] = db[3] + 1
+    return db[base + 1]
+  }
+
+  func wg_create_workgroup(db: [int], slug: [int], slen: int, name: [int],
+                          namelen: int, owner_id: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    if slen < 1 || slen > TEXT_A || namelen < 1 || namelen > TEXT_B then { return -1 }
+    if wg_workgroup_id(db, slug, slen) != 0 then { return 0 }
+    let s: int = alloc_slot(db, slot_count)
+    if s < 0 then { return -1 }
+    let base: int = slot_off(s)
+    db[base] = 2
+    db[base + 1] = db[8]
+    db[base + 2] = owner_id
+    db[base + 3] = 0
+    db[base + 4] = 0
+    db[base + 5] = 0
+    db[base + 6] = now
+    db[base + 7] = now
+    if copy_text(db, s, 9, slug, slen, TEXT_A) < 0 then { return -1 }
+    if copy_text(db, s, 74, name, namelen, TEXT_B) < 0 then { return -1 }
+    db[8] = db[8] + 1
+    db[4] = db[4] + 1
+    let cid: int = wg_request(db, db[base + 1], owner_id, zeros(TEXT_A), 0, now)
+    if cid < 0 then { return -1 }
+    let cs: int = find_slot(db, slot_count, 3, cid)
+    if cs < 0 then { return -1 }
+    db[slot_off(cs) + 4] = 2
+    db[slot_off(cs) + 5] = 1
+    db[slot_off(cs) + 7] = now
+    return db[base + 1]
+  }
+
+  func wg_save(db: [int], out: [int], cap: int) type int {
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    let o: int = 0
+    let i: int = 0
+    while i < HEADER_WORDS {
+      if o + i >= cap then { return -1 }
+      out[o + i] = db[i]
+      i += 1
+    }
+    o += HEADER_WORDS
+    let slot_count: int = db[2]
+    let s: int = 0
+    while s < slot_count {
+      let base: int = slot_off(s)
+      let kind: int = db[base]
+      if kind != 0 then {
+        if o + 8 + 1 + TEXT_A + 1 + TEXT_B + FP_WORDS > cap then { return -1 }
+        let j: int = 0
+        while j < 8 {
+          out[o + j] = db[base + j]
+          j += 1
+        }
+        o += 8
+        let alen: int = db[base + 8]
+        out[o] = alen
+        o += 1
+        let k: int = 0
+        while k < alen {
+          out[o + k] = db[base + 9 + k]
+          k += 1
+        }
+        o += alen
+        let blen: int = db[base + 73]
+        out[o] = blen
+        o += 1
+        let k2: int = 0
+        while k2 < blen {
+          out[o + k2] = db[base + 74 + k2]
+          k2 += 1
+        }
+        o += blen
+        let f: int = 0
+        while f < FP_WORDS {
+          out[o + f] = db[base + 170 + f]
+          f += 1
+        }
+        o += FP_WORDS
+      }
+      s += 1
+    }
+    return o
+  }
+
+  func wg_load(db: [int], src: [int], nwords: int) type int {
+    if nwords < HEADER_WORDS then { return -1 }
+    if src[0] != MAGIC || src[1] != VERSION then { return -1 }
+    let slot_count: int = src[2]
+    if slot_count <= 0 || slot_count > MAX_SLOTS then { return -1 }
+    // A snapshot must be reloaded into a database of the same capacity; the
+    // kernel only owns the capacity it was created with.
+    if slot_count != db[2] then { return -1 }
+    // Clear the destination, then install the header and live records.
+    let total: int = HEADER_WORDS + slot_count * SLOT_WORDS
+    let i: int = 0
+    while i < total {
+      db[i] = 0
+      i += 1
+    }
+    let j: int = 0
+    while j < HEADER_WORDS {
+      db[j] = src[j]
+      j += 1
+    }
+    let o: int = HEADER_WORDS
+    let users: int = 0
+    let wgs: int = 0
+    let conns: int = 0
+    let devs: int = 0
+    while o < nwords {
+      if o + 8 > nwords then { return -1 }
+      let kind: int = src[o]
+      let id: int = src[o + 1]
+      let ref_a: int = src[o + 2]
+      let ref_b: int = src[o + 3]
+      let role: int = src[o + 4]
+      let state: int = src[o + 5]
+      let created: int = src[o + 6]
+      let updated: int = src[o + 7]
+      if kind < 1 || kind > 4 then { return -1 }
+      if id <= 0 then { return -1 }
+      if find_slot(db, slot_count, kind, id) >= 0 then { return -1 }
+      o += 8
+      if o + 1 > nwords then { return -1 }
+      let alen: int = src[o]
+      o += 1
+      if o + alen > nwords then { return -1 }
+      if alen > TEXT_A then { return -1 }
+      let s: int = alloc_slot(db, slot_count)
+      if s < 0 then { return -1 }
+      let base: int = slot_off(s)
+      db[base] = kind
+      db[base + 1] = id
+      db[base + 2] = ref_a
+      db[base + 3] = ref_b
+      db[base + 4] = role
+      db[base + 5] = state
+      db[base + 6] = created
+      db[base + 7] = updated
+      db[base + 8] = alen
+      let k: int = 0
+      while k < alen {
+        db[base + 9 + k] = src[o + k]
+        k += 1
+      }
+      o += alen
+      if o + 1 > nwords then { return -1 }
+      let blen: int = src[o]
+      o += 1
+      if o + blen > nwords then { return -1 }
+      if blen > TEXT_B then { return -1 }
+      if kind == 3 then {
+        if role < 0 || role > 2 || state < 0 || state > 2 then { return -1 }
+      } else {
+        if role != 0 || state != 0 then { return -1 }
+      }
+      db[base + 73] = blen
+      let k2: int = 0
+      while k2 < blen {
+        db[base + 74 + k2] = src[o + k2]
+        k2 += 1
+      }
+      o += blen
+      if o + FP_WORDS > nwords then { return -1 }
+      let f: int = 0
+      while f < FP_WORDS {
+        db[base + 170 + f] = src[o + f]
+        f += 1
+      }
+      o += FP_WORDS
+      if kind == 1 then { users = users + 1 } else {
+        if kind == 2 then { wgs = wgs + 1 } else {
+          if kind == 3 then { conns = conns + 1 } else {
+            if kind == 4 then { devs = devs + 1 }
+          }
+        }
+      }
+    }
+    // Every reference must resolve after the whole snapshot is known: a
+    // workgroup needs its owner and an owner connection, a connection needs
+    // its user and workgroup, and no user/workgroup pair may appear twice.
+    let s: int = 0
+    while s < slot_count {
+      let base: int = slot_off(s)
+      let kind: int = db[base]
+      if kind == 2 then {
+        if find_slot(db, slot_count, 1, db[base + 2]) < 0 then { return -1 }
+        let owner: int = db[base + 2]
+        let wgid: int = db[base + 1]
+        let has_owner_conn: int = 0
+        let u: int = 0
+        while u < slot_count {
+          let ub: int = slot_off(u)
+          if db[ub] == 3 && db[ub + 2] == wgid && db[ub + 3] == owner then {
+            has_owner_conn = 1
+          }
+          u += 1
+        }
+        if has_owner_conn == 0 then { return -1 }
+        // Slugs are unique: two workgroups with the same slug would make
+        // /api/wg/join ambiguous.
+        let other: int = 0
+        while other < slot_count {
+          let ob: int = slot_off(other)
+          if db[ob] == 2 && other != s then {
+            let oa_len: int = db[ob + 8]
+            let sa_len: int = db[base + 8]
+            if oa_len == sa_len then {
+              let k: int = 0
+              let same: int = 1
+              while k < oa_len {
+                if db[ob + 9 + k] != db[base + 9 + k] then { same = 0 }
+                k += 1
+              }
+              if same == 1 then { return -1 }
+            }
+          }
+          other += 1
+        }
+      } else {
+        if kind == 3 then {
+          if find_slot(db, slot_count, 1, db[base + 3]) < 0 then { return -1 }
+          if find_slot(db, slot_count, 2, db[base + 2]) < 0 then { return -1 }
+          // Duplicate live/revoked rows for the same pair: the kernel only
+          // reuses a single connection per pair, so this is corrupt.
+          let dup: int = 0
+          let e: int = 0
+          while e < slot_count {
+            if e != s then {
+              let eb: int = slot_off(e)
+              if db[eb] == 3 && db[eb + 2] == db[base + 2] && db[eb + 3] == db[base + 3] then {
+                dup = 1
+              }
+            }
+            e += 1
+          }
+          if dup == 1 then { return -1 }
+        }
+      }
+      s += 1
+    }
+    db[3] = users
+    db[4] = wgs
+    db[5] = conns
+    db[6] = devs
+    return 0
+  }
+
+  func wg_request(db: [int], workgroup_id: int, user_id: int, device: [int],
+                  devlen: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    if devlen < 0 || devlen > TEXT_A then { return -1 }
+    let ws: int = find_slot(db, slot_count, 2, workgroup_id)
+    if ws < 0 then { return -1 }
+    if db[ws * 0 + slot_off(ws) + 5] != 0 then { return -1 }
+    // Existing connection for this user/workgroup?  Return it (idempotent).
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 2] == workgroup_id &&
+         db[slot_off(s) + 3] == user_id then {
+        if db[slot_off(s) + 5] == 2 then { return -1 }
+        return db[slot_off(s) + 1]
+      }
+      s += 1
+    }
+    let ns: int = alloc_slot(db, slot_count)
+    if ns < 0 then { return -1 }
+    let base: int = slot_off(ns)
+    db[base] = 3
+    db[base + 1] = db[9]
+    db[base + 2] = workgroup_id
+    db[base + 3] = user_id
+    db[base + 4] = 0
+    db[base + 5] = 0
+    db[base + 6] = now
+    db[base + 7] = now
+    if copy_text(db, ns, 9, device, devlen, TEXT_A) < 0 then { return -1 }
+    db[9] = db[9] + 1
+    db[5] = db[5] + 1
+    return db[base + 1]
+  }
+
+  // Re-request after a revoke or leave.  A revoked connection is reused as a
+  // fresh pending request with role reset to member, so a user is never stuck
+  // behind a dead connection row.  New users fall through to wg_request.
+  func wg_rejoin(db: [int], workgroup_id: int, user_id: int, device: [int],
+                devlen: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    if devlen < 0 || devlen > TEXT_A then { return -1 }
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 2] == workgroup_id &&
+         db[slot_off(s) + 3] == user_id &&
+         db[slot_off(s) + 5] == 2 then {
+        let base: int = slot_off(s)
+        db[base + 4] = 0
+        db[base + 5] = 0
+        db[base + 7] = now
+        if copy_text(db, s, 9, device, devlen, TEXT_A) < 0 then { return -1 }
+        return db[base + 1]
+      }
+      s += 1
+    }
+    return wg_request(db, workgroup_id, user_id, device, devlen, now)
+  }
+
+  func wg_approve(db: [int], conn_id: int, admin_id: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    let cs: int = find_slot(db, slot_count, 3, conn_id)
+    if cs < 0 then { return -1 }
+    let base: int = slot_off(cs)
+    if db[base + 5] != 0 then { return -1 }
+    let wg_id: int = db[base + 2]
+    if wg_role_in(db, admin_id, wg_id) < 1 then { return -1 }
+    db[base + 5] = 1
+    db[base + 7] = now
+    return conn_id
+  }
+
+  func wg_reject(db: [int], conn_id: int, admin_id: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    let cs: int = find_slot(db, slot_count, 3, conn_id)
+    if cs < 0 then { return -1 }
+    let base: int = slot_off(cs)
+    if db[base + 5] != 0 then { return -1 }
+    let wg_id: int = db[base + 2]
+    if wg_role_in(db, admin_id, wg_id) < 1 then { return -1 }
+    db[base + 5] = 2
+    db[base + 7] = now
+    return conn_id
+  }
+
+  func wg_revoke(db: [int], conn_id: int, actor_id: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    let cs: int = find_slot(db, slot_count, 3, conn_id)
+    if cs < 0 then { return -1 }
+    let base: int = slot_off(cs)
+    if db[base + 5] != 1 then { return -1 }
+    let wg_id: int = db[base + 2]
+    let user_id: int = db[base + 3]
+    let can: int = wg_role_in(db, actor_id, wg_id)
+    if can < 1 && actor_id != user_id then { return -1 }
+    db[base + 5] = 2
+    db[base + 7] = now
+    return conn_id
+  }
+
+  func wg_set_role(db: [int], conn_id: int, actor_id: int, role: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    if role < 0 || role > 2 then { return -1 }
+    let cs: int = find_slot(db, slot_count, 3, conn_id)
+    if cs < 0 then { return -1 }
+    let base: int = slot_off(cs)
+    if db[base + 5] != 1 then { return -1 }
+    let wg_id: int = db[base + 2]
+    // Role changes are an owner-only operation.  Letting an admin promote
+    // themselves or another admin would let one account seize control of the
+    // workgroup, so require the owner connection here.
+    if wg_role_in(db, actor_id, wg_id) != 2 then { return -1 }
+    db[base + 4] = role
+    db[base + 7] = now
+    return conn_id
+  }
+
+  func wg_add_member(db: [int], workgroup_id: int, actor_id: int, user_id: int,
+                     role: int, now: int) type int {
+    let slot_count: int = db[2]
+    if db[0] != MAGIC || db[1] != VERSION then { return -1 }
+    if role < 0 || role > 2 then { return -1 }
+    let ws: int = find_slot(db, slot_count, 2, workgroup_id)
+    if ws < 0 then { return -1 }
+    if db[slot_off(ws) + 5] != 0 then { return -1 }
+    let actor_role: int = wg_role_in(db, actor_id, workgroup_id)
+    if actor_role < 1 then { return -1 }
+    // Only the owner can create another owner; an admin granting owner
+    // rights would be an escalation path.
+    if role == 2 && actor_role != 2 then { return -1 }
+    let existing: int = -1
+    let existing_state: int = -1
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 2] == workgroup_id &&
+         db[slot_off(s) + 3] == user_id then {
+        existing = db[slot_off(s) + 1]
+        existing_state = db[slot_off(s) + 5]
+      }
+      s += 1
+    }
+    if existing >= 0 && existing_state == 1 then {
+      return wg_set_role(db, existing, actor_id, role, now)
+    }
+    if existing >= 0 && existing_state == 0 then {
+      let base: int = slot_off(existing)
+      db[base + 4] = role
+      db[base + 5] = 1
+      db[base + 7] = now
+      return existing
+    }
+    let cid: int = wg_request(db, workgroup_id, user_id, zeros(TEXT_A), 0, now)
+    if cid < 0 then { return -1 }
+    if role > 0 then {
+      let ok: int = wg_approve(db, cid, actor_id, now)
+      if ok < 0 then { return -1 }
+    }
+    return cid
+  }
+
+  func wg_role_in(db: [int], user_id: int, workgroup_id: int) type int {
+    let slot_count: int = db[2]
+    let best: int = -1
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 2] == workgroup_id &&
+         db[slot_off(s) + 3] == user_id &&
+         db[slot_off(s) + 5] == 1 then {
+        let r: int = db[slot_off(s) + 4]
+        if r > best then { best = r }
+      }
+      s += 1
+    }
+    return best
+  }
+
+  func wg_members(db: [int], user_id: int, out: [int], cap: int) type int {
+    let slot_count: int = db[2]
+    let n: int = 0
+    let s: int = 0
+    while s < slot_count {
+      if n >= cap then { return -1 }
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 3] == user_id &&
+         db[slot_off(s) + 5] == 1 then {
+        out[n] = db[slot_off(s) + 1]
+        n += 1
+      }
+      s += 1
+    }
+    return n
+  }
+
+  func wg_pending_for(db: [int], user_id: int, out: [int], cap: int) type int {
+    let slot_count: int = db[2]
+    let n: int = 0
+    let s: int = 0
+    while s < slot_count {
+      if n >= cap then { return -1 }
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 3] == user_id &&
+         db[slot_off(s) + 5] == 0 then {
+        out[n] = db[slot_off(s) + 1]
+        n += 1
+      }
+      s += 1
+    }
+    return n
+  }
+
+  func wg_workgroups_for(db: [int], user_id: int, out: [int], cap: int) type int {
+    let slot_count: int = db[2]
+    let n: int = 0
+    let s: int = 0
+    while s < slot_count {
+      if n >= cap then { return -1 }
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 3] == user_id &&
+         (db[slot_off(s) + 5] == 0 || db[slot_off(s) + 5] == 1) then {
+        let wg: int = db[slot_off(s) + 2]
+        let seen: int = 0
+        let k: int = 0
+        while k < n {
+          if out[k] == wg then { seen = 1 }
+          k += 1
+        }
+        if seen == 0 then {
+          out[n] = wg
+          n += 1
+        }
+      }
+      s += 1
+    }
+    return n
+  }
+
+  func wg_connection_get(db: [int], conn_id: int, out: [int], cap: int) type int {
+    let slot_count: int = db[2]
+    let cs: int = find_slot(db, slot_count, 3, conn_id)
+    if cs < 0 then { return -1 }
+    let base: int = slot_off(cs)
+    let devlen: int = db[base + 8]
+    let notelen: int = db[base + 73]
+    let p: int = 0
+    if p + 8 > cap then { return -1 }
+    out[p] = db[base + 1]; p += 1
+    out[p] = db[base + 2]; p += 1
+    out[p] = db[base + 3]; p += 1
+    out[p] = db[base + 4]; p += 1
+    out[p] = db[base + 5]; p += 1
+    out[p] = db[base + 6]; p += 1
+    out[p] = db[base + 7]; p += 1
+    if p + 1 > cap then { return -1 }
+    out[p] = devlen
+    p += 1
+    if p + devlen > cap then { return -1 }
+    let k: int = 0
+    while k < devlen {
+      out[p + k] = db[base + 9 + k]
+      k += 1
+    }
+    p += devlen
+    if p + 1 > cap then { return -1 }
+    out[p] = notelen
+    p += 1
+    if p + notelen > cap then { return -1 }
+    let k2: int = 0
+    while k2 < notelen {
+      out[p + k2] = db[base + 74 + k2]
+      k2 += 1
+    }
+    p += notelen
+    return p
+  }
+
+  func wg_user_get(db: [int], user_id: int, out: [int], cap: int) type int {
+    let slot_count: int = db[2]
+    let us: int = find_slot(db, slot_count, 1, user_id)
+    if us < 0 then { return -1 }
+    let base: int = slot_off(us)
+    let namelen: int = db[base + 8]
+    let displen: int = db[base + 73]
+    let p: int = 0
+    if p + 5 > cap then { return -1 }
+    out[p] = db[base + 1]; p += 1
+    out[p] = db[base + 2]; p += 1
+    out[p] = db[base + 5]; p += 1
+    out[p] = db[base + 6]; p += 1
+    out[p] = db[base + 7]; p += 1
+    if p + 1 > cap then { return -1 }
+    out[p] = namelen
+    p += 1
+    if p + namelen > cap then { return -1 }
+    let k: int = 0
+    while k < namelen {
+      out[p + k] = db[base + 9 + k]
+      k += 1
+    }
+    p += namelen
+    if p + 1 > cap then { return -1 }
+    out[p] = displen
+    p += 1
+    if p + displen > cap then { return -1 }
+    let k2: int = 0
+    while k2 < displen {
+      out[p + k2] = db[base + 74 + k2]
+      k2 += 1
+    }
+    p += displen
+    return p
+  }
+
+  func wg_workgroup_get(db: [int], wg_id: int, out: [int], cap: int) type int {
+    let slot_count: int = db[2]
+    let ws: int = find_slot(db, slot_count, 2, wg_id)
+    if ws < 0 then { return -1 }
+    let base: int = slot_off(ws)
+    let slen: int = db[base + 8]
+    let namelen: int = db[base + 73]
+    let p: int = 0
+    if p + 5 > cap then { return -1 }
+    out[p] = db[base + 1]; p += 1
+    out[p] = db[base + 2]; p += 1
+    out[p] = db[base + 5]; p += 1
+    out[p] = db[base + 6]; p += 1
+    out[p] = db[base + 7]; p += 1
+    if p + 1 > cap then { return -1 }
+    out[p] = slen
+    p += 1
+    if p + slen > cap then { return -1 }
+    let k: int = 0
+    while k < slen {
+      out[p + k] = db[base + 9 + k]
+      k += 1
+    }
+    p += slen
+    if p + 1 > cap then { return -1 }
+    out[p] = namelen
+    p += 1
+    if p + namelen > cap then { return -1 }
+    let k2: int = 0
+    while k2 < namelen {
+      out[p + k2] = db[base + 74 + k2]
+      k2 += 1
+    }
+    p += namelen
+    return p
+  }
+
+
+  func wg_user_by_auth(db: [int], auth_ref: int) type int {
+    let slot_count: int = db[2]
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 1 && db[slot_off(s) + 2] == auth_ref then {
+        return db[slot_off(s) + 1]
+      }
+      s += 1
+    }
+    return 0
+  }
+
+  func wg_workgroups_all(db: [int], out: [int], cap: int) type int {
+    let slot_count: int = db[2]
+    let n: int = 0
+    let s: int = 0
+    while s < slot_count {
+      if n >= cap then { return -1 }
+      if db[slot_off(s)] == 2 && db[slot_off(s) + 5] == 0 then {
+        out[n] = db[slot_off(s) + 1]
+        n += 1
+      }
+      s += 1
+    }
+    return n
+  }
+
+  func wg_connections_for(db: [int], workgroup_id: int, out: [int], cap: int,
+                          include_pending: int) type int {
+    let slot_count: int = db[2]
+    let n: int = 0
+    let s: int = 0
+    while s < slot_count {
+      if n >= cap then { return -1 }
+      let state: int = db[slot_off(s) + 5]
+      let match_conn: int = 0
+      if include_pending == 1 then {
+        match_conn = 1
+      } else {
+        if include_pending == 2 then {
+          if state == 0 then { match_conn = 1 }
+        } else {
+          if state == 1 then { match_conn = 1 }
+        }
+      }
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 2] == workgroup_id &&
+         match_conn != 0 then {
+        out[n] = db[slot_off(s) + 1]
+        n += 1
+      }
+      s += 1
+    }
+    return n
+  }
+
+  func wg_new(cap: int) type int {
+    if cap <= 0 || cap > MAX_SLOTS then { return -1 }
+    let db: int = zeros(HEADER_WORDS + cap * SLOT_WORDS)
+    db[0] = MAGIC
+    db[1] = VERSION
+    db[2] = cap
+    db[3] = 0
+    db[4] = 0
+    db[5] = 0
+    db[6] = 0
+    db[7] = 1
+    db[8] = 1
+    db[9] = 1
+    db[10] = 1
+    return db
+  }
+}

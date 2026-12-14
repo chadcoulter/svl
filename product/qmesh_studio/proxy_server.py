@@ -68,6 +68,10 @@ import os
 import queue
 import socket
 
+# 8001 is the SSH/VNC bridge (SSH_BRIDGE_PORT); the workgroup server
+# listens on 8765 by default.  Keep the upstream separate from the bridge.
+WG_UPSTREAM = os.environ.get("WG_UPSTREAM", "http://127.0.0.1:8765")
+
 PROXY_TOKEN = ""            # set from --token / QMS_PROXY_TOKEN
 ALLOW_PRIVATE = False       # set from --allow-private / QMS_ALLOW_PRIVATE
 PROTECTED_PATHS = ("/proxy", "/img", "/scan", "/api/hop", "/anchors",
@@ -1500,8 +1504,66 @@ class ProxyHandler(SimpleHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def _is_wg_path(self, path: str) -> bool:
+        return (path == "/wg.html"
+                or path in ("/wg_app.js", "/wg.css")
+                or path.startswith("/api/wg/"))
+
+    def _wg_proxy(self, method: str = "GET", body: bytes | None = None) -> None:
+        """Proxy the workgroup app/API to its own server, preserving cookies.
+
+        The browser sees the workgroup app on port 8000; the workgroup server
+        listens on WG_UPSTREAM (8765 by default; 8001 is the SSH bridge).  Forwarding the original Host
+        and X-Forwarded-* headers keeps its same-origin CSRF check happy.
+        """
+        upstream = urlsplit(WG_UPSTREAM)
+        if not upstream.hostname:
+            self._fail(502, "workgroup upstream is not configured")
+            return
+        conn_cls = http.client.HTTPSConnection if upstream.scheme == "https" else http.client.HTTPConnection
+        conn = conn_cls(upstream.hostname, upstream.port or (443 if upstream.scheme == "https" else 80), timeout=20)
+        headers = {
+            "Host": self.headers.get("Host") or f"{upstream.hostname}:{conn.port}",
+            "Accept": self.headers.get("Accept") or "*/*",
+            "Connection": "close",
+            "X-Forwarded-Host": self.headers.get("Host") or "",
+            "X-Forwarded-Proto": self.headers.get("X-Forwarded-Proto") or ("https" if upstream.scheme == "https" else "http"),
+        }
+        for h in ("Cookie", "Content-Type", "Origin", "Referer", "Authorization", "Accept-Language"):
+            v = self.headers.get(h)
+            if v:
+                headers[h] = v
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+            headers.setdefault("Content-Type", "application/json")
+        try:
+            conn.request(method, self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+            resp_body = resp.read()
+            out_headers = resp.getheaders()
+            status = resp.status
+        except Exception as exc:  # connection refused, timeout, bad upstream
+            self._fail(502, f"workgroup proxy error: {exc}")
+            return
+        finally:
+            conn.close()
+        self.send_response(status)
+        for k, v in out_headers:
+            lk = k.lower()
+            if lk in HOP_BY_HOP or lk in ("content-length", "transfer-encoding"):
+                continue
+            self.send_header(k, v)
+        self.send_header("Content-Length", str(len(resp_body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if method != "HEAD":
+            self.wfile.write(resp_body)
+
     def do_GET(self):  # noqa: N802 (http.server naming)
         path = self.path.split("?", 1)[0]
+        if self._is_wg_path(path):
+            self._wg_proxy("GET")
+            return
         if path == "/logout":
             self._logout_post()
             return
@@ -1563,6 +1625,11 @@ class ProxyHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if self._is_wg_path(path):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else None
+            self._wg_proxy("POST", body)
+            return
         if path == "/login":
             self._login_post()
             return

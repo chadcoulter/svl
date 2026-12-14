@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Workgroups</title>
+  <link rel="stylesheet" href="/wg.css">
+</head>
+<body>
+  <main id="loginView" class="loginWrap" hidden>
+    <section class="loginCard">
+      <div class="brandMark" aria-hidden="true">W</div>
+      <h1>Workgroups</h1>
+      <p class="muted">Sign in with your existing QMinSky account to create, join and manage workgroups.</p>
+      <form id="loginForm" autocomplete="on">
+        <label for="username">Username</label>
+        <input id="username" name="username" autocomplete="username" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button id="loginButton" type="submit">Sign in</button>
+        <p id="loginError" class="error" role="alert" hidden></p>
+      </form>
+      <p class="fine">Passwords are checked by the QMS account store. This app never stores them.</p>
+    </section>
+  </main>
+
+  <main id="appView" hidden>
+    <header class="topbar">
+      <div class="brand"><span class="brandMark small" aria-hidden="true">W</span><span>Workgroups</span></div>
+      <div class="topbarRight">
+        <span id="whoami" class="muted"></span>
+        <button id="logoutButton" class="ghost" type="button">Sign out</button>
+      </div>
+    </header>
+
+    <div class="layout">
+      <section class="panel spanTwo">
+        <div class="panelHead">
+          <h2>Your workgroups</h2>
+          <span id="yourCount" class="pill"></span>
+        </div>
+        <div id="yourWorkgroups" class="cardGrid"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panelHead">
+          <h2>Awaiting your approval</h2>
+          <span id="approvalCount" class="pill"></span>
+        </div>
+        <div id="approvals" class="stack"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panelHead">
+          <h2>Your requests</h2>
+          <span id="pendingCount" class="pill"></span>
+        </div>
+        <div id="pending" class="stack"></div>
+      </section>
+
+      <section class="panel spanTwo">
+        <div class="panelHead">
+          <h2>Discover workgroups</h2>
+          <span id="publicCount" class="pill"></span>
+        </div>
+        <div id="public" class="cardGrid"></div>
+      </section>
+
+      <section class="panel spanTwo">
+        <div class="panelHead">
+          <h2>Create a workgroup</h2>
+        </div>
+        <form id="createForm" class="inlineForm">
+          <input id="newSlug" placeholder="slug (a-z, 0-9, . -)" required maxlength="64">
+          <input id="newName" placeholder="Display name" required maxlength="96">
+          <button type="submit">Create</button>
+        </form>
+        <p id="createError" class="error" role="alert" hidden></p>
+      </section>
+    </div>
+  </main>
+
+  <div id="membersBackdrop" class="backdrop" hidden>
+    <section class="modal" role="dialog" aria-modal="true" aria-labelledby="membersTitle">
+      <div class="panelHead">
+        <h2 id="membersTitle">Members</h2>
+        <button id="membersClose" class="ghost" type="button">Close</button>
+      </div>
+      <div id="membersBody" class="stack"></div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <script src="/wg_app.js"></script>
+</body>
+</html>

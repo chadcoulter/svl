@@ -79,6 +79,7 @@ test-host:
 	$(PYTHON) tests/host/test_accounts.py
 	$(PYTHON) tests/host/test_app_transports.py
 	$(PYTHON) tests/host/test_collab_relay.py
+	$(PYTHON) tests/host/test_workgroups.py
 
 # The pilot gate: wasm/model verification + core tests + host + real-browser e2e.
 check: verify test-core test-host test-e2e

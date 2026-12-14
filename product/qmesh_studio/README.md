@@ -887,6 +887,27 @@ validation accuracy (below 0.8/0.7) and an ensemble of up to 5 models chosen
 on validation; nothing here
 claims timing or energy measurements on real hardware.
 
+## Workgroups
+
+`product/qmesh_studio` also runs a small SSO-style workgroup service:
+`python3 wg_server.py --port 8765` serves `/wg.html` and a JSON API. Login uses
+the QMS account store; an HttpOnly `wg_session` cookie carries the browser
+session. A workgroup has owner/admin/member roles, join requests, approvals,
+revocations and re-joins; all schema, state transitions and authorization are
+in the SVL kernel `wg_core.svl` (compiled to `site/wg_core.wasm`), with
+`wg_db.py` as the host bridge and `wg_server.py` as the HTTP layer. Full API,
+run instructions and limits are in [docs/workgroups.md](docs/workgroups.md).
+The server persists an atomic `WGB1` snapshot, signs browsers out on restart
+(sessions are in-memory), and rate-limits password failures per IP/username.
+
+The app ships inside the QMinSky OS: launch **Workgroups** (W icon) from the
+desktop or Start menu. It embeds `/wg.html` in a same-origin iframe, and
+`proxy_server.py` forwards `/wg.html`, `/wg_app.js`, `/wg.css` and `/api/wg/*`
+to the workgroup server (:8765 by default; 8001 is the SSH bridge, not the
+workgroup server). Verified in the OS at the shipped 780×437 viewport: alice
+signs in and creates a group; carol requests to join and sees `Request pending`;
+alice approves; carol then sees Bravo Four as `MEMBER` with 3 members.
+
 ## Files
 
 - `qmesh.svl` — the six-MZI table and qsim kernels.
@@ -900,6 +921,16 @@ claims timing or energy measurements on real hardware.
   `tools/verify_session.py` — the standalone verifier (no project imports).
 - `site/sandbox_app.js` — the App Sandbox: iframe jail, capability broker,
   operator consent, receipted allow/deny.
+- `wg_core.svl` / `site/wg_core.wasm` — workgroup records, roles, join
+  approval/revocation/rejoin, and the `WGB1` snapshot.
+- `wg_db.py` — Wasmtime host bridge (array marshalling, atomic snapshots,
+  per-request arena reset).
+- `wg_server.py` — HTTP host: QMS login, `wg_session` cookie/CSRF, token auth,
+  rate limits, JSON routes.
+- `site/wg.html`, `site/wg_app.js`, `site/wg.css` — workgroup login/dashboard
+  UI (create, discover, join, approve, members, roles, revoke).
+- `tests/host/test_workgroups.py` — end-to-end workgroup HTTP/restart/rate-limit
+  test; wired into `make test-host`.
 
 ## Limits
 
