@@ -335,9 +335,9 @@ async function main() {
       }
     };
 
-    await scenario('boot renders 26 app icons', async () => {
+    await scenario('boot renders 27 app icons', async () => {
       const n = await cdp.evaluate(`document.querySelectorAll('.desktop-icon').length`);
-      assert(n === 26, 'icon count ' + n);
+      assert(n === 27, 'icon count ' + n);
       const chip = await cdp.evaluate(`(() => {
         const el = document.getElementById('whoamiChip');
         return el ? { present: true, hidden: el.hidden, text: el.textContent } : { present: false };
@@ -348,15 +348,28 @@ async function main() {
     });
 
     await scenario('Apps button opens value-ordered category groups', async () => {
-      const res = await cdp.evaluate(`(() => {
+      const res = await cdp.evaluate(`(async () => {
         const btn = document.getElementById('appsBtn');
         if (!btn) return {err: 'no #appsBtn'};
-        btn.click();
         const menu = document.getElementById('startMenu');
+        const isOpen = () => !menu.hidden && !!document.querySelector('[data-start-group].active');
+        // Opening can be late (first paint/wiring) or the menu can already be
+        // open; close-then-open and retry briefly until it is open.
+        if (isOpen()) btn.click();
+        const t0 = Date.now();
+        while (!isOpen() && Date.now() - t0 < 3000) {
+          btn.click();
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        // The menu can render its category groups on the next frame; wait for
+        // the Demos group so a slow first paint can't race the assertions.
+        const t1 = Date.now();
+        while (!document.querySelector('.start-cat[data-cat="demos"]') && Date.now() - t1 < 1500) await new Promise((r) => setTimeout(r, 50));
         const active = document.querySelector('[data-start-group].active');
         const cat = (id) => document.querySelector('.start-cat[data-cat="' + id + '"]');
-        const firstApps = (id) => Array.from((cat(id) || {}).querySelectorAll('.start-app') || []).slice(0, 6).map((b) => b.dataset.app);
+        const firstApps = (id) => { const el = cat(id); return el ? Array.from(el.querySelectorAll('.start-app')).slice(0, 6).map((b) => b.dataset.app) : []; };
         return {
+          cats: Array.from(document.querySelectorAll('.start-cat')).map((c) => c.dataset.cat),
           btn: btn.textContent.trim(),
           menuHidden: menu.hidden,
           active: active ? active.dataset.startGroup : null,
@@ -393,11 +406,11 @@ async function main() {
         'Quantum order: ' + JSON.stringify(res.first.quantum));
       assert(res.first.network[0] === 'nmap' && res.first.network[1] === 'ssh' && res.first.network[2] === 'vnc',
         'Network order: ' + JSON.stringify(res.first.network));
-      assert(res.first.system[0] === 'browser' && res.first.system[1] === 'filemanager' && res.first.system[2] === 'terminal',
+      assert(res.first.system[0] === 'browser' && res.first.system[1] === 'workgroups' && res.first.system[2] === 'filemanager' && res.first.system[3] === 'terminal',
         'System order: ' + JSON.stringify(res.first.system));
       assert(res.first.installed[0] === 'qmany', 'Installed order: ' + JSON.stringify(res.first.installed));
       assert(res.total === res.registry, 'Apps view count ' + res.total + ' != registry ' + res.registry);
-      assert(res.counts.demos === 11 && res.counts.quantum === 9 && res.counts.network === 3 && res.counts.system === 10,
+      assert(res.counts.demos === 11 && res.counts.quantum === 9 && res.counts.network === 3 && res.counts.system === 11,
         'category counts: ' + JSON.stringify(res.counts));
 
       const sys = await cdp.evaluate(`(() => {
@@ -407,8 +420,8 @@ async function main() {
           crumb: document.getElementById('startCrumb').textContent, order};
       })()`);
       assert(sys.active === 'system' && sys.crumb === 'System', 'System category selection: ' + JSON.stringify(sys));
-      assert(sys.order[0] === 'browser' && sys.order[1] === 'filemanager' && sys.order[2] === 'terminal'
-        && sys.order[3] === 'browser-svl' && sys.order[4] === 'editor',
+      assert(sys.order[0] === 'browser' && sys.order[1] === 'workgroups' && sys.order[2] === 'filemanager' && sys.order[3] === 'terminal'
+        && sys.order[4] === 'browser-svl',
         'System sorted order: ' + JSON.stringify(sys.order));
 
       const back = await cdp.evaluate(`(() => {
@@ -436,7 +449,7 @@ async function main() {
       assert(res.win === true, 'crash app window missing: ' + JSON.stringify(res));
       assert(/failed to start/.test(res.title || '') && /boom from test/.test(res.msg || ''),
         'crash card content: ' + JSON.stringify(res));
-      assert(res.icons === 26, 'desktop icons survived: ' + res.icons);
+      assert(res.icons === 27, 'desktop icons survived: ' + res.icons);
       const opened = await cdp.evaluate(`__e2e.open('terminal', 'Terminal')`);
       assert(opened === true, 'terminal still opens after the crash: ' + opened);
       await waitFor(cdp, `document.querySelectorAll('.window').length >= 2`, 5000, 'terminal beside crash window');
@@ -905,7 +918,10 @@ async function main() {
 
       await press('ArrowUp');
       const U = await cdp.evaluate(snapState);
-      assert(U.max && Math.abs(U.w - (U.layerW - 24)) <= 1 && Math.abs(U.t - 60) <= 1, 'Ctrl+Up did not maximize: ' + JSON.stringify(U));
+      const expMaxW = Math.max(240, U.layerW - U.rail - 24);
+      const expMaxL = Math.min(U.rail + 12, Math.max(0, U.layerW - expMaxW - 12));
+      assert(U.max && Math.abs(U.w - expMaxW) <= 1 && Math.abs(U.l - expMaxL) <= 1 && Math.abs(U.t - 60) <= 1,
+        'Ctrl+Up did not maximize rail-clear: ' + JSON.stringify(U));
 
       await press('ArrowDown');
       const D = await cdp.evaluate(snapState);

@@ -4,7 +4,7 @@
  * changes. The installer purges older caches, and clients.claim() makes the
  * new worker take over without a second tab being open.
  */
-const CACHE = 'qminsky-os-v367';
+const CACHE = 'qminsky-os-v370';
 
 const CORE = [
   './qminsky_os.html',
@@ -16,7 +16,7 @@ const CORE = [
   './cluster_app.js?v=4',
   './raft_app.css',
   './raft_app.js?v=6',
-  './qminsky_os.js?v=282',
+  './qminsky_os.js?v=286',
   './attest_core.js?v=6',
   './audit_core.js?v=3',
   './field_core.js?v=8',
@@ -103,7 +103,9 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.startsWith('/qdz/') || url.pathname === '/proxy' ||
       url.pathname === '/api/hop' || url.pathname === '/scan' ||
       url.pathname === '/whoami' || url.pathname.startsWith('/collab/') ||
-      url.pathname === '/img') return;
+      url.pathname === '/img' || url.pathname.startsWith('/api/wg/') ||
+      url.pathname === '/wg.html' || url.pathname === '/wg_app.js' ||
+      url.pathname === '/wg.css') return;
 
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);

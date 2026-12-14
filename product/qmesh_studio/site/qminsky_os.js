@@ -1578,7 +1578,14 @@ function snapTarget(zone, layerW, layerH, rail) {
   const halfH = (areaH - gap) / 2;
   switch (zone) {
     case 'max':
-      return { left: 12, top: 60, width: Math.max(360, layerW - 24), height: Math.max(240, layerH - 108) };
+      // Leave the desktop icon rail clear: a maximized window must not
+      // bury the leftmost shortcuts (this used to start at x=12 and hide
+      // them entirely behind the window).
+      {
+        const maxW = Math.max(240, layerW - rail - 24);
+        const left = Math.min(rail + 12, Math.max(0, layerW - maxW - 12));
+        return { left, top: 60, width: maxW, height: Math.max(240, layerH - 108) };
+      }
     case 'left':
       return { left: areaLeft, top: areaTop, width: halfW, height: areaH };
     case 'right':
@@ -10378,9 +10385,54 @@ function makeDefaultBrowserApp(opts = {}) {
   return makeBrowserApp(opts);
 }
 
+function makeWorkgroupsApp(opts = {}) {
+  // Direct same-origin iframe.  The workgroup app is a normal web app on this
+  // origin, so embedding it gives the user real login/forms without relying on
+  // the optional TinyBrowser engine (whose CDP bridge may be unavailable).
+  let frameEl = null;
+  let statusEl = null;
+  let dead = false;
+  const app = {
+    label: 'Workgroups', icon: 'W', defaultWidth: 1040, defaultHeight: 720, baseMem: 512,
+    mount(body) {
+      body.innerHTML = `
+        <div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+          <div style="padding:8px 12px;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:center;flex:0 0 auto;flex-wrap:wrap">
+            <span style="font-weight:600">W Workgroups</span>
+            <span class="app-hint" style="flex:1 1 340px">Workgroup server on :8765, proxied on :8000.</span>
+            <span data-wg-status class="app-hint">loading…</span>
+            <button class="btn tiny" data-wg-refresh type="button">Refresh</button>
+          </div>
+          <iframe data-wg-frame src="/wg.html?v=2" title="Workgroups"
+                  style="flex:1 1 auto;width:100%;min-height:0;border:0;background:#fff"></iframe>
+        </div>`;
+      frameEl = body.querySelector('[data-wg-frame]');
+      statusEl = body.querySelector('[data-wg-status]');
+      const refresh = body.querySelector('[data-wg-refresh]');
+      refresh.addEventListener('click', () => {
+        if (!frameEl || dead) return;
+        frameEl.src = '/wg.html?v=2&refresh=' + Date.now();
+      });
+      frameEl.addEventListener('load', () => {
+        if (statusEl) statusEl.textContent = 'loaded';
+      });
+      frameEl.addEventListener('error', () => {
+        if (statusEl) statusEl.textContent = 'failed to load /wg.html';
+      });
+    },
+    destroy() {
+      dead = true;
+      frameEl = null;
+      statusEl = null;
+    },
+  };
+  return app;
+}
+
 const DESKTOP_APPS = [
   { name: 'terminal', label: 'Terminal', icon: '»' },
   { name: 'browser', label: 'Browser', icon: '◧' },
+  { name: 'workgroups', label: 'Workgroups', icon: 'W', desc: 'create/join/manage workgroups' },
   { name: 'filemanager', label: 'Files', icon: '▤' },
   { name: 'sysinfo', label: 'Tasks', icon: '▦' },
   { name: 'qminsky', label: 'QMinSky', icon: '◆' },
@@ -10408,16 +10460,16 @@ const DESKTOP_APPS = [
 ];
 
 const DESKTOP_GROUPS = [
+  { label: 'System', appIds: ['workgroups', 'terminal', 'browser', 'filemanager', 'sysinfo', 'vnc', 'nmap'] },
   { label: 'Demos', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
   { label: 'Quantum', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
-  { label: 'System', appIds: ['terminal', 'browser', 'filemanager', 'sysinfo', 'vnc', 'nmap'] },
 ];
 
 const START_GROUPS = [
   { id: 'demos', label: 'Demos', icon: '✹', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
   { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
   { id: 'network', label: 'Network', icon: '📡', appIds: ['ssh', 'nmap', 'vnc'] },
-  { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'sandbox', 'snake'] },
+  { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'workgroups', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'sandbox', 'snake'] },
   { id: 'all', label: 'Apps', icon: '▤', appIds: [] },
 ];
 
@@ -10433,7 +10485,7 @@ const LAUNCHER_VALUE = {
   // Network: scanning/remote access ahead of the rest.
   nmap: 8, ssh: 7, vnc: 6,
   // System: daily drivers first.
-  browser: 10, filemanager: 9, terminal: 8, 'browser-svl': 7, editor: 7,
+  browser: 10, workgroups: 9, filemanager: 9, terminal: 8, 'browser-svl': 7, editor: 7,
   calculator: 6, sysinfo: 6, sandbox: 6, 'browser-svl-static': 4, snake: 3,
   // Installed/utilities.
   qmany: 5, job: 3, trainer: 3,
@@ -10472,6 +10524,11 @@ appRegistry.set('browser', {
     name: 'browser', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
     desc: 'default browser · TinyBrowser engine · real clicks/typing/forms · SVL drawer',
     create: (opts) => makeDefaultBrowserApp(opts),
+  });
+  appRegistry.set('workgroups', {
+    name: 'workgroups', label: 'Workgroups', icon: 'W', kind: 'app', priority: 1, baseMem: 2048,
+    desc: 'create/join/manage workgroups',
+    create: (opts) => makeWorkgroupsApp(opts),
   });
   appRegistry.set('browser-svl', {
     name: 'browser-svl', label: 'Browser (SVL)', icon: '◧', kind: 'app', priority: 2, baseMem: 4096,
