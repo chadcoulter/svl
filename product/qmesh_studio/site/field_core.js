@@ -2,9 +2,9 @@
  *
  * The scheduler calls the qsim wasm kernel every 100 ms and gets back a
  * Float32Array of 2^bp basis amplitudes.  Those amplitudes are the only
- * signal this renderer uses for energy and warp: the x axis of the screen is
- * a warped read of the live distribution, so the desktop breathes with
- * whatever the register machine is measuring.  Audit receipts add a ripple.
+ * signal this renderer uses: the live distribution sets the flow speed and
+ * warp, so the desktop bends with whatever the register machine is
+ * measuring.  Audit receipts add a ripple.
  *
  * No canned animation: pull the field's energy away and it goes dark.
  */
@@ -30,6 +30,7 @@
   var errors = [];
   var snapWanted = false;
   var listeners = [];
+  var slowSec = 0, goodSec = 0, fpsAvg = 0;
 
   try {
     var saved = localStorage.getItem(STORE);
@@ -95,12 +96,17 @@ void main(){
   // anisotropic coords: long horizontal flow
   vec2 q = vec2(uv.x * 0.85, uv.y * 1.9);
 
-  float w1 = fbm(vec2(q.x * 0.9, q.y * 1.5) + vec2(t * 0.045, -t * 0.015));
-  float w2 = fbm(vec2(q.x * 1.2, q.y * 1.8) + vec2(-t * 0.030, t * 0.022) + 7.7);
-  vec2 warp = (vec2(w1, w2) - 0.5) * vec2(1.5, 0.5);
+  // First read of the live distribution: it drives the flow itself, so the
+  // desktop bends with the statevector instead of merely brightening.
+  float amp0 = ampAt(0.5 + uv.x * 0.42);
+  float drive = 0.45 + 1.50 * amp0;
+
+  float w1 = fbm(vec2(q.x * 0.9, q.y * 1.5) + vec2(t * 0.045 * drive, -t * 0.015 * drive));
+  float w2 = fbm(vec2(q.x * 1.2, q.y * 1.8) + vec2(-t * 0.030 * drive, t * 0.022 * drive) + 7.7);
+  vec2 warp = (vec2(w1, w2) - 0.5) * vec2(1.5, 0.5) * (0.55 + 0.90 * amp0);
 
   // live amplitude read: the statevector bends the contour field
-  float sx = 0.5 + uv.x * 0.42 + warp.x * 0.18;
+  float sx = 0.5 + uv.x * 0.42 + warp.x * 0.18 + (amp0 - 0.5) * 0.30;
   float amp = ampAt(sx);
 
   // iso-contours of a smooth field = elegant flowing filaments
@@ -116,7 +122,7 @@ void main(){
   float band = exp(-pow(uv.y * 1.9, 2.0));
   float lines = (l1 * (0.55 + 0.65 * amp) + l2 * (0.30 + 0.50 * amp)) * (0.50 + 0.55 * band);
 
-  vec3 deep   = vec3(0.004, 0.010, 0.018);
+  vec3 deep   = vec3(0.010, 0.024, 0.040);
   vec3 teal   = vec3(0.14, 0.86, 0.95);
   vec3 amber  = vec3(1.00, 0.55, 0.22);
   vec3 violet = vec3(0.46, 0.30, 1.00);
@@ -126,10 +132,13 @@ void main(){
   lineCol = mix(lineCol, violet, smoothstep(0.55, 1.0, fld2) * 0.40);
 
   vec3 col = deep;
-  col += lineCol * lines * (0.55 + 0.55 * uEnergy) * 0.80;
-  col += lineCol * halo * (0.50 + 0.40 * uEnergy) * 0.65;
-  col += mix(teal, violet, 0.45) * band * 0.024 * (0.40 + uEnergy);
-  col += amber * pow(amp, 2.5) * 0.05;
+  col += lineCol * lines * (0.60 + 0.60 * uEnergy) * 1.15;
+  col += lineCol * halo * (0.55 + 0.45 * uEnergy) * 0.90;
+  col += mix(teal, violet, 0.45) * band * 0.055 * (0.45 + uEnergy);
+  // wide aurora haze, reusing the flow field already computed: keeps the
+  // wallpaper volumetric without a third noise pass
+  col += mix(teal, violet, 0.45) * (0.10 + 0.25 * w1) * band * 0.085;
+  col += amber * pow(amp, 2.0) * 0.12;
   // shadows toward indigo, highlights toward champagne
   col = mix(col, col * vec3(0.82, 0.86, 1.12) + vec3(0.004, 0.004, 0.012), 0.55);
 
@@ -144,18 +153,19 @@ void main(){
   vec2 sp = uv * 9.0;
   vec2 cell = floor(sp);
   float rnd = hash21(cell);
-  if (rnd > 0.975) {
+  if (rnd > 0.982) {
     float d = length(fract(sp) - 0.5);
     float tw = 0.5 + 0.5 * sin(t * (0.8 + rnd * 2.0) + rnd * 30.0);
-    col += vec3(0.75, 0.88, 1.0) * smoothstep(0.05, 0.0, d) * (0.12 + 0.45 * tw);
+    col += vec3(0.75, 0.88, 1.0) * smoothstep(0.05, 0.0, d) * (0.16 + 0.55 * tw);
   }
 
   // calm the icon column, darken corners
   float vig = smoothstep(1.70, 0.22, length(vec2(uv.x * 1.05, uv.y * 1.30)));
-  col *= 0.12 + 0.88 * vig;
-  col *= 0.15 + 0.85 * smoothstep(-1.02, -0.30, uv.x);
-  // filmic-ish curve: crush the shadows, keep the highlights
-  col = pow(max(col, 0.0), vec3(1.45)) * 1.25;
+  col *= 0.30 + 0.70 * vig;
+  // keep a floor on the icon rail so the desktop never reads as a black border
+  col *= 0.50 + 0.50 * smoothstep(-1.02, -0.15, uv.x);
+  // filmic-ish curve: lift the mids, keep the highlights
+  col = pow(max(col, 0.0), vec3(1.18)) * 1.70;
   col += (hash21(gl_FragCoord.xy + t) - 0.5) * 0.008;
 
   outColor = vec4(col, 1.0);
@@ -204,8 +214,32 @@ void main(){
       fps = frames * 1000 / (now - fpsT);
       frames = 0; fpsT = now;
       // keep the wallpaper smooth on software/weak GPUs
-      if (fps < 45 && RENDER_SCALE > 0.34) RENDER_SCALE = Math.max(0.34, RENDER_SCALE - 0.05);
-      else if (fps > 57 && RENDER_SCALE < 0.72) RENDER_SCALE = Math.min(0.72, RENDER_SCALE + 0.02);
+      // Only a sustained 34 fps or worse softens the field; 48+ over two
+      // seconds climbs back. The floor keeps the wallpaper legible on
+      // weak GPUs while a boot spike never leaves it permanently blurry.
+      fpsAvg = fpsAvg ? fpsAvg * 0.6 + fps * 0.4 : fps;
+      var d = fpsAvg;
+      // Only a sustained 32 fps or worse softens the field; 40+ over two
+      // seconds climbs back. The floor keeps the wallpaper legible on
+      // weak GPUs while a boot spike never leaves it permanently blurry.
+      if (d < 32) {
+        slowSec++;
+        goodSec = 0;
+        if (slowSec >= 3 && RENDER_SCALE > 0.45) {
+          RENDER_SCALE = Math.max(0.45, RENDER_SCALE - 0.05);
+          slowSec = 0;
+        }
+      } else if (d > 40) {
+        goodSec++;
+        slowSec = 0;
+        if (goodSec >= 2 && RENDER_SCALE < 0.72) {
+          RENDER_SCALE = Math.min(0.72, RENDER_SCALE + 0.03);
+          goodSec = 0;
+        }
+      } else {
+        slowSec = 0;
+        goodSec = 0;
+      }
     }
 
     // ease the live distribution so a 10 Hz scheduler tick reads as flow
@@ -313,16 +347,24 @@ void main(){
   function pushAmps(amps, bp) {
     if (!amps || !amps.length) return;
     var n = Math.min(MAXN, amps.length);
-    if (n !== ampN) { ampN = n; eased.fill(0); eased.set(amps.subarray(0, n)); }
     var peak = 0;
     for (var i = 0; i < n; i++) {
       var v = Math.abs(amps[i]);
       if (v > peak) peak = v;
-      target[i] = v;
     }
-    for (var j = n; j < MAXN; j++) target[j] = 0;
-    for (var k = 0; k < listeners.length; k++) {
-      try { listeners[k](amps, n); } catch (e) { /* a listener must not stop the tick */ }
+    // Normalise by the peak so the picture shows the shape of the live
+    // distribution, not its absolute scale: a bp=8 statevector is not the
+    // same number range as bp=2.  Energy still uses the raw peak.
+    var norm = peak > 1e-6 ? peak : 0;
+    var resized = n !== ampN;
+    if (resized) { ampN = n; eased.fill(0); }
+    for (var j = 0; j < n; j++) {
+      target[j] = norm > 0 ? Math.abs(amps[j]) / norm : 0;
+      if (resized) eased[j] = target[j];
+    }
+    for (var k = n; k < MAXN; k++) target[k] = 0;
+    for (var l = 0; l < listeners.length; l++) {
+      try { listeners[l](amps, n); } catch (e) { /* a listener must not stop the tick */ }
     }
     have = true;
     tEnergy = Math.min(1, 0.15 + peak * 0.9);
