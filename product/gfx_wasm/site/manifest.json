@@ -62,7 +62,7 @@
     "heap_reset"
   ],
   "notes": "rebuild with `python3 build.py`; verify with `python3 build.py --check`. The repo build exports all top-level functions; internal_exports are not part of the ABI and the host/page never call them.",
-  "page_sha256": "3491257c71deb1f6e57aa6a91e7b0fe199911c5d6a67f5c98566680ed782ad65",
+  "page_sha256": "c7666f64537af5fbf754f8550d717a58887eadd63e6bdb5c0d75629804e9c1d0",
   "public_api": [
     "gfx_alloc",
     "gfx_alloc_z",

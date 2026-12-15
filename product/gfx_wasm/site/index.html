@@ -1234,7 +1234,7 @@ function addDoor(prims) {
 }
 
 const FPS_DUST = [];
-for (let i = 0; i < 30; i++) {
+for (let i = 0; i < 40; i++) {
   FPS_DUST.push({
     x: -10 + Math.random() * 20,
     y: 1.0 + Math.random() * 4.0,
@@ -1325,7 +1325,7 @@ function addPoster(prims) {
 
 function addCeilingFans(prims, time) {
   // Four ceiling fans with slowly rotating blades.
-  const fans = [[-4.5, 10], [4.5, 10], [-4.5, 15], [4.5, 15]];
+  const fans = [[-4.5, 10], [4.5, 10], [-4.5, 15], [4.5, 15], [-7.5, 8], [7.5, 20]];
   for (const [fx, fz] of fans) {
     addCylinder(prims, fx, 5.80, fz, fx, 5.94, fz, 0.20, [46, 48, 62], 8);
     addBoxR(prims, fx, 5.78, fz, 0.34, 0.06, 0.34, 0, [36, 38, 52]);
