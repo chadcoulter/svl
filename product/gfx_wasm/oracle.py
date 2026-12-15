@@ -735,6 +735,194 @@ def _tex_pattern_flat(w: int, h: int, kind: int, c1, c2, seed: int):
                         v = _mixc(v, c2, 120)
                     if h2 % 1409 == 0:
                         v = _mixc(v, c1, 160)
+                elif kind == 13:
+                    # Marble: 6px cloudy tonal cells, 16px-cell diagonal veins
+                    # with a dark core and light edge, polish bands, specks.
+                    bx, by = x // 6, y // 6
+                    h = _hash2(bx, by, seed)
+                    tone = h % 4
+                    if tone == 0:
+                        v = _shade(c1, 246)
+                    elif tone == 1:
+                        v = c1
+                    elif tone == 2:
+                        v = _tint(c1, 12)
+                    else:
+                        v = _mixc(c1, c2, 18)
+                    cx, cy = x // 16, y // 16
+                    ch = _hash2(cx, cy, seed + 17)
+                    off = ch % 17
+                    d = (x * 5 + y * 3 + off) % 23
+                    if d == 0:
+                        v = _mixc(v, c2, 200)
+                    if d == 1:
+                        v = _mixc(v, c2, 120)
+                    if d == 22:
+                        v = _tint(v, 90)
+                    h2 = _hash2(x, y, seed + 41)
+                    if h2 % 211 == 0:
+                        v = _mixc(v, c2, 140)
+                    if h2 % 419 == 0:
+                        v = _tint(v, 120)
+                    if x % 32 == 0:
+                        v = _tint(v, 70)
+                    if y % 32 == 0:
+                        v = _shade(v, 240)
+                elif kind == 14:
+                    # Terrazzo: 6px chips in seven tones on a 1px dark binder.
+                    gx, gy = x % 6, y % 6
+                    binder = 1 if (gx == 0 or gy == 0) else 0
+                    if binder:
+                        v = _shade(c2, 225)
+                    else:
+                        chip = _hash2(x // 6, y // 6, seed)
+                        tone = chip % 7
+                        if tone == 0:
+                            v = _shade(c1, 244)
+                        elif tone == 1:
+                            v = c1
+                        elif tone == 2:
+                            v = _tint(c1, 16)
+                        elif tone == 3:
+                            v = _shade(c1, 220)
+                        elif tone == 4:
+                            v = _mixc(c1, c2, 110)
+                        elif tone == 5:
+                            v = _mixc(c1, c2, 190)
+                        else:
+                            v = _tint(c1, 42)
+                        h2 = _hash2(x, y, seed + 53)
+                        if h2 % 181 == 0:
+                            v = _mixc(v, c2, 170)
+                        if h2 % 331 == 0:
+                            v = _tint(v, 130)
+                elif kind == 15:
+                    # Corrugated metal: 32px panel tone, 8px vertical ribs,
+                    # 2px seams every 32px, rivets, scratches.
+                    px, py = x // 32, y // 32
+                    h = _hash2(px, py, seed)
+                    tone = h % 3
+                    if tone == 0:
+                        v = _shade(c1, 238)
+                    elif tone == 1:
+                        v = c1
+                    else:
+                        v = _tint(c1, 14)
+                    lx = x % 8
+                    if lx == 0:
+                        v = _tint(v, 70)
+                    if lx == 1:
+                        v = _shade(v, 235)
+                    if lx == 7:
+                        v = _shade(v, 245)
+                    seam = y % 32
+                    if seam < 2:
+                        v = _shade(v, 225)
+                    rx, ry = x % 32, y % 32
+                    if rx == 4:
+                        if ry == 4:
+                            v = _mixc(v, c2, 170)
+                    if rx == 27:
+                        if ry == 27:
+                            v = _mixc(v, c2, 170)
+                    h2 = _hash2(x, y, seed + 71)
+                    if h2 % 509 == 0:
+                        v = _mixc(v, c2, 180)
+                    if h2 % 701 == 0:
+                        v = _tint(v, 120)
+                elif kind == 16:
+                    # Curtain fabric: 16px vertical folds, 2px weave, stains,
+                    # and fibers.
+                    fold = x // 16
+                    lx = x % 16
+                    fh = _hash2(fold, y // 64, seed)
+                    tone = fh % 3
+                    if tone == 0:
+                        v = _shade(c1, 242)
+                    elif tone == 1:
+                        v = c1
+                    else:
+                        v = _tint(c1, 16)
+                    if lx == 2:
+                        v = _tint(v, 90)
+                    if lx == 3:
+                        v = _tint(v, 55)
+                    if lx == 12:
+                        v = _shade(v, 225)
+                    if lx == 13:
+                        v = _shade(v, 245)
+                    if y % 4 < 2:
+                        v = _mixc(v, c2, 10)
+                    h2 = _hash2(x // 24, y // 24, seed + 31)
+                    if h2 % 11 == 0:
+                        v = _shade(v, 235)
+                    if h2 % 13 == 0:
+                        v = _tint(v, 110)
+                    h3 = _hash2(x, y, seed + 67)
+                    if h3 % 701 == 0:
+                        v = _mixc(v, c2, 180)
+                    if h3 % 997 == 0:
+                        v = _tint(v, 140)
+                elif kind == 17:
+                    # Gravel: 4px pebbles in five tones with lit top/left and
+                    # shaded bottom/right edges, grain, and crevices.
+                    px, py = x // 4, y // 4
+                    h = _hash2(px, py, seed)
+                    tone = h % 5
+                    if tone == 0:
+                        v = _shade(c1, 240)
+                    elif tone == 1:
+                        v = c1
+                    elif tone == 2:
+                        v = _tint(c1, 18)
+                    elif tone == 3:
+                        v = _mixc(c1, c2, 120)
+                    else:
+                        v = _shade(c1, 214)
+                    lx, ly = x % 4, y % 4
+                    if lx < 2:
+                        v = _tint(v, 60)
+                    if ly >= 2:
+                        v = _shade(v, 220)
+                    h2 = _hash2(x, y, seed + 71)
+                    if h2 % 113 == 0:
+                        v = _mixc(v, c2, 150)
+                    if h2 % 223 == 0:
+                        v = _tint(v, 140)
+                    h3 = _hash2(x // 2, y // 2, seed + 97)
+                    if h3 % 29 == 0:
+                        v = _shade(v, 210)
+                elif kind == 18:
+                    # Roof shingles: 16x8 staggered rows, 2px seams, a 1px
+                    # bottom shadow, per-shingle tone, and granular specks.
+                    row = y // 8
+                    off = (row % 2) * 8
+                    sx = (x + off) // 16
+                    lx = (x + off) % 16
+                    ly = y % 8
+                    seam = 1 if (lx < 2 or ly < 2) else 0
+                    if seam:
+                        v = c2
+                    else:
+                        h = _hash2(sx, row, seed)
+                        tone = h % 4
+                        if tone == 0:
+                            v = _shade(c1, 236)
+                        elif tone == 1:
+                            v = c1
+                        elif tone == 2:
+                            v = _shade(c1, 212)
+                        else:
+                            v = _tint(c1, 20)
+                        if lx == 2:
+                            v = _tint(v, 80)
+                        if ly == 7:
+                            v = _shade(v, 240)
+                        h2 = _hash2(x, y, seed + 43)
+                        if h2 % 191 == 0:
+                            v = _mixc(v, c2, 160)
+                        if h2 % 307 == 0:
+                            v = _tint(v, 120)
             else:
                 pick = 1
                 if kind == 1:

@@ -1163,6 +1163,155 @@ module gfx {
             if h2v % 997 == 0 then { v = mixc(v, c2, 120) } else { }
             if h2v % 1409 == 0 then { v = mixc(v, c1, 160) } else { }
           } else { }
+          if kind == 13 then {
+            // Marble: 6px cloudy tonal cells, 16px-cell diagonal veins with a
+            // dark core and light edge, polish bands, and fine specks.
+            let bx: int = x / 6
+            let by: int = y / 6
+            let h: int = hash2(bx, by, seed)
+            let tone: int = h % 4
+            if tone == 0 then { v = shade(c1, 246) } else { }
+            if tone == 1 then { v = c1 } else { }
+            if tone == 2 then { v = tint(c1, 12) } else { }
+            if tone == 3 then { v = mixc(c1, c2, 18) } else { }
+            let cx: int = x / 16
+            let cy: int = y / 16
+            let ch: int = hash2(cx, cy, seed + 17)
+            let off: int = ch % 17
+            let d: int = (x * 5 + y * 3 + off) % 23
+            if d == 0 then { v = mixc(v, c2, 200) } else { }
+            if d == 1 then { v = mixc(v, c2, 120) } else { }
+            if d == 22 then { v = tint(v, 90) } else { }
+            let h2: int = hash2(x, y, seed + 41)
+            if h2 % 211 == 0 then { v = mixc(v, c2, 140) } else { }
+            if h2 % 419 == 0 then { v = tint(v, 120) } else { }
+            if x % 32 == 0 then { v = tint(v, 70) } else { }
+            if y % 32 == 0 then { v = shade(v, 240) } else { }
+          } else { }
+          if kind == 14 then {
+            // Terrazzo: 6px chips in seven tones on a 1px dark binder, with
+            // bright/dark specks.
+            let gx: int = x % 6
+            let gy: int = y % 6
+            let binder: int = 0
+            if gx == 0 then { binder = 1 } else { }
+            if gy == 0 then { binder = 1 } else { }
+            if binder == 1 then {
+              v = shade(c2, 225)
+            } else {
+              let chip: int = hash2(x / 6, y / 6, seed)
+              let tone: int = chip % 7
+              if tone == 0 then { v = shade(c1, 244) } else { }
+              if tone == 1 then { v = c1 } else { }
+              if tone == 2 then { v = tint(c1, 16) } else { }
+              if tone == 3 then { v = shade(c1, 220) } else { }
+              if tone == 4 then { v = mixc(c1, c2, 110) } else { }
+              if tone == 5 then { v = mixc(c1, c2, 190) } else { }
+              if tone == 6 then { v = tint(c1, 42) } else { }
+              let h2: int = hash2(x, y, seed + 53)
+              if h2 % 181 == 0 then { v = mixc(v, c2, 170) } else { }
+              if h2 % 331 == 0 then { v = tint(v, 130) } else { }
+            }
+          } else { }
+          if kind == 15 then {
+            // Corrugated metal: 32px panel tone, 8px vertical ribs with a
+            // highlight and shadow, 2px seams every 32px, rivets, scratches.
+            let px: int = x / 32
+            let py: int = y / 32
+            let h: int = hash2(px, py, seed)
+            let tone: int = h % 3
+            if tone == 0 then { v = shade(c1, 238) } else { }
+            if tone == 1 then { v = c1 } else { }
+            if tone == 2 then { v = tint(c1, 14) } else { }
+            let lx: int = x % 8
+            if lx == 0 then { v = tint(v, 70) } else { }
+            if lx == 1 then { v = shade(v, 235) } else { }
+            if lx == 7 then { v = shade(v, 245) } else { }
+            let seam: int = y % 32
+            if seam < 2 then { v = shade(v, 225) } else { }
+            let rx: int = x % 32
+            let ry: int = y % 32
+            if rx == 4 then {
+              if ry == 4 then { v = mixc(v, c2, 170) } else { }
+            } else { }
+            if rx == 27 then {
+              if ry == 27 then { v = mixc(v, c2, 170) } else { }
+            } else { }
+            let h2: int = hash2(x, y, seed + 71)
+            if h2 % 509 == 0 then { v = mixc(v, c2, 180) } else { }
+            if h2 % 701 == 0 then { v = tint(v, 120) } else { }
+          } else { }
+          if kind == 16 then {
+            // Curtain fabric: 16px vertical folds with highlight/shadow
+            // edges, 2px weave, soft stains, and fibers.
+            let fold: int = x / 16
+            let lx: int = x % 16
+            let fh: int = hash2(fold, y / 64, seed)
+            let tone: int = fh % 3
+            if tone == 0 then { v = shade(c1, 242) } else { }
+            if tone == 1 then { v = c1 } else { }
+            if tone == 2 then { v = tint(c1, 16) } else { }
+            if lx == 2 then { v = tint(v, 90) } else { }
+            if lx == 3 then { v = tint(v, 55) } else { }
+            if lx == 12 then { v = shade(v, 225) } else { }
+            if lx == 13 then { v = shade(v, 245) } else { }
+            if y % 4 < 2 then { v = mixc(v, c2, 10) } else { }
+            let h2: int = hash2(x / 24, y / 24, seed + 31)
+            if h2 % 11 == 0 then { v = shade(v, 235) } else { }
+            if h2 % 13 == 0 then { v = tint(v, 110) } else { }
+            let h3: int = hash2(x, y, seed + 67)
+            if h3 % 701 == 0 then { v = mixc(v, c2, 180) } else { }
+            if h3 % 997 == 0 then { v = tint(v, 140) } else { }
+          } else { }
+          if kind == 17 then {
+            // Gravel: 4px pebbles in five tones with lit top/left edges and
+            // shaded bottom/right edges, plus grain and crevices.
+            let px: int = x / 4
+            let py: int = y / 4
+            let h: int = hash2(px, py, seed)
+            let tone: int = h % 5
+            if tone == 0 then { v = shade(c1, 240) } else { }
+            if tone == 1 then { v = c1 } else { }
+            if tone == 2 then { v = tint(c1, 18) } else { }
+            if tone == 3 then { v = mixc(c1, c2, 120) } else { }
+            if tone == 4 then { v = shade(c1, 214) } else { }
+            let lx: int = x % 4
+            let ly: int = y % 4
+            if lx < 2 then { v = tint(v, 60) } else { }
+            if ly >= 2 then { v = shade(v, 220) } else { }
+            let h2: int = hash2(x, y, seed + 71)
+            if h2 % 113 == 0 then { v = mixc(v, c2, 150) } else { }
+            if h2 % 223 == 0 then { v = tint(v, 140) } else { }
+            let h3: int = hash2(x / 2, y / 2, seed + 97)
+            if h3 % 29 == 0 then { v = shade(v, 210) } else { }
+          } else { }
+          if kind == 18 then {
+            // Roof shingles: 16x8 staggered rows, 2px seams, a 1px bottom
+            // shadow, per-shingle tone, edge highlight, and granular specks.
+            let row: int = y / 8
+            let off: int = (row % 2) * 8
+            let sx: int = (x + off) / 16
+            let lx: int = (x + off) % 16
+            let ly: int = y % 8
+            let seam: int = 0
+            if lx < 2 then { seam = 1 } else { }
+            if ly < 2 then { seam = 1 } else { }
+            if seam == 1 then {
+              v = c2
+            } else {
+              let h: int = hash2(sx, row, seed)
+              let tone: int = h % 4
+              if tone == 0 then { v = shade(c1, 236) } else { }
+              if tone == 1 then { v = c1 } else { }
+              if tone == 2 then { v = shade(c1, 212) } else { }
+              if tone == 3 then { v = tint(c1, 20) } else { }
+              if lx == 2 then { v = tint(v, 80) } else { }
+              if ly == 7 then { v = shade(v, 240) } else { }
+              let h2: int = hash2(x, y, seed + 43)
+              if h2 % 191 == 0 then { v = mixc(v, c2, 160) } else { }
+              if h2 % 307 == 0 then { v = tint(v, 120) } else { }
+            }
+          } else { }
         } else {
           let pick: int = 1
           if kind == 1 then {

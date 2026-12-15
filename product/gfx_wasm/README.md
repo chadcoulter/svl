@@ -31,14 +31,16 @@ triangles (3D polygons are perspective-correct), mipmaps, or anti-aliasing.
 Textured triangles use affine UVs and nearest texel sampling; textured 3D
 polygons are perspective-correct with per-pixel depth interpolation.
 
-Procedural texture kinds 0-12 live in `gfx.svl` and are mirrored exactly in
-`oracle.py`: kinds 0-6 are the original patterns, and 7-12 add tiled floor,
-brick wall, ceiling panel, wood plank, concrete, and carpet patterns (per-tile
-tone, grout/mortar/seam, grain, specks, and bevels). The browser FPS room uses
-kind 7 for the floor, kind 8 for the brick walls, kind 9 for the ceiling
-panels, and kind 10 for the wood planks, including the crate props via a
-textured-box helper; the checked Demo scene is non-textured, so its 921,600-pixel
-baseline is unchanged.
+Procedural texture kinds 0-18 live in `gfx.svl` and are mirrored exactly in
+`oracle.py`: kinds 0-6 are the original patterns, 7-12 add tiled floor, brick
+wall, ceiling panel, wood plank, concrete, and carpet patterns (per-tile
+tone, grout/mortar/seam, grain, specks, and bevels), and 13-18 add marble
+veins/specks, terrazzo binder/chips, corrugated ribs/rivets/scratches, curtain
+folds/weave/stains/fibers, gravel pebble lighting, and roof shingle seams/specks.
+The browser FPS room uses kind 7 for the floor, kind 8 for the brick walls,
+kind 9 for the ceiling panels, and kind 10 for the wood planks, including the
+crate props via a textured-box helper; the checked Demo scene is non-textured,
+so its 921,600-pixel baseline is unchanged.
 
 ## Layout
 

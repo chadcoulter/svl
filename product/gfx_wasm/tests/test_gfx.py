@@ -494,7 +494,7 @@ def test_textured_720p(eng: Engine | None = None) -> None:
 
 
 def test_texture_patterns() -> None:
-    """Kinds 7-12: full 128x128 texture vs the oracle, plus structural probes."""
+    """Kinds 7-18: full 128x128 texture vs the oracle, plus structural probes."""
     eng = Engine(wasm_bytes=GOOD_WASM)
     W = H = 128
     cases = [
@@ -504,6 +504,12 @@ def test_texture_patterns() -> None:
         (10, [176, 132, 82], [96, 64, 40], 17),
         (11, [150, 148, 150], [80, 80, 90], 23),
         (12, [146, 46, 54], [70, 20, 28], 29),
+        (13, [210, 206, 196], [120, 116, 112], 31),
+        (14, [188, 178, 150], [96, 90, 110], 37),
+        (15, [150, 156, 168], [70, 76, 92], 41),
+        (16, [120, 90, 150], [70, 50, 96], 43),
+        (17, [160, 150, 130], [80, 76, 72], 47),
+        (18, [140, 100, 80], [80, 58, 50], 53),
     ]
     for kind, c1, c2, seed in cases:
         tex = pattern_tex(W, H, kind, c1, c2, seed)
@@ -577,6 +583,95 @@ def test_texture_patterns() -> None:
             nrib = sum(1 for p in got if p == rib)
             if not (0.10 * W * H < nrib < 0.60 * W * H):
                 raise CheckFailure(f"kind 12: rib fraction {nrib / (W * H):.3f}")
+        elif kind == 13:
+            # Marble: high colour count, a strong light/dark range, and
+            # visible dark veins/specks.
+            patch = {got[y * W + x] for y in range(64) for x in range(64)}
+            if len(patch) < 40:
+                raise CheckFailure("kind 13: marble is too flat")
+            def lum(p):
+                return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+            vals = [lum(p) for p in patch]
+            if max(vals) - min(vals) < 80:
+                raise CheckFailure("kind 13: marble lacks light/dark range")
+            c1t, c2t = tuple(c1), tuple(c2)
+            dark = sum(1 for p in got
+                       if sum(abs(p[i] - c2t[i]) for i in range(3))
+                       < sum(abs(p[i] - c1t[i]) for i in range(3)))
+            if dark < 0.005 * W * H:
+                raise CheckFailure("kind 13: no visible vein/speckle pixels")
+        elif kind == 14:
+            # Terrazzo: the 1px binder is a known exact colour and the
+            # chips add many tones.
+            binder = tuple(oracle._shade(tuple(c2), 225))
+            n2 = sum(1 for p in got if p == binder)
+            if not (0.20 * W * H < n2 < 0.45 * W * H):
+                raise CheckFailure(f"kind 14: binder fraction {n2 / (W * H):.3f}")
+            nb = sum(1 for p in got if p != binder)
+            if nb < 0.45 * W * H:
+                raise CheckFailure("kind 14: terrazzo is mostly binder")
+            patch = {p for p in got if p != binder}
+            if len(patch) < 6:
+                raise CheckFailure("kind 14: terrazzo lacks chip tones")
+        elif kind == 15:
+            # Corrugated metal: many tones, a strong range, and dark seams/
+            # rivets/scratches.
+            patch = {got[y * W + x] for y in range(64) for x in range(64)}
+            if len(patch) < 20:
+                raise CheckFailure("kind 15: metal is too flat")
+            def lum(p):
+                return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+            vals = sorted(lum(p) for p in got)
+            med = vals[len(vals) // 2]
+            dark = sum(1 for p in got if lum(p) < med - 25)
+            if dark < 0.02 * W * H:
+                raise CheckFailure("kind 15: no dark seams/rivets/scratches")
+        elif kind == 16:
+            # Curtain fabric: fold highlights should out-shadow the fold
+            # shadows on average, and the weave/fibers add detail.
+            patch = {got[y * W + x] for y in range(64) for x in range(64)}
+            if len(patch) < 20:
+                raise CheckFailure("kind 16: fabric is too flat")
+            def lum(p):
+                return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+            hi = []
+            lo = []
+            for y in range(H):
+                for x in range(W):
+                    l = lum(got[y * W + x])
+                    if x % 16 in (2, 3):
+                        hi.append(l)
+                    elif x % 16 in (12, 13):
+                        lo.append(l)
+            if not hi or not lo or (sum(hi) / len(hi)) <= (sum(lo) / len(lo)):
+                raise CheckFailure("kind 16: fold highlights/shadows missing")
+        elif kind == 17:
+            # Gravel: many pebble tones, a strong range, and lit/shaded
+            # pebble faces.
+            patch = {got[y * W + x] for y in range(64) for x in range(64)}
+            if len(patch) < 30:
+                raise CheckFailure("kind 17: gravel is too flat")
+            def lum(p):
+                return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]
+            hi = []
+            lo = []
+            for y in range(H):
+                for x in range(W):
+                    if x % 4 < 2 and y % 4 < 2:
+                        hi.append(lum(got[y * W + x]))
+                    elif x % 4 >= 2 and y % 4 >= 2:
+                        lo.append(lum(got[y * W + x]))
+            if not hi or not lo or (sum(hi) / len(hi)) <= (sum(lo) / len(lo)) + 2:
+                raise CheckFailure("kind 17: pebble lighting missing")
+        elif kind == 18:
+            # Roof shingles: the 2px seams are an exact known colour and the
+            # shingles add several tones.
+            n2 = sum(1 for p in got if p == c2tuple())
+            if not (0.15 * W * H < n2 < 0.45 * W * H):
+                raise CheckFailure(f"kind 18: seam fraction {n2 / (W * H):.3f}")
+            patch = {got[y * W + x] for y in range(64) for x in range(64)}
+            if len(patch) < 20:
+                raise CheckFailure("kind 18: shingles are too flat")
     # The browser page builds 64x64 textures; verify the full diff at that
     # size too, so a size-dependent sampling bug cannot hide behind 128px.
     for kind, c1, c2, seed in cases:
@@ -589,7 +684,7 @@ def test_texture_patterns() -> None:
         exp = oracle.render(sc)
         if got != exp:
             raise CheckFailure(f"kind {kind} 64x64 full-diff mismatch")
-    print("  ok: texture kinds 7-12 full 128x128 + 64x64 diff + structural probes")
+    print("  ok: texture kinds 7-18 full 128x128 + 64x64 diff + structural probes")
 
 
 def test_textured_fuzz(count: int = 24) -> None:
@@ -1837,7 +1932,7 @@ def test_gouraud_fuzz(count: int = 40) -> None:
         for _ in range(ntex):
             tw = rng.choice([4, 8, 16])
             th = rng.choice([4, 8, 16])
-            texs.append(pattern_tex(tw, th, rng.randint(0, 12),
+            texs.append(pattern_tex(tw, th, rng.randint(0, 18),
                                     [rng.randint(0, 255) for _ in range(3)],
                                     [rng.randint(0, 255) for _ in range(3)],
                                     rng.randint(0, 999)))
@@ -1902,7 +1997,7 @@ def test_3d_fuzz(count: int = 60) -> None:
         for _ in range(ntex):
             tw = rng.choice([4, 8, 16, 32])
             th = rng.choice([4, 8, 16, 32])
-            texs.append(pattern_tex(tw, th, rng.randint(0, 12),
+            texs.append(pattern_tex(tw, th, rng.randint(0, 18),
                                     [rng.randint(0, 255) for _ in range(3)],
                                     [rng.randint(0, 255) for _ in range(3)],
                                     rng.randint(0, 999)))
@@ -1970,7 +2065,7 @@ def test_3d_fuzz(count: int = 60) -> None:
 def test_3d_perf() -> None:
     eng = Engine(wasm_bytes=GOOD_WASM)
     w = h = 400
-    texs = [pattern_tex(64, 64, k % 13, [180, 90, 60], [60, 80, 140], k)
+    texs = [pattern_tex(64, 64, k % 19, [180, 90, 60], [60, 80, 140], k)
             for k in range(4)]
     prims = []
     # a room-like set of large textured polygons plus small flat ones
@@ -2024,7 +2119,7 @@ TESTS: List[Tuple[str, Callable[[], None]]] = [
     ("textured limits", test_textured_limits),
     ("textured 720p", test_textured_720p),
     ("textured fuzz 24 scenes", test_textured_fuzz),
-    ("textured pattern kinds 7-12", test_texture_patterns),
+    ("textured pattern kinds 7-18", test_texture_patterns),
     ("small canvases", test_small_canvases),
     ("canvas 2048 allowed / 2049 rejected", test_canvas_limit),
     ("determinism", test_determinism),

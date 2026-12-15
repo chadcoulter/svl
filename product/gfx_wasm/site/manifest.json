@@ -88,7 +88,7 @@
     "gfx_line"
   ],
   "source": "gfx.svl",
-  "source_sha256": "9df7fe1e90405deaed10f11f5e009b46d38d19e9fdc6ba327cde4e6cbe30b801",
-  "wasm_bytes": 31534,
-  "wasm_sha256": "bde3cf5926a1570501bc6ab72a3fb98f1c72253321e994cf4634a2edd5860173"
+  "source_sha256": "03f5ad993112b99ab8c552c133e7905b0a67fcc0894a2da4f3d1ad9b9763e91d",
+  "wasm_bytes": 33793,
+  "wasm_sha256": "4ab553a30f8cd0855c4432ee7bd61265584ead2224f487a5cc48e4b6a62e4ede"
 }
