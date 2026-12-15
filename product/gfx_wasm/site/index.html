@@ -1509,6 +1509,16 @@ function addFloorMedallion(prims) {
   addCylinder(prims, 0, 0.080, 12, 0, 0.090, 12, 0.30, [240, 220, 140], 8);
 }
 
+function addFarCarpet(prims) {
+  // Red carpet with cyan border along the far aisle, plus a threshold mat.
+  addBoxR(prims, 0, 0.008, 21.0, 3.0, 0.012, 4.0, 0, [140, 40, 50]);
+  addBoxR(prims, -1.50, 0.018, 21.0, 0.06, 0.012, 4.0, 0, [120, 180, 255]);
+  addBoxR(prims, 1.50, 0.018, 21.0, 0.06, 0.012, 4.0, 0, [120, 180, 255]);
+  addBoxR(prims, 0, 0.018, 19.0, 3.0, 0.012, 0.06, 0, [120, 180, 255]);
+  addBoxR(prims, 0, 0.018, 23.0, 3.0, 0.012, 0.06, 0, [120, 180, 255]);
+  addBoxR(prims, 0, 0.033, 23.6, 2.0, 0.012, 0.8, 0, [60, 60, 70]);
+}
+
 function buildFPS() {
   const prims = [];
   addRoom(prims);
@@ -1551,6 +1561,7 @@ function buildFPS() {
   addFarWall(prims);
   addPodiumScreen(prims);
   addFloorMedallion(prims);
+  addFarCarpet(prims);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
     addHumanoid(prims, t, fps.time);
