@@ -600,6 +600,8 @@ const FPS_LIGHTS = [
   { x: 0, y: 5.6, z: 6, i: 1.00 },
   { x: 0, y: 5.6, z: 20, i: 0.95 },
   { x: 0, y: 5.6, z: 22, i: 0.95 },
+  { x: -5.5, y: 5.6, z: 23, i: 0.90 },
+  { x: 5.5, y: 5.6, z: 23, i: 0.90 },
 ];
 const FOG_NEAR = 3.5, FOG_FAR = 27;
 const FPS_TEX = { floor: null, wall: null, ceil: null, wood: null };
@@ -634,6 +636,7 @@ function setupFps() {
     mk(5, 0, 14, 2.1, [60, 120, 230]),
     mk(0, 0, 19, 2.4, [230, 190, 60]),
     mk(3, 0, 17, 2.0, [120, 200, 120]),
+    mk(-3, 0, 12, 1.9, [200, 140, 120]),
   ];
   fps.ready = true;
 }
@@ -1499,6 +1502,13 @@ function addPodiumScreen(prims) {
   addBoxR(prims, 0, 1.90, 13.47, 1.00, 0.40, 0.01, 0, [120, 220, 255]);
 }
 
+function addFloorMedallion(prims) {
+  // Brass/cyan floor medallion on the central aisle.
+  addCylinder(prims, 0, 0.040, 12, 0, 0.060, 12, 1.50, [190, 170, 130], 12);
+  addCylinder(prims, 0, 0.065, 12, 0, 0.075, 12, 1.35, [120, 180, 255], 12);
+  addCylinder(prims, 0, 0.080, 12, 0, 0.090, 12, 0.30, [240, 220, 140], 8);
+}
+
 function buildFPS() {
   const prims = [];
   addRoom(prims);
@@ -1540,6 +1550,7 @@ function buildFPS() {
   addPodium(prims);
   addFarWall(prims);
   addPodiumScreen(prims);
+  addFloorMedallion(prims);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
     addHumanoid(prims, t, fps.time);
