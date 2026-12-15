@@ -8,7 +8,7 @@ convex 3D polygons (flat, textured, and Gouraud-shaded with per-vertex colors)
 with perspective-correct interpolation.
 Every pixel is compared exactly against the oracle — not a checksum of a screenshot.
 
-**Status: implemented and verified.** 46/46 differential checks; 80 seeded 2D fuzz
+**Status: implemented and verified.** 47/47 differential checks; 80 seeded 2D fuzz
 scenes (including lines), 40 tie-free triangle scenes, 24 seeded textured scenes,
 60 seeded 3D fuzz scenes, 12 seeded 3D line fuzz scenes, and 40 seeded 3D Gouraud
 fuzz scenes; 43/43 implementation mutants caught (including the 3D
@@ -31,6 +31,15 @@ triangles (3D polygons are perspective-correct), mipmaps, or anti-aliasing.
 Textured triangles use affine UVs and nearest texel sampling; textured 3D
 polygons are perspective-correct with per-pixel depth interpolation.
 
+Procedural texture kinds 0-12 live in `gfx.svl` and are mirrored exactly in
+`oracle.py`: kinds 0-6 are the original patterns, and 7-12 add tiled floor,
+brick wall, ceiling panel, wood plank, concrete, and carpet patterns (per-tile
+tone, grout/mortar/seam, grain, specks, and bevels). The browser FPS room uses
+kind 7 for the floor, kind 8 for the brick walls, kind 9 for the ceiling
+panels, and kind 10 for the wood planks, including the crate props via a
+textured-box helper; the checked Demo scene is non-textured, so its 921,600-pixel
+baseline is unchanged.
+
 ## Layout
 
 ```
@@ -43,7 +52,7 @@ host.py                 CLI: render scene.json, diff every pixel vs oracle, writ
 build.py                build wasm/manifest/expected.json; --check fails on drift
 scene.json              the demo scene (1280x720, 42 primitives)
 site/                   deployable page + built wasm + manifest + expected.json + scene.json
-tests/test_gfx.py       41-check differential suite + 39 mutants + perf measurement
+tests/test_gfx.py       47-check differential suite + 43 mutants + perf measurement
 tests/check_site.py     serves site/ and verifies deployed artifacts vs build/oracle
 SPEC.md                 API, pixel/geometry rules, limits, determinism, non-goals
 docs/browser_check.md   live browser procedure, negative controls, draw workflow, stale-copy trap
@@ -55,7 +64,7 @@ docs/browser_check.md   live browser procedure, negative controls, draw workflow
 cd product/gfx_wasm
 
 python3 build.py             # compile gfx.svl -> build/gfx.wasm + site/, regenerate expected.json
-python3 tests/test_gfx.py    # 46/46 checks (full-pixel diffs, fuzz, mutants)
+python3 tests/test_gfx.py    # 47/47 checks (full-pixel diffs, fuzz, mutants)
 python3 host.py              # render scene.json, diff vs oracle, write build/frame.png
 python3 tests/check_site.py  # serve site/ and verify deployed artifacts vs build/oracle
 ```
@@ -95,12 +104,12 @@ directory itself — not a stale copy (see the trap documented there).
 
 | Check | Result |
 |---|---|
-| `build.py --check` | OK: rebuilt wasm matches `build/` and `site/`, 29124 bytes, sha256 `e2521428819c29f0c9802578717531b1…`, page sha `62b741782e7077d34a4d44b5…` |
-| Differential suite | 46/46 checks passed |
+| `build.py --check` | OK: rebuilt wasm matches `build/` and `site/`, 31534 bytes, sha256 `bde3cf5926a15705...`, page sha `a4a4254e601a306d...` |
+| Differential suite | 47/47 checks passed |
 | Fuzz | 80 seeded 2D scenes (full pixel diff, including line primitives), 40 tie-free triangle scenes vs strict oracle, 24 seeded textured scenes, 60 seeded 3D scenes, 12 seeded 3D line scenes, 40 seeded 3D Gouraud scenes |
 | Mutants | 43/43 caught: the 17 original mutants plus textured denominator 3x, UV map swapped, tx off by one, texel coords swapped, alpha ignored, u0 clamp wrong, 3D tint ignored, 3D wrap off by one, 3D floor_div truncation, 3D texel coords swapped, 3D polygon/vertex cap 31, 3D area limit 100k, 3D depth comparison reversed, 3D affine UV (no perspective), 3D inv_z truncation, 3D polygon fan starts at vertex 1, 3D depth uses vertex 0 only, the 3D line mutants tie overwrites / ignores z1 / depth +1 tie bias / ignores alpha / constant iz0, and the 4 Gouraud mutants green/blue swap / vertex-0-only red / ignored tint / vertex-0 depth |
 | Determinism | two full runs produce identical buffers/hashes |
-| Browser (real page) | default FPS 20 fps / 4222 prims (humanoids/tracers/pistol/HUD + 13 Gouraud floor pools: five ceiling, six sconce, two window, plus a Gouraud aisle, volumetric shafts, locker bank, clock, pull station, wet-floor sign, poster, ceiling fans, break nook, whiteboard, cable ramp, a near-wall doorway, two safety cones, a printer, ceiling access panels/smoke detector/vent, and a blinking far-end strobe, a far-end exit door with hazard stripes and a fire extinguisher, a podium banner/lectern/spotlight, and two far-center ceiling lights, a far-wall clock, extinguisher cabinet, wall emergency light, podium presentation screen, and a fourth humanoid near the podium, two far-end ceiling lights, a brass/cyan floor medallion, and a fifth humanoid, a red carpet with a cyan border along the far aisle, and a far-end threshold mat, a large potted plant at the right-center (7, 14) and a hanging sign above the central aisle (z 15), three ceiling beams, a skylight with glow/shaft, 12 extra dust motes, two additional ceiling fans at (±7.5, 8/20), two more ceiling fans at (±9.5, 12/22), and 20 more dust motes (50 total)); a headshot scores 30 and produces one `line3d` tracer that expires after 0.3 s (0 tracers/0 line3d, no console errors); Demo PASS 921,600 pixels at 1280x720, wasm sha `e2521428819c29f0…`, page sha `62b741782e7077d3…`, pixel sha `9190edffd50940b9…`, FNV `0x1fa0ce69`, 42 primitives, no console errors; Classic 20 fps / 357 prims; Draw line (100,100)-(300,100), pixel (200,100)=[59,130,246,255], undo returns empty, Demo re-PASS 42 |
+| Browser (real page) | default FPS 20 fps / 4222 prims (humanoids/tracers/pistol/HUD + 13 Gouraud floor pools: five ceiling, six sconce, two window, plus a Gouraud aisle, volumetric shafts, locker bank, clock, pull station, wet-floor sign, poster, ceiling fans, break nook, whiteboard, cable ramp, a near-wall doorway, two safety cones, a printer, ceiling access panels/smoke detector/vent, and a blinking far-end strobe, a far-end exit door with hazard stripes and a fire extinguisher, a podium banner/lectern/spotlight, and two far-center ceiling lights, a far-wall clock, extinguisher cabinet, wall emergency light, podium presentation screen, and a fourth humanoid near the podium, two far-end ceiling lights, a brass/cyan floor medallion, and a fifth humanoid, a red carpet with a cyan border along the far aisle, and a far-end threshold mat, a large potted plant at the right-center (7, 14) and a hanging sign above the central aisle (z 15), three ceiling beams, a skylight with glow/shaft, 12 extra dust motes, two additional ceiling fans at (±7.5, 8/20), two more ceiling fans at (±9.5, 12/22), and 20 more dust motes (50 total)); a headshot scores 30 and produces one `line3d` tracer that expires after 0.3 s (0 tracers/0 line3d, no console errors); Demo PASS 921,600 pixels at 1280x720, wasm sha `bde3cf5926a15705…`, page sha `a4a4254e601a306d…`, pixel sha `9190edffd50940b9…`, FNV `0x1fa0ce69`, 42 primitives, no console errors; the live FPS room uses texture kinds 7 (floor), 8 (brick wall), 9 (ceiling panels), and 10 (wood planks, including the crate props via addTexBox) at 64x64; Classic 20 fps / 357 prims; Draw line (100,100)-(300,100), pixel (200,100)=[59,130,246,255], undo returns empty, Demo re-PASS 42 |
 | Browser negative controls | stale wasm manifest → FAIL on load (`served gfx.wasm does not match build/manifest.json (stale artifact?)`); bad expected SHA → FAIL in Demo (`pixel mismatch (sha256 DIFF, fnv 0x1fa0ce69 vs 0x1fa0ce69)`); bad expected FNV → FAIL in Demo (`pixel mismatch (sha256 ok, fnv 0x1fa0ce69 vs 0x1fa0ce68)`) |
 | `host.py` | OK 1280x720, 353.16 ms, FNV `0x1fa0ce69`, sha prefix `9190edffd50940b9...`, wrote `build/frame.png` |
 | `tests/check_site.py` | PASS: served wasm/manifest/page/expected match build and the independent oracle |

@@ -1,0 +1,1613 @@
+// gfx.svl -- a small SVL software 2D rasterizer for wasm.
+//
+// Model
+// -----
+// * Pixel (x, y) is sampled at the lattice point (x, y) ... see SPEC below for
+//   the actual convention: pixel centers are half-integers (x + 0.5, y + 0.5)
+//   and all geometry is integer, so every coverage test is exact integer math.
+// * clear() paints opaque RGB and resets the depth buffer.
+// * fill_rect / fill_circle / fill_triangle rasterize into a pixel buffer with
+//   a depth buffer.  A pixel is replaced only when the incoming depth is
+//   strictly smaller than the stored depth (equal depth => first painter wins).
+// * Colors are 0xRRGGBB stored in an int array.  Source-over alpha compositing
+//   is per channel: out = (src*a + dst*(255-a) + 127) / 255 (round half up).
+// * All geometry coordinates, extents and radii are integers in [-4096, 4096];
+//   canvases are at most 2048x2048 (host contract).  Values outside those
+//   ranges are treated as empty (0 return), never as an overflow.
+//
+// The SVG-free, dependency-free design is deliberate: the whole engine is
+// deterministic integer arithmetic, so a second implementation can compare
+// every pixel exactly.
+
+module gfx {
+
+  // ---------------------------------------------------------------- allocation
+
+  func alloc(w: int, h: int) type int {
+    return zeros(w * h)
+  }
+
+  func alloc_z(w: int, h: int) type int {
+    let z = zeros(w * h)
+    let i: int = 0
+    while i < w * h {
+      z[i] = 2147483647
+      i += 1
+    }
+    return z
+  }
+
+  func canvas_ok(w: int, h: int) type int {
+  if w <= 0 then { return 0 } else { }
+  if h <= 0 then { return 0 } else { }
+  if w > 2048 then { return 0 } else { }
+  if h > 2048 then { return 0 } else { }
+  return 1
+  }
+
+  func clear(buf: [int], zbuf: [int], w: int, h: int, r: int, g: int, b: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    let v: int = r * 65536 + g * 256 + b
+    let i: int = 0
+    let n: int = w * h
+    while i < n {
+      buf[i] = v
+      zbuf[i] = 2147483647
+      i += 1
+    }
+    return 0
+  }
+
+  // 3D clear: color fill plus a zeroed 1/z depth buffer (larger = closer).
+  func clear_3d(buf: [int], zbuf: [int], w: int, h: int, r: int, g: int, b: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    let v: int = r * 65536 + g * 256 + b
+    let i: int = 0
+    let n: int = w * h
+    while i < n {
+      buf[i] = v
+      zbuf[i] = 0
+      i += 1
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- compositing
+
+  func pack(r: int, g: int, b: int) type int {
+    return r * 65536 + g * 256 + b
+  }
+
+  // Source-over with round-half-up.  All operands are non-negative and a is
+  // 0..255, so truncating division is floor after the +127 rounding term.
+  func blend(dst: int, r: int, g: int, b: int, a: int) type int {
+    let dr: int = dst / 65536
+    let dg: int = (dst / 256) % 256
+    let db: int = dst % 256
+    let nr: int = (r * a + dr * (255 - a) + 127) / 255
+    let ng: int = (g * a + dg * (255 - a) + 127) / 255
+    let nb: int = (b * a + db * (255 - a) + 127) / 255
+    return nr * 65536 + ng * 256 + nb
+  }
+
+  // Depth-tested write.  Equal depth does not replace (first painter wins).
+  func put(buf: [int], zbuf: [int], idx: int, z: int, r: int, g: int, b: int, a: int) type int {
+    if z < zbuf[idx] then {
+      zbuf[idx] = z
+      buf[idx] = blend(buf[idx], r, g, b, a)
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- primitives
+
+  func fill_rect(buf: [int], zbuf: [int], w: int, h: int,
+    x: int, y: int, rw: int, rh: int, z: int, r: int, g: int, b: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if rw < 0 then { return -1 } else { }
+    if rh < 0 then { return -1 } else { }
+    if x < -4096 then { return 0 } else { }
+    if x > 4096 then { return 0 } else { }
+    if y < -4096 then { return 0 } else { }
+    if y > 4096 then { return 0 } else { }
+    if rw > 4096 then { return 0 } else { }
+    if rh > 4096 then { return 0 } else { }
+    let x0: int = x
+    if x0 < 0 then { x0 = 0 } else { }
+    let y0: int = y
+    if y0 < 0 then { y0 = 0 } else { }
+    let x1: int = x + rw
+    if x1 > w then { x1 = w } else { }
+    let y1: int = y + rh
+    if y1 > h then { y1 = h } else { }
+    let yy: int = y0
+    while yy < y1 {
+      let xx: int = x0
+      while xx < x1 {
+        put(buf, zbuf, yy * w + xx, z, r, g, b, a)
+        xx += 1
+      }
+      yy += 1
+    }
+    return 0
+  }
+
+  func fill_circle(buf: [int], zbuf: [int], w: int, h: int,
+    cx: int, cy: int, rad: int, z: int, r: int, g: int, b: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if rad < 0 then { return -1 } else { }
+    if cx < -4096 then { return 0 } else { }
+    if cx > 4096 then { return 0 } else { }
+    if cy < -4096 then { return 0 } else { }
+    if cy > 4096 then { return 0 } else { }
+    if rad > 4096 then { return 0 } else { }
+    let x0: int = cx - rad
+    if x0 < 0 then { x0 = 0 } else { }
+    let x1: int = cx + rad
+    if x1 > w - 1 then { x1 = w - 1 } else { }
+    let y0: int = cy - rad
+    if y0 < 0 then { y0 = 0 } else { }
+    let y1: int = cy + rad
+    if y1 > h - 1 then { y1 = h - 1 } else { }
+    if x0 > x1 then { return 0 } else { }
+    if y0 > y1 then { return 0 } else { }
+    let rad2: int = 4 * rad * rad
+    let yy: int = y0
+    while yy <= y1 {
+      let dy: int = 2 * yy + 1 - 2 * cy
+      let xx: int = x0
+      while xx <= x1 {
+        let dx: int = 2 * xx + 1 - 2 * cx
+        if dx * dx + dy * dy <= rad2 then {
+          put(buf, zbuf, yy * w + xx, z, r, g, b, a)
+        }
+        xx += 1
+      }
+      yy += 1
+    }
+    return 0
+  }
+
+  // Twice-signed-area edge value at a doubled pixel center (2x+1, 2y+1).
+  func edge2(ax2: int, ay2: int, bx2: int, by2: int, px2: int, py2: int) type int {
+    return (bx2 - ax2) * (py2 - ay2) - (by2 - ay2) * (px2 - ax2)
+  }
+
+  func fill_triangle(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, x1: int, y1: int, x2: int, y2: int, z: int, r: int, g: int, b: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if x0 < -4096 then { return 0 } else { }
+    if x0 > 4096 then { return 0 } else { }
+    if y0 < -4096 then { return 0 } else { }
+    if y0 > 4096 then { return 0 } else { }
+    if x1 < -4096 then { return 0 } else { }
+    if x1 > 4096 then { return 0 } else { }
+    if y1 < -4096 then { return 0 } else { }
+    if y1 > 4096 then { return 0 } else { }
+    if x2 < -4096 then { return 0 } else { }
+    if x2 > 4096 then { return 0 } else { }
+    if y2 < -4096 then { return 0 } else { }
+    if y2 > 4096 then { return 0 } else { }
+    let area2: int = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if area2 == 0 then { return 0 } else { }
+    if area2 < 0 then {
+      let tx: int = x1
+      let ty: int = y1
+      x1 = x2
+      y1 = y2
+      x2 = tx
+      y2 = ty
+    } else { }
+    let ax2: int = x0 * 2
+    let ay2: int = y0 * 2
+    let bx2: int = x1 * 2
+    let by2: int = y1 * 2
+    let cx2: int = x2 * 2
+    let cy2: int = y2 * 2
+    let minx: int = x0
+    if x1 < minx then { minx = x1 }
+    if x2 < minx then { minx = x2 }
+    let maxx: int = x0
+    if x1 > maxx then { maxx = x1 }
+    if x2 > maxx then { maxx = x2 }
+    let miny: int = y0
+    if y1 < miny then { miny = y1 }
+    if y2 < miny then { miny = y2 }
+    let maxy: int = y0
+    if y1 > maxy then { maxy = y1 }
+    if y2 > maxy then { maxy = y2 }
+    let px0: int = minx
+    if px0 < 0 then { px0 = 0 } else { }
+    let px1: int = maxx - 1
+    if px1 > w - 1 then { px1 = w - 1 } else { }
+    let py0: int = miny
+    if py0 < 0 then { py0 = 0 } else { }
+    let py1: int = maxy - 1
+    if py1 > h - 1 then { py1 = h - 1 } else { }
+    if px0 > px1 then { return 0 } else { }
+    if py0 > py1 then { return 0 } else { }
+    let py: int = py0
+    let step0: int = -2 * (by2 - ay2)
+    let step1: int = -2 * (cy2 - by2)
+    let step2: int = -2 * (ay2 - cy2)
+    let tl0: int = 0
+    if by2 > ay2 then { tl0 = 1 } else { }
+    if by2 == ay2 then {
+      if bx2 < ax2 then { tl0 = 1 } else { tl0 = 0 }
+    } else { }
+    let tl1: int = 0
+    if cy2 > by2 then { tl1 = 1 } else { }
+    if cy2 == by2 then {
+      if cx2 < bx2 then { tl1 = 1 } else { tl1 = 0 }
+    } else { }
+    let tl2: int = 0
+    if ay2 > cy2 then { tl2 = 1 } else { }
+    if ay2 == cy2 then {
+      if ax2 < cx2 then { tl2 = 1 } else { tl2 = 0 }
+    } else { }
+    while py <= py1 {
+      let py2: int = py * 2 + 1
+      let px2: int = px0 * 2 + 1
+      let e0: int = edge2(ax2, ay2, bx2, by2, px2, py2)
+      let e1: int = edge2(bx2, by2, cx2, cy2, px2, py2)
+      let e2: int = edge2(cx2, cy2, ax2, ay2, px2, py2)
+      let px: int = px0
+      while px <= px1 {
+        let bad0: int = 0
+        if tl0 == 1 then { if e0 < 0 then { bad0 = 1 } } else { if e0 <= 0 then { bad0 = 1 } }
+        let bad1: int = 0
+        if tl1 == 1 then { if e1 < 0 then { bad1 = 1 } } else { if e1 <= 0 then { bad1 = 1 } }
+        let bad2: int = 0
+        if tl2 == 1 then { if e2 < 0 then { bad2 = 1 } } else { if e2 <= 0 then { bad2 = 1 } }
+        if bad0 == 0 then {
+          if bad1 == 0 then {
+            if bad2 == 0 then {
+              let idx: int = py * w + px
+              if z < zbuf[idx] then {
+                zbuf[idx] = z
+                let dst: int = buf[idx]
+                let dr: int = dst / 65536
+                let dg: int = (dst / 256) % 256
+                let db: int = dst % 256
+                let nr: int = (r * a + dr * (255 - a) + 127) / 255
+                let ng: int = (g * a + dg * (255 - a) + 127) / 255
+                let nb: int = (b * a + db * (255 - a) + 127) / 255
+                buf[idx] = nr * 65536 + ng * 256 + nb
+              }
+            }
+          }
+        }
+        e0 += step0
+        e1 += step1
+        e2 += step2
+        px += 1
+      }
+      py += 1
+    }
+    return 0
+  }
+
+
+  // Textured triangle: affine UV interpolation, nearest texel sampling.
+  // UVs are in texel coordinates and clamped to [0, tw-1] / [0, th-1].
+  // Vertices are limited to [-2048, 2048] and the signed area to 2,000,000
+  // (textures to 256x256) so the 32-bit UV products stay in range.
+  func tex_sample(tex: [int], tw: int, th: int, tx: int, ty: int) type int {
+    if tx < 0 then { tx = 0 } else { }
+    if tx > tw - 1 then { tx = tw - 1 } else { }
+    if ty < 0 then { ty = 0 } else { }
+    if ty > th - 1 then { ty = th - 1 } else { }
+    return tex[ty * tw + tx]
+  }
+
+  func fill_textured_triangle(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, x1: int, y1: int, x2: int, y2: int,
+    z: int, tex: [int], tw: int, th: int,
+    u0: int, v0: int, u1: int, v1: int, u2: int, v2: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if tw <= 0 then { return -1 } else { }
+    if th <= 0 then { return -1 } else { }
+    if tw > 256 then { return -1 } else { }
+    if th > 256 then { return -1 } else { }
+    if x0 < -2048 then { return 0 } else { }
+    if x0 > 2048 then { return 0 } else { }
+    if y0 < -2048 then { return 0 } else { }
+    if y0 > 2048 then { return 0 } else { }
+    if x1 < -2048 then { return 0 } else { }
+    if x1 > 2048 then { return 0 } else { }
+    if y1 < -2048 then { return 0 } else { }
+    if y1 > 2048 then { return 0 } else { }
+    if x2 < -2048 then { return 0 } else { }
+    if x2 > 2048 then { return 0 } else { }
+    if y2 < -2048 then { return 0 } else { }
+    if y2 > 2048 then { return 0 } else { }
+    let area2: int = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if area2 == 0 then { return 0 } else { }
+    if area2 > 2000000 then { return 0 } else { }
+    if area2 < 0 then {
+      let tx0: int = x1
+      let ty0: int = y1
+      x1 = x2
+      y1 = y2
+      x2 = tx0
+      y2 = ty0
+    } else { }
+    if u0 < 0 then { u0 = 0 } else { }
+    if u0 > tw - 1 then { u0 = tw - 1 } else { }
+    if v0 < 0 then { v0 = 0 } else { }
+    if v0 > th - 1 then { v0 = th - 1 } else { }
+    if u1 < 0 then { u1 = 0 } else { }
+    if u1 > tw - 1 then { u1 = tw - 1 } else { }
+    if v1 < 0 then { v1 = 0 } else { }
+    if v1 > th - 1 then { v1 = th - 1 } else { }
+    if u2 < 0 then { u2 = 0 } else { }
+    if u2 > tw - 1 then { u2 = tw - 1 } else { }
+    if v2 < 0 then { v2 = 0 } else { }
+    if v2 > th - 1 then { v2 = th - 1 } else { }
+    let ax2: int = x0 * 2
+    let ay2: int = y0 * 2
+    let bx2: int = x1 * 2
+    let by2: int = y1 * 2
+    let cx2: int = x2 * 2
+    let cy2: int = y2 * 2
+    let minx: int = x0
+    if x1 < minx then { minx = x1 }
+    if x2 < minx then { minx = x2 }
+    let maxx: int = x0
+    if x1 > maxx then { maxx = x1 }
+    if x2 > maxx then { maxx = x2 }
+    let miny: int = y0
+    if y1 < miny then { miny = y1 }
+    if y2 < miny then { miny = y2 }
+    let maxy: int = y0
+    if y1 > maxy then { maxy = y1 }
+    if y2 > maxy then { maxy = y2 }
+    let px0: int = minx
+    if px0 < 0 then { px0 = 0 } else { }
+    let px1: int = maxx - 1
+    if px1 > w - 1 then { px1 = w - 1 } else { }
+    let py0: int = miny
+    if py0 < 0 then { py0 = 0 } else { }
+    let py1: int = maxy - 1
+    if py1 > h - 1 then { py1 = h - 1 } else { }
+    if px0 > px1 then { return 0 } else { }
+    if py0 > py1 then { return 0 } else { }
+    let den: int = 4 * area2
+    let py: int = py0
+    let step0: int = -2 * (by2 - ay2)
+    let step1: int = -2 * (cy2 - by2)
+    let step2: int = -2 * (ay2 - cy2)
+    let tl0: int = 0
+    if by2 > ay2 then { tl0 = 1 } else { }
+    if by2 == ay2 then {
+      if bx2 < ax2 then { tl0 = 1 } else { tl0 = 0 }
+    } else { }
+    let tl1: int = 0
+    if cy2 > by2 then { tl1 = 1 } else { }
+    if cy2 == by2 then {
+      if cx2 < bx2 then { tl1 = 1 } else { tl1 = 0 }
+    } else { }
+    let tl2: int = 0
+    if ay2 > cy2 then { tl2 = 1 } else { }
+    if ay2 == cy2 then {
+      if ax2 < cx2 then { tl2 = 1 } else { tl2 = 0 }
+    } else { }
+    while py <= py1 {
+      let py2: int = py * 2 + 1
+      let px2: int = px0 * 2 + 1
+      let e0: int = edge2(ax2, ay2, bx2, by2, px2, py2)
+      let e1: int = edge2(bx2, by2, cx2, cy2, px2, py2)
+      let e2: int = edge2(cx2, cy2, ax2, ay2, px2, py2)
+      let px: int = px0
+      while px <= px1 {
+        let bad0: int = 0
+        if tl0 == 1 then { if e0 < 0 then { bad0 = 1 } } else { if e0 <= 0 then { bad0 = 1 } }
+        let bad1: int = 0
+        if tl1 == 1 then { if e1 < 0 then { bad1 = 1 } } else { if e1 <= 0 then { bad1 = 1 } }
+        let bad2: int = 0
+        if tl2 == 1 then { if e2 < 0 then { bad2 = 1 } } else { if e2 <= 0 then { bad2 = 1 } }
+        if bad0 == 0 then {
+          if bad1 == 0 then {
+            if bad2 == 0 then {
+              let idx: int = py * w + px
+              if z < zbuf[idx] then {
+                zbuf[idx] = z
+                let u_num: int = u0 * e1 + u1 * e2 + u2 * e0
+                let v_num: int = v0 * e1 + v1 * e2 + v2 * e0
+                let tx: int = u_num / den
+                let ty: int = v_num / den
+                let src: int = tex_sample(tex, tw, th, tx, ty)
+                let sr: int = src / 65536
+                let sg: int = (src / 256) % 256
+                let sb: int = src % 256
+                let dst: int = buf[idx]
+                buf[idx] = blend(dst, sr, sg, sb, a)
+              }
+            }
+          }
+        }
+        e0 += step0
+        e1 += step1
+        e2 += step2
+        px += 1
+      }
+      py += 1
+    }
+    return 0
+  }
+
+
+  // Bresenham line, inclusive endpoints, 1px wide, clipped per pixel.
+  func line(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, x1: int, y1: int, z: int, r: int, g: int, b: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if x0 < -4096 then { return 0 } else { }
+    if x0 > 4096 then { return 0 } else { }
+    if y0 < -4096 then { return 0 } else { }
+    if y0 > 4096 then { return 0 } else { }
+    if x1 < -4096 then { return 0 } else { }
+    if x1 > 4096 then { return 0 } else { }
+    if y1 < -4096 then { return 0 } else { }
+    if y1 > 4096 then { return 0 } else { }
+    let dx: int = x1 - x0
+    if dx < 0 then { dx = -dx } else { }
+    let dy: int = y1 - y0
+    if dy > 0 then { dy = -dy } else { }
+    let sx: int = 1
+    if x1 < x0 then { sx = -1 } else { }
+    let sy: int = 1
+    if y1 < y0 then { sy = -1 } else { }
+    let err: int = dx + dy
+    let cx: int = x0
+    let cy: int = y0
+    let done: int = 0
+    while done == 0 {
+      if cx >= 0 then {
+        if cx < w then {
+          if cy >= 0 then {
+            if cy < h then {
+              put(buf, zbuf, cy * w + cx, z, r, g, b, a)
+            } else { }
+          } else { }
+        } else { }
+      } else { }
+      if cx == x1 then {
+        if cy == y1 then { done = 1 } else { }
+      } else { }
+      if done == 0 then {
+        let e2: int = 2 * err
+        if e2 >= dy then { err = err + dy; cx = cx + sx } else { }
+        if e2 <= dx then { err = err + dx; cy = cy + sy } else { }
+      }
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- 3D line
+  //
+  // A 3D line is a screen-space segment with positive eye depths.  It uses
+  // the same 1/z depth buffer as the 3D polygons (larger = closer, zeroed =
+  // farthest) and interpolates 1/z per pixel, so it occludes and is occluded
+  // correctly by the polygon path.  Used for tracers, beams and hit markers.
+  func line3d(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, z0: int, x1: int, y1: int, z1: int,
+    r: int, g: int, b: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if z0 < 1 then { return 0 } else { }
+    if z1 < 1 then { return 0 } else { }
+    if z0 > 4096 then { return 0 } else { }
+    if z1 > 4096 then { return 0 } else { }
+    if x0 < -4096 then { return 0 } else { }
+    if x0 > 4096 then { return 0 } else { }
+    if y0 < -4096 then { return 0 } else { }
+    if y0 > 4096 then { return 0 } else { }
+    if x1 < -4096 then { return 0 } else { }
+    if x1 > 4096 then { return 0 } else { }
+    if y1 < -4096 then { return 0 } else { }
+    if y1 > 4096 then { return 0 } else { }
+    let minx: int = x0
+    if x1 < minx then { minx = x1 } else { }
+    let maxx: int = x0
+    if x1 > maxx then { maxx = x1 } else { }
+    let miny: int = y0
+    if y1 < miny then { miny = y1 } else { }
+    let maxy: int = y0
+    if y1 > maxy then { maxy = y1 } else { }
+    if maxx < 0 then { return 0 } else { }
+    if minx > w - 1 then { return 0 } else { }
+    if maxy < 0 then { return 0 } else { }
+    if miny > h - 1 then { return 0 } else { }
+    let dx: int = x1 - x0
+    if dx < 0 then { dx = -dx } else { }
+    let dy: int = y1 - y0
+    if dy > 0 then { dy = -dy } else { }
+    let sx: int = 1
+    if x1 < x0 then { sx = -1 } else { }
+    let sy: int = 1
+    if y1 < y0 then { sy = -1 } else { }
+    let steps: int = dx
+    if dy < 0 then {
+      let ay: int = -dy
+      if ay > steps then { steps = ay } else { }
+    } else { }
+    if steps < 1 then { steps = 1 } else { }
+    let iz0: int = inv_z(z0)
+    let iz1: int = inv_z(z1)
+    let cx: int = x0
+    let cy: int = y0
+    let k: int = 0
+    let err: int = dx + dy
+    let done: int = 0
+    while done == 0 {
+      if cx >= 0 then {
+        if cx < w then {
+          if cy >= 0 then {
+            if cy < h then {
+              let idx: int = cy * w + cx
+              let iz: int = (iz0 * (steps - k) + iz1 * k) / steps
+              if iz > zbuf[idx] then {
+                buf[idx] = blend(buf[idx], r, g, b, a)
+                zbuf[idx] = iz
+              }
+            } else { }
+          } else { }
+        } else { }
+      } else { }
+      if cx == x1 then {
+        if cy == y1 then { done = 1 } else { }
+      } else { }
+      if done == 0 then {
+        let e2: int = 2 * err
+        if e2 >= dy then { err = err + dy; cx = cx + sx } else { }
+        if e2 <= dx then { err = err + dx; cy = cy + sy } else { }
+        k = k + 1
+      }
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- 3D polygons
+  //
+  // 3D draws take screen-space vertex positions, a positive eye depth in
+  // centimetres per vertex, and (for textured fills) per-vertex texel UVs.
+  // The rasterizer interpolates 1/z linearly in screen space (exact under a
+  // perspective divide), stores 1/z in the depth buffer (larger = closer), and
+  // perspective-correctly interpolates UVs as (u/z)/(1/z).  Polygons are
+  // convex and fan-triangulated from vertex 0; the public primitive is the
+  // polygon, the fan is an implementation detail.
+  //
+  // Limits: vertices are screen indices in [-4096, 4096], z in centimetres
+  // (>= 1), n in 3..32, textures 1..256.  Callers should clip to the frustum
+  // so a triangle's screen area stays modest; the textured path additionally
+  // rejects triangles whose fixed-point products could exceed i32.
+
+  func abs_int(v: int) type int {
+    if v < 0 then { return -v } else { return v }
+  }
+
+  func mod_pos(a: int, m: int) type int {
+    let r: int = a % m
+    if r < 0 then { r = r + m } else { }
+    return r
+  }
+
+  func floor_div(a: int, b: int) type int {
+    let q: int = a / b
+    if a < 0 then {
+      if a % b != 0 then { q = q - 1 } else { }
+    } else { }
+    return q
+  }
+
+  func inv_z(z: int) type int {
+    // 1024 / z rounded to nearest.  z is a positive eye depth in cm.
+    return (1024 + z / 2) / z
+  }
+
+  // Conservative i32 product guard: returns 1 when a*b*c cannot overflow and
+  // stays under the 300M per-term budget used by the textured rasterizer.
+  func prod_ok(a: int, b: int, c: int) type int {
+    if a <= 0 then { return 1 } else { }
+    if b <= 0 then { return 1 } else { }
+    if c <= 0 then { return 1 } else { }
+    if a > 300000000 / b / c then { return 0 } else { return 1 }
+  }
+
+  func fill_triangle3d(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, x1: int, y1: int, x2: int, y2: int,
+    z0: int, z1: int, z2: int,
+    r: int, g: int, b: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if z0 <= 0 then { return 0 } else { }
+    if z1 <= 0 then { return 0 } else { }
+    if z2 <= 0 then { return 0 } else { }
+    if x0 < -4096 then { return 0 } else { }
+    if x0 > 4096 then { return 0 } else { }
+    if y0 < -4096 then { return 0 } else { }
+    if y0 > 4096 then { return 0 } else { }
+    if x1 < -4096 then { return 0 } else { }
+    if x1 > 4096 then { return 0 } else { }
+    if y1 < -4096 then { return 0 } else { }
+    if y1 > 4096 then { return 0 } else { }
+    if x2 < -4096 then { return 0 } else { }
+    if x2 > 4096 then { return 0 } else { }
+    if y2 < -4096 then { return 0 } else { }
+    if y2 > 4096 then { return 0 } else { }
+    let area2: int = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if area2 == 0 then { return 0 } else { }
+    if area2 < 0 then {
+      let tx: int = x1
+      let ty: int = y1
+      let tz: int = z1
+      x1 = x2
+      y1 = y2
+      z1 = z2
+      x2 = tx
+      y2 = ty
+      z2 = tz
+    } else { }
+    if area2 < 0 then { area2 = -area2 } else { }
+    if area2 > 300000 then { return 0 } else { }
+    let i0: int = inv_z(z0)
+    let i1: int = inv_z(z1)
+    let i2: int = inv_z(z2)
+    let ax2: int = x0 * 2
+    let ay2: int = y0 * 2
+    let bx2: int = x1 * 2
+    let by2: int = y1 * 2
+    let cx2: int = x2 * 2
+    let cy2: int = y2 * 2
+    let minx: int = x0
+    if x1 < minx then { minx = x1 } else { }
+    if x2 < minx then { minx = x2 } else { }
+    let maxx: int = x0
+    if x1 > maxx then { maxx = x1 } else { }
+    if x2 > maxx then { maxx = x2 } else { }
+    let miny: int = y0
+    if y1 < miny then { miny = y1 } else { }
+    if y2 < miny then { miny = y2 } else { }
+    let maxy: int = y0
+    if y1 > maxy then { maxy = y1 } else { }
+    if y2 > maxy then { maxy = y2 } else { }
+    let px0: int = minx
+    if px0 < 0 then { px0 = 0 } else { }
+    let px1: int = maxx - 1
+    if px1 > w - 1 then { px1 = w - 1 } else { }
+    let py0: int = miny
+    if py0 < 0 then { py0 = 0 } else { }
+    let py1: int = maxy - 1
+    if py1 > h - 1 then { py1 = h - 1 } else { }
+    if px0 > px1 then { return 0 } else { }
+    if py0 > py1 then { return 0 } else { }
+    let den: int = 4 * area2
+    let py: int = py0
+    let step0: int = -2 * (by2 - ay2)
+    let step1: int = -2 * (cy2 - by2)
+    let step2: int = -2 * (ay2 - cy2)
+    let tl0: int = 0
+    if by2 > ay2 then { tl0 = 1 } else { }
+    if by2 == ay2 then {
+      if bx2 < ax2 then { tl0 = 1 } else { tl0 = 0 }
+    } else { }
+    let tl1: int = 0
+    if cy2 > by2 then { tl1 = 1 } else { }
+    if cy2 == by2 then {
+      if cx2 < bx2 then { tl1 = 1 } else { tl1 = 0 }
+    } else { }
+    let tl2: int = 0
+    if ay2 > cy2 then { tl2 = 1 } else { }
+    if ay2 == cy2 then {
+      if ax2 < cx2 then { tl2 = 1 } else { tl2 = 0 }
+    } else { }
+    while py <= py1 {
+      let py2: int = py * 2 + 1
+      let px2: int = px0 * 2 + 1
+      let e0: int = edge2(ax2, ay2, bx2, by2, px2, py2)
+      let e1: int = edge2(bx2, by2, cx2, cy2, px2, py2)
+      let e2: int = edge2(cx2, cy2, ax2, ay2, px2, py2)
+      let px: int = px0
+      while px <= px1 {
+        let bad0: int = 0
+        if tl0 == 1 then { if e0 < 0 then { bad0 = 1 } } else { if e0 <= 0 then { bad0 = 1 } }
+        let bad1: int = 0
+        if tl1 == 1 then { if e1 < 0 then { bad1 = 1 } } else { if e1 <= 0 then { bad1 = 1 } }
+        let bad2: int = 0
+        if tl2 == 1 then { if e2 < 0 then { bad2 = 1 } } else { if e2 <= 0 then { bad2 = 1 } }
+        if bad0 == 0 then {
+          if bad1 == 0 then {
+            if bad2 == 0 then {
+              let idx: int = py * w + px
+              let iz_num: int = i0 * e1 + i1 * e2 + i2 * e0
+              let iz: int = iz_num / den
+              if iz > zbuf[idx] then {
+                zbuf[idx] = iz
+                buf[idx] = blend(buf[idx], r, g, b, a)
+              }
+            }
+          }
+        }
+        e0 += step0
+        e1 += step1
+        e2 += step2
+        px += 1
+      }
+      py += 1
+    }
+    return 0
+  }
+
+  func fill_textured_triangle3d(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, x1: int, y1: int, x2: int, y2: int,
+    z0: int, z1: int, z2: int,
+    u0: int, v0: int, u1: int, v1: int, u2: int, v2: int,
+    tex: [int], tw: int, th: int,
+    tr: int, tg: int, tb: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if tw <= 0 then { return -1 } else { }
+    if th <= 0 then { return -1 } else { }
+    if tw > 256 then { return -1 } else { }
+    if th > 256 then { return -1 } else { }
+    if z0 <= 0 then { return 0 } else { }
+    if z1 <= 0 then { return 0 } else { }
+    if z2 <= 0 then { return 0 } else { }
+    if x0 < -4096 then { return 0 } else { }
+    if x0 > 4096 then { return 0 } else { }
+    if y0 < -4096 then { return 0 } else { }
+    if y0 > 4096 then { return 0 } else { }
+    if x1 < -4096 then { return 0 } else { }
+    if x1 > 4096 then { return 0 } else { }
+    if y1 < -4096 then { return 0 } else { }
+    if y1 > 4096 then { return 0 } else { }
+    if x2 < -4096 then { return 0 } else { }
+    if x2 > 4096 then { return 0 } else { }
+    if y2 < -4096 then { return 0 } else { }
+    if y2 > 4096 then { return 0 } else { }
+    let area2: int = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if area2 == 0 then { return 0 } else { }
+    if area2 < 0 then {
+      let tx: int = x1
+      let ty: int = y1
+      let tz: int = z1
+      let tu: int = u1
+      let tv: int = v1
+      x1 = x2
+      y1 = y2
+      z1 = z2
+      u1 = u2
+      v1 = v2
+      x2 = tx
+      y2 = ty
+      z2 = tz
+      u2 = tu
+      v2 = tv
+    } else { }
+    if area2 < 0 then { area2 = -area2 } else { }
+    if area2 > 300000 then { return 0 } else { }
+    let i0: int = inv_z(z0)
+    let i1: int = inv_z(z1)
+    let i2: int = inv_z(z2)
+    let maxu: int = abs_int(u0)
+    if abs_int(u1) > maxu then { maxu = abs_int(u1) } else { }
+    if abs_int(u2) > maxu then { maxu = abs_int(u2) } else { }
+    let maxv: int = abs_int(v0)
+    if abs_int(v1) > maxv then { maxv = abs_int(v1) } else { }
+    if abs_int(v2) > maxv then { maxv = abs_int(v2) } else { }
+    let maxi: int = i0
+    if i1 > maxi then { maxi = i1 } else { }
+    if i2 > maxi then { maxi = i2 } else { }
+    if maxi > 0 then {
+      if prod_ok(maxu, maxi, 4 * area2) == 0 then { return 0 } else { }
+      if prod_ok(maxv, maxi, 4 * area2) == 0 then { return 0 } else { }
+    } else { }
+    let ax2: int = x0 * 2
+    let ay2: int = y0 * 2
+    let bx2: int = x1 * 2
+    let by2: int = y1 * 2
+    let cx2: int = x2 * 2
+    let cy2: int = y2 * 2
+    let minx: int = x0
+    if x1 < minx then { minx = x1 } else { }
+    if x2 < minx then { minx = x2 } else { }
+    let maxx: int = x0
+    if x1 > maxx then { maxx = x1 } else { }
+    if x2 > maxx then { maxx = x2 } else { }
+    let miny: int = y0
+    if y1 < miny then { miny = y1 } else { }
+    if y2 < miny then { miny = y2 } else { }
+    let maxy: int = y0
+    if y1 > maxy then { maxy = y1 } else { }
+    if y2 > maxy then { maxy = y2 } else { }
+    let px0: int = minx
+    if px0 < 0 then { px0 = 0 } else { }
+    let px1: int = maxx - 1
+    if px1 > w - 1 then { px1 = w - 1 } else { }
+    let py0: int = miny
+    if py0 < 0 then { py0 = 0 } else { }
+    let py1: int = maxy - 1
+    if py1 > h - 1 then { py1 = h - 1 } else { }
+    if px0 > px1 then { return 0 } else { }
+    if py0 > py1 then { return 0 } else { }
+    let den: int = 4 * area2
+    let py: int = py0
+    let step0: int = -2 * (by2 - ay2)
+    let step1: int = -2 * (cy2 - by2)
+    let step2: int = -2 * (ay2 - cy2)
+    let tl0: int = 0
+    if by2 > ay2 then { tl0 = 1 } else { }
+    if by2 == ay2 then {
+      if bx2 < ax2 then { tl0 = 1 } else { tl0 = 0 }
+    } else { }
+    let tl1: int = 0
+    if cy2 > by2 then { tl1 = 1 } else { }
+    if cy2 == by2 then {
+      if cx2 < bx2 then { tl1 = 1 } else { tl1 = 0 }
+    } else { }
+    let tl2: int = 0
+    if ay2 > cy2 then { tl2 = 1 } else { }
+    if ay2 == cy2 then {
+      if ax2 < cx2 then { tl2 = 1 } else { tl2 = 0 }
+    } else { }
+    while py <= py1 {
+      let py2: int = py * 2 + 1
+      let px2: int = px0 * 2 + 1
+      let e0: int = edge2(ax2, ay2, bx2, by2, px2, py2)
+      let e1: int = edge2(bx2, by2, cx2, cy2, px2, py2)
+      let e2: int = edge2(cx2, cy2, ax2, ay2, px2, py2)
+      let px: int = px0
+      while px <= px1 {
+        let bad0: int = 0
+        if tl0 == 1 then { if e0 < 0 then { bad0 = 1 } } else { if e0 <= 0 then { bad0 = 1 } }
+        let bad1: int = 0
+        if tl1 == 1 then { if e1 < 0 then { bad1 = 1 } } else { if e1 <= 0 then { bad1 = 1 } }
+        let bad2: int = 0
+        if tl2 == 1 then { if e2 < 0 then { bad2 = 1 } } else { if e2 <= 0 then { bad2 = 1 } }
+        if bad0 == 0 then {
+          if bad1 == 0 then {
+            if bad2 == 0 then {
+              let idx: int = py * w + px
+              let i_num: int = i0 * e1 + i1 * e2 + i2 * e0
+              let iz: int = i_num / den
+              if iz > zbuf[idx] then {
+                let u_num: int = u0 * i0 * e1 + u1 * i1 * e2 + u2 * i2 * e0
+                let v_num: int = v0 * i0 * e1 + v1 * i1 * e2 + v2 * i2 * e0
+                let u: int = floor_div(u_num, i_num)
+                let v: int = floor_div(v_num, i_num)
+                let tx: int = mod_pos(u, tw)
+                let ty: int = mod_pos(v, th)
+                let src: int = tex[ty * tw + tx]
+                let sr: int = ((src / 65536) * tr) / 255
+                let sg: int = ((src / 256) % 256 * tg) / 255
+                let sb: int = ((src % 256) * tb) / 255
+                zbuf[idx] = iz
+                buf[idx] = blend(buf[idx], sr, sg, sb, a)
+              }
+            }
+          }
+        }
+        e0 += step0
+        e1 += step1
+        e2 += step2
+        px += 1
+      }
+      py += 1
+    }
+    return 0
+  }
+
+  func fill_polygon3d(buf: [int], zbuf: [int], w: int, h: int,
+    xs: [int], ys: [int], zs: [int], n: int,
+    r: int, g: int, b: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if n < 3 then { return 0 } else { }
+    if n > 32 then { return 0 } else { }
+    let i: int = 0
+    while i < n {
+      if xs[i] < -4096 then { return 0 } else { }
+      if xs[i] > 4096 then { return 0 } else { }
+      if ys[i] < -4096 then { return 0 } else { }
+      if ys[i] > 4096 then { return 0 } else { }
+      if zs[i] <= 0 then { return 0 } else { }
+      i += 1
+    }
+    i = 1
+    while i < n - 1 {
+      fill_triangle3d(buf, zbuf, w, h,
+        xs[0], ys[0], xs[i], ys[i], xs[i + 1], ys[i + 1],
+        zs[0], zs[i], zs[i + 1], r, g, b, a)
+      i += 1
+    }
+    return 0
+  }
+
+  func fill_textured_polygon3d(buf: [int], zbuf: [int], w: int, h: int,
+    xs: [int], ys: [int], zs: [int], us: [int], vs: [int], n: int,
+    tex: [int], tw: int, th: int,
+    tr: int, tg: int, tb: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if tw <= 0 then { return -1 } else { }
+    if th <= 0 then { return -1 } else { }
+    if tw > 256 then { return -1 } else { }
+    if th > 256 then { return -1 } else { }
+    if n < 3 then { return 0 } else { }
+    if n > 32 then { return 0 } else { }
+    let i: int = 0
+    while i < n {
+      if xs[i] < -4096 then { return 0 } else { }
+      if xs[i] > 4096 then { return 0 } else { }
+      if ys[i] < -4096 then { return 0 } else { }
+      if ys[i] > 4096 then { return 0 } else { }
+      if zs[i] <= 0 then { return 0 } else { }
+      i += 1
+    }
+    i = 1
+    while i < n - 1 {
+      fill_textured_triangle3d(buf, zbuf, w, h,
+        xs[0], ys[0], xs[i], ys[i], xs[i + 1], ys[i + 1],
+        zs[0], zs[i], zs[i + 1],
+        us[0], vs[0], us[i], vs[i], us[i + 1], vs[i + 1],
+        tex, tw, th, tr, tg, tb, a)
+      i += 1
+    }
+    return 0
+  }
+
+  func tex_solid(tex: [int], tw: int, th: int, r: int, g: int, b: int) type int {
+    if tw <= 0 then { return -1 } else { }
+    if th <= 0 then { return -1 } else { }
+    if tw > 256 then { return -1 } else { }
+    if th > 256 then { return -1 } else { }
+    let v: int = pack(r, g, b)
+    let i: int = 0
+    let n: int = tw * th
+    while i < n {
+      tex[i] = v
+      i += 1
+    }
+    return 0
+  }
+
+  // Procedural texture patterns (nearest-sampled, no mips):
+  //   0 solid c1, 1 4px checker, 2 bricks, 3 8px grid, 4 ordered dither,
+  //   5 diagonal stripes, 6 planks,
+  //   7 tiled floor (32px tiles, 2px grout, per-tile tone + speckle + bevel),
+  //   8 brick wall (16x10 running bond, 2px mortar, per-brick tone + speckle),
+  //   9 ceiling panel (32px panels, 2px seam, per-panel tone + corner dimples),
+  //   10 wood planks (24px boards, 96px staggered joints, grain + tone),
+  //   11 concrete (fine mottle, form lines, aggregate specks),
+  //   12 carpet (directional weave, tonal patches, fiber specks).
+  // The detailed kinds derive extra tones from c1/c2 with mixc/shade/tint and
+  // vary per tile/brick/panel/plank with hash2, so a 128px texture reads as a
+  // surface instead of a flat two-color pattern.
+  func chan_r(c: int) type int { return c / 65536 }
+  func chan_g(c: int) type int { return (c / 256) % 256 }
+  func chan_b(c: int) type int { return c % 256 }
+
+  func mixc(c1: int, c2: int, t: int) type int {
+    // t 0..255; 255 = c1, 0 = c2.  +127 rounds half up like the rest of the engine.
+    let r: int = (chan_r(c1) * t + chan_r(c2) * (255 - t) + 127) / 255
+    let g: int = (chan_g(c1) * t + chan_g(c2) * (255 - t) + 127) / 255
+    let b: int = (chan_b(c1) * t + chan_b(c2) * (255 - t) + 127) / 255
+    return pack(r, g, b)
+  }
+
+  func shade(c: int, f: int) type int {
+    // f 0..255 multiplier toward black.
+    return mixc(c, 0, f)
+  }
+
+  func tint(c: int, f: int) type int {
+    // f 0..255 multiplier toward white.
+    return mixc(c, 16777215, f)
+  }
+
+  // Small deterministic hash.  The intermediates stay below 2^15, so the
+  // multiplies cannot overflow i32; the final value is stable for (x, y, seed).
+  func hash2(x: int, y: int, seed: int) type int {
+    let h: int = (x * 73 + y * 151 + seed * 17) % 1000003
+    h = (h * 1103 + 12345) % 32768
+    h = (h * 1103 + 12345) % 32768
+    h = (h * 1103 + 12345) % 32768
+    return h
+  }
+
+  func tex_pattern(tex: [int], tw: int, th: int, kind: int,
+    r1: int, g1: int, b1: int, r2: int, g2: int, b2: int, seed: int) type int {
+    if tw <= 0 then { return -1 } else { }
+    if th <= 0 then { return -1 } else { }
+    if tw > 256 then { return -1 } else { }
+    if th > 256 then { return -1 } else { }
+    let c1: int = pack(r1, g1, b1)
+    let c2: int = pack(r2, g2, b2)
+    let y: int = 0
+    while y < th {
+      let x: int = 0
+      while x < tw {
+        let v: int = c1
+        if kind >= 7 then {
+          if kind == 7 then {
+            // Tile floor: 32px tiles, 2px grout, per-tile tone, speckle,
+            // and a 1px bevel on the tile's top/left edges.
+            let tx: int = x / 32
+            let ty: int = y / 32
+            let gx: int = x % 32
+            let gy: int = y % 32
+            let grout: int = 0
+            if gx < 2 then { grout = 1 } else { }
+            if gy < 2 then { grout = 1 } else { }
+            if grout == 1 then {
+              v = c2
+            } else {
+              let h: int = hash2(tx, ty, seed)
+              let tone: int = h % 5
+              if tone == 0 then { v = shade(c1, 238) } else { }
+              if tone == 1 then { v = shade(c1, 214) } else { }
+              if tone == 2 then { v = c1 } else { }
+              if tone == 3 then { v = tint(c1, 18) } else { }
+              if tone == 4 then { v = mixc(c1, c2, 26) } else { }
+              let h2v: int = hash2(x, y, seed + 101)
+              if h2v % 137 == 0 then { v = shade(c1, 160) } else { }
+              if h2v % 251 == 0 then { v = mixc(c1, c2, 110) } else { }
+              if gx == 2 then {
+                if gy >= 2 then { v = tint(v, 46) } else { }
+              } else { }
+              if gy == 29 then {
+                if gx <= 29 then { v = shade(v, 190) } else { }
+              } else { }
+            }
+          } else { }
+          if kind == 8 then {
+            // Brick wall: 16x10 running bond, 2px mortar, per-brick tone,
+            // speckle, and a soft shadow under each brick's top edge.
+            let row: int = y / 10
+            let off: int = row % 2 * 8
+            let bx: int = (x + off) / 16
+            let lx: int = (x + off) % 16
+            let ly: int = y % 10
+            let mortar: int = 0
+            if lx < 2 then { mortar = 1 } else { }
+            if ly < 2 then { mortar = 1 } else { }
+            if mortar == 1 then {
+              v = c2
+            } else {
+              let h: int = hash2(bx, row, seed)
+              let tone: int = h % 4
+              if tone == 0 then { v = shade(c1, 232) } else { }
+              if tone == 1 then { v = c1 } else { }
+              if tone == 2 then { v = shade(c1, 206) } else { }
+              if tone == 3 then { v = tint(c1, 22) } else { }
+              let h2v: int = hash2(x, y, seed + 77)
+              if h2v % 149 == 0 then { v = shade(c1, 170) } else { }
+              if h2v % 277 == 0 then { v = tint(c1, 60) } else { }
+              if lx == 2 && ly >= 2 then { v = shade(v, 225) } else { }
+            }
+          } else { }
+          if kind == 9 then {
+            // Ceiling panel: 32px panels, 2px seam, per-panel tone, and a
+            // dark dimple at each interior corner.
+            let px: int = x / 32
+            let py: int = y / 32
+            let gx: int = x % 32
+            let gy: int = y % 32
+            let seam: int = 0
+            if gx < 2 then { seam = 1 } else { }
+            if gy < 2 then { seam = 1 } else { }
+            if seam == 1 then {
+              v = c2
+            } else {
+              let h: int = hash2(px, py, seed)
+              let tone: int = h % 4
+              if tone == 0 then { v = shade(c1, 236) } else { }
+              if tone == 1 then { v = c1 } else { }
+              if tone == 2 then { v = tint(c1, 16) } else { }
+              if tone == 3 then { v = shade(c1, 210) } else { }
+              let left: int = 0
+              if gx == 2 then { left = 1 } else { }
+              if gx == 29 then { left = 1 } else { }
+              let top: int = 0
+              if gy == 2 then { top = 1 } else { }
+              if gy == 29 then { top = 1 } else { }
+              let corner: int = left * top
+              if corner == 1 then { v = mixc(v, c2, 120) } else { }
+            }
+          } else { }
+          if kind == 10 then {
+            // Wood planks: 24px boards, 96px staggered vertical joints,
+            // per-board tone, and horizontal grain streaks.
+            let row: int = y / 24
+            let ly: int = y % 24
+            let off: int = row % 2 * 48
+            let plank: int = (x + off) / 96
+            let lx: int = (x + off) % 96
+            let seam: int = 0
+            if ly < 2 then { seam = 1 } else { }
+            if lx < 2 then { seam = 1 } else { }
+            if lx >= 94 then { seam = 1 } else { }
+            if seam == 1 then {
+              v = c2
+            } else {
+              let h: int = hash2(plank, row, seed)
+              let tone: int = h % 4
+              if tone == 0 then { v = shade(c1, 236) } else { }
+              if tone == 1 then { v = c1 } else { }
+              if tone == 2 then { v = tint(c1, 14) } else { }
+              if tone == 3 then { v = mixc(c1, c2, 22) } else { }
+              let g: int = (x * 73 + row * 151 + seed * 17) % 100
+              if g < 7 then { v = shade(v, 205) } else { }
+              if g > 93 then { v = tint(v, 70) } else { }
+              let h2v: int = hash2(x, y, seed + 31)
+              if h2v % 173 == 0 then { v = shade(v, 185) } else { }
+              if h2v % 263 == 0 then { v = tint(v, 55) } else { }
+            }
+          } else { }
+          if kind == 11 then {
+            // Concrete: fine mottle, a faint form line every 64px, large
+            // stains, and aggregate specks.
+            let h: int = hash2(x, y, seed)
+            if h % 100 < 5 then { v = shade(c1, 205) } else { }
+            if h % 100 > 95 then { v = tint(c1, 28) } else { }
+            if x % 64 == 0 then { v = shade(v, 235) } else { }
+            let h2v: int = hash2(x, y, seed + 9)
+            if h2v % 97 == 0 then { v = mixc(v, c2, 42) } else { }
+            if h2v % 997 == 0 then { v = mixc(v, c2, 120) } else { }
+            if h2v % 1201 == 0 then { v = tint(v, 80) } else { }
+          } else { }
+          if kind == 12 then {
+            // Carpet: 2px directional weave, tonal 8px patches, and rare
+            // fiber specks.
+            if x % 4 < 2 then { v = mixc(c1, c2, 18) } else { }
+            let block: int = hash2(x / 8, y / 8, seed)
+            let tone: int = block % 3
+            if tone == 1 then { v = tint(v, 10) } else { }
+            if tone == 2 then { v = shade(v, 12) } else { }
+            let h2v: int = hash2(x, y, seed + 5)
+            if h2v % 997 == 0 then { v = mixc(v, c2, 120) } else { }
+            if h2v % 1409 == 0 then { v = mixc(v, c1, 160) } else { }
+          } else { }
+        } else {
+          let pick: int = 1
+          if kind == 1 then {
+            if (((x >> 2) + (y >> 2)) % 2) == 0 then { pick = 1 } else { pick = 2 }
+          } else { }
+          if kind == 2 then {
+            let row: int = y >> 3
+            let off: int = row % 2 * 4
+            if (y % 8) == 0 then { pick = 2 } else { }
+            if (x + off) % 16 == 0 then { pick = 2 } else { }
+          } else { }
+          if kind == 3 then {
+            if (x % 8) == 0 then { pick = 2 } else { }
+            if (y % 8) == 0 then { pick = 2 } else { }
+          } else { }
+          if kind == 4 then {
+            let hh: int = (x * 73 + y * 151 + seed * 17) % 4
+            if hh < 2 then { pick = 1 } else { pick = 2 }
+          } else { }
+          if kind == 5 then {
+            if ((x + y) >> 3) % 2 == 0 then { pick = 1 } else { pick = 2 }
+          } else { }
+          if kind == 6 then {
+            if (y % 16) == 0 then { pick = 2 } else { }
+            if (y % 16) != 0 then {
+              if ((x * 73 + y * 151 + seed * 17) % 5) == 0 then { pick = 2 } else { }
+            } else { }
+          } else { }
+          if pick == 1 then { v = c1 } else { v = c2 }
+        }
+        tex[y * tw + x] = v
+        x += 1
+      }
+      y += 1
+    }
+    return 0
+  }
+
+  // ---------------------------------------------------------------- Gouraud 3D
+  // Per-vertex colours interpolated with the same 1/z screen-space weights as
+  // UVs, so lit vertex colours flow smoothly across a triangle.  The host does
+  // the lighting/normal work; the rasterizer only interpolates and blends.
+  // Colours are 0..255 per channel; the array `cs` holds 3*n ints (r,g,b per
+  // vertex).  A conservative product guard (like the textured UV guard) keeps
+  // the colour numerators in i32 range.
+
+  func fill_triangle3d_gouraud(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, x1: int, y1: int, x2: int, y2: int,
+    z0: int, z1: int, z2: int,
+    r0: int, g0: int, b0: int, r1: int, g1: int, b1: int, r2: int, g2: int, b2: int,
+    a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if z0 <= 0 then { return 0 } else { }
+    if z1 <= 0 then { return 0 } else { }
+    if z2 <= 0 then { return 0 } else { }
+    if x0 < -4096 then { return 0 } else { }
+    if x0 > 4096 then { return 0 } else { }
+    if y0 < -4096 then { return 0 } else { }
+    if y0 > 4096 then { return 0 } else { }
+    if x1 < -4096 then { return 0 } else { }
+    if x1 > 4096 then { return 0 } else { }
+    if y1 < -4096 then { return 0 } else { }
+    if y1 > 4096 then { return 0 } else { }
+    if x2 < -4096 then { return 0 } else { }
+    if x2 > 4096 then { return 0 } else { }
+    if y2 < -4096 then { return 0 } else { }
+    if y2 > 4096 then { return 0 } else { }
+    let area2: int = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if area2 == 0 then { return 0 } else { }
+    if area2 < 0 then {
+      let tx: int = x1
+      let ty: int = y1
+      let tz: int = z1
+      let tr: int = r1
+      let tg: int = g1
+      let tb: int = b1
+      x1 = x2
+      y1 = y2
+      z1 = z2
+      r1 = r2
+      g1 = g2
+      b1 = b2
+      x2 = tx
+      y2 = ty
+      z2 = tz
+      r2 = tr
+      g2 = tg
+      b2 = tb
+      area2 = -area2
+    } else { }
+    if area2 > 300000 then { return 0 } else { }
+    let i0: int = inv_z(z0)
+    let i1: int = inv_z(z1)
+    let i2: int = inv_z(z2)
+    let maxi: int = i0
+    if i1 > maxi then { maxi = i1 } else { }
+    if i2 > maxi then { maxi = i2 } else { }
+    let maxc: int = 255
+    if r0 > maxc then { maxc = r0 } else { }
+    if g0 > maxc then { maxc = g0 } else { }
+    if b0 > maxc then { maxc = b0 } else { }
+    if r1 > maxc then { maxc = r1 } else { }
+    if g1 > maxc then { maxc = g1 } else { }
+    if b1 > maxc then { maxc = b1 } else { }
+    if r2 > maxc then { maxc = r2 } else { }
+    if g2 > maxc then { maxc = g2 } else { }
+    if b2 > maxc then { maxc = b2 } else { }
+    if prod_ok(maxc, maxi, 4 * area2) == 0 then { return 0 } else { }
+    let ax2: int = x0 * 2
+    let ay2: int = y0 * 2
+    let bx2: int = x1 * 2
+    let by2: int = y1 * 2
+    let cx2: int = x2 * 2
+    let cy2: int = y2 * 2
+    let minx: int = x0
+    if x1 < minx then { minx = x1 } else { }
+    if x2 < minx then { minx = x2 } else { }
+    let maxx: int = x0
+    if x1 > maxx then { maxx = x1 } else { }
+    if x2 > maxx then { maxx = x2 } else { }
+    let miny: int = y0
+    if y1 < miny then { miny = y1 } else { }
+    if y2 < miny then { miny = y2 } else { }
+    let maxy: int = y0
+    if y1 > maxy then { maxy = y1 } else { }
+    if y2 > maxy then { maxy = y2 } else { }
+    let px0: int = minx
+    if px0 < 0 then { px0 = 0 } else { }
+    let px1: int = maxx - 1
+    if px1 > w - 1 then { px1 = w - 1 } else { }
+    let py0: int = miny
+    if py0 < 0 then { py0 = 0 } else { }
+    let py1: int = maxy - 1
+    if py1 > h - 1 then { py1 = h - 1 } else { }
+    if px0 > px1 then { return 0 } else { }
+    if py0 > py1 then { return 0 } else { }
+    let den: int = 4 * area2
+    let py: int = py0
+    let step0: int = -2 * (by2 - ay2)
+    let step1: int = -2 * (cy2 - by2)
+    let step2: int = -2 * (ay2 - cy2)
+    let tl0: int = 0
+    if by2 > ay2 then { tl0 = 1 } else { }
+    if by2 == ay2 then {
+      if bx2 < ax2 then { tl0 = 1 } else { tl0 = 0 }
+    } else { }
+    let tl1: int = 0
+    if cy2 > by2 then { tl1 = 1 } else { }
+    if cy2 == by2 then {
+      if cx2 < bx2 then { tl1 = 1 } else { tl1 = 0 }
+    } else { }
+    let tl2: int = 0
+    if ay2 > cy2 then { tl2 = 1 } else { }
+    if ay2 == cy2 then {
+      if ax2 < cx2 then { tl2 = 1 } else { tl2 = 0 }
+    } else { }
+    while py <= py1 {
+      let py2: int = py * 2 + 1
+      let px2: int = px0 * 2 + 1
+      let e0: int = edge2(ax2, ay2, bx2, by2, px2, py2)
+      let e1: int = edge2(bx2, by2, cx2, cy2, px2, py2)
+      let e2: int = edge2(cx2, cy2, ax2, ay2, px2, py2)
+      let px: int = px0
+      while px <= px1 {
+        let bad0: int = 0
+        if tl0 == 1 then { if e0 < 0 then { bad0 = 1 } } else { if e0 <= 0 then { bad0 = 1 } }
+        let bad1: int = 0
+        if tl1 == 1 then { if e1 < 0 then { bad1 = 1 } } else { if e1 <= 0 then { bad1 = 1 } }
+        let bad2: int = 0
+        if tl2 == 1 then { if e2 < 0 then { bad2 = 1 } } else { if e2 <= 0 then { bad2 = 1 } }
+        if bad0 == 0 then {
+          if bad1 == 0 then {
+            if bad2 == 0 then {
+              let idx: int = py * w + px
+              let i_num: int = i0 * e1 + i1 * e2 + i2 * e0
+              let iz: int = i_num / den
+              if iz > zbuf[idx] then {
+                let r_num: int = r0 * i0 * e1 + r1 * i1 * e2 + r2 * i2 * e0
+                let g_num: int = g0 * i0 * e1 + g1 * i1 * e2 + g2 * i2 * e0
+                let b_num: int = b0 * i0 * e1 + b1 * i1 * e2 + b2 * i2 * e0
+                let r: int = floor_div(r_num, i_num)
+                let g: int = floor_div(g_num, i_num)
+                let b: int = floor_div(b_num, i_num)
+                zbuf[idx] = iz
+                buf[idx] = blend(buf[idx], r, g, b, a)
+              }
+            }
+          }
+        }
+        e0 += step0
+        e1 += step1
+        e2 += step2
+        px += 1
+      }
+      py += 1
+    }
+    return 0
+  }
+
+  func fill_polygon3d_gouraud(buf: [int], zbuf: [int], w: int, h: int,
+    xs: [int], ys: [int], zs: [int], cs: [int], n: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if n < 3 then { return 0 } else { }
+    if n > 32 then { return 0 } else { }
+    let i: int = 0
+    while i < n {
+      if xs[i] < -4096 then { return 0 } else { }
+      if xs[i] > 4096 then { return 0 } else { }
+      if ys[i] < -4096 then { return 0 } else { }
+      if ys[i] > 4096 then { return 0 } else { }
+      if zs[i] <= 0 then { return 0 } else { }
+      i += 1
+    }
+    i = 1
+    while i < n - 1 {
+      fill_triangle3d_gouraud(buf, zbuf, w, h,
+        xs[0], ys[0], xs[i], ys[i], xs[i + 1], ys[i + 1],
+        zs[0], zs[i], zs[i + 1],
+        cs[0], cs[1], cs[2],
+        cs[3 * i], cs[3 * i + 1], cs[3 * i + 2],
+        cs[3 * i + 3], cs[3 * i + 4], cs[3 * i + 5],
+        a)
+      i += 1
+    }
+    return 0
+  }
+
+  func fill_textured_triangle3d_gouraud(buf: [int], zbuf: [int], w: int, h: int,
+    x0: int, y0: int, x1: int, y1: int, x2: int, y2: int,
+    z0: int, z1: int, z2: int,
+    u0: int, v0: int, u1: int, v1: int, u2: int, v2: int,
+    r0: int, g0: int, b0: int, r1: int, g1: int, b1: int, r2: int, g2: int, b2: int,
+    tex: [int], tw: int, th: int,
+    tr: int, tg: int, tb: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if tw <= 0 then { return -1 } else { }
+    if th <= 0 then { return -1 } else { }
+    if tw > 256 then { return -1 } else { }
+    if th > 256 then { return -1 } else { }
+    if z0 <= 0 then { return 0 } else { }
+    if z1 <= 0 then { return 0 } else { }
+    if z2 <= 0 then { return 0 } else { }
+    if x0 < -4096 then { return 0 } else { }
+    if x0 > 4096 then { return 0 } else { }
+    if y0 < -4096 then { return 0 } else { }
+    if y0 > 4096 then { return 0 } else { }
+    if x1 < -4096 then { return 0 } else { }
+    if x1 > 4096 then { return 0 } else { }
+    if y1 < -4096 then { return 0 } else { }
+    if y1 > 4096 then { return 0 } else { }
+    if x2 < -4096 then { return 0 } else { }
+    if x2 > 4096 then { return 0 } else { }
+    if y2 < -4096 then { return 0 } else { }
+    if y2 > 4096 then { return 0 } else { }
+    let area2: int = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    if area2 == 0 then { return 0 } else { }
+    if area2 < 0 then {
+      let tx: int = x1
+      let ty: int = y1
+      let tz: int = z1
+      let tu: int = u1
+      let tv: int = v1
+      let trc: int = r1
+      let tgc: int = g1
+      let tbc: int = b1
+      x1 = x2
+      y1 = y2
+      z1 = z2
+      u1 = u2
+      v1 = v2
+      r1 = r2
+      g1 = g2
+      b1 = b2
+      x2 = tx
+      y2 = ty
+      z2 = tz
+      u2 = tu
+      v2 = tv
+      r2 = trc
+      g2 = tgc
+      b2 = tbc
+      area2 = -area2
+    } else { }
+    if area2 > 300000 then { return 0 } else { }
+    let i0: int = inv_z(z0)
+    let i1: int = inv_z(z1)
+    let i2: int = inv_z(z2)
+    let maxu: int = abs_int(u0)
+    if abs_int(u1) > maxu then { maxu = abs_int(u1) } else { }
+    if abs_int(u2) > maxu then { maxu = abs_int(u2) } else { }
+    let maxv: int = abs_int(v0)
+    if abs_int(v1) > maxv then { maxv = abs_int(v1) } else { }
+    if abs_int(v2) > maxv then { maxv = abs_int(v2) } else { }
+    let maxi: int = i0
+    if i1 > maxi then { maxi = i1 } else { }
+    if i2 > maxi then { maxi = i2 } else { }
+    let maxc: int = 255
+    if r0 > maxc then { maxc = r0 } else { }
+    if g0 > maxc then { maxc = g0 } else { }
+    if b0 > maxc then { maxc = b0 } else { }
+    if r1 > maxc then { maxc = r1 } else { }
+    if g1 > maxc then { maxc = g1 } else { }
+    if b1 > maxc then { maxc = b1 } else { }
+    if r2 > maxc then { maxc = r2 } else { }
+    if g2 > maxc then { maxc = g2 } else { }
+    if b2 > maxc then { maxc = b2 } else { }
+    if maxi > 0 then {
+      if prod_ok(maxu, maxi, 4 * area2) == 0 then { return 0 } else { }
+      if prod_ok(maxv, maxi, 4 * area2) == 0 then { return 0 } else { }
+      if prod_ok(maxc, maxi, 4 * area2) == 0 then { return 0 } else { }
+    } else { }
+    let ax2: int = x0 * 2
+    let ay2: int = y0 * 2
+    let bx2: int = x1 * 2
+    let by2: int = y1 * 2
+    let cx2: int = x2 * 2
+    let cy2: int = y2 * 2
+    let minx: int = x0
+    if x1 < minx then { minx = x1 } else { }
+    if x2 < minx then { minx = x2 } else { }
+    let maxx: int = x0
+    if x1 > maxx then { maxx = x1 } else { }
+    if x2 > maxx then { maxx = x2 } else { }
+    let miny: int = y0
+    if y1 < miny then { miny = y1 } else { }
+    if y2 < miny then { miny = y2 } else { }
+    let maxy: int = y0
+    if y1 > maxy then { maxy = y1 } else { }
+    if y2 > maxy then { maxy = y2 } else { }
+    let px0: int = minx
+    if px0 < 0 then { px0 = 0 } else { }
+    let px1: int = maxx - 1
+    if px1 > w - 1 then { px1 = w - 1 } else { }
+    let py0: int = miny
+    if py0 < 0 then { py0 = 0 } else { }
+    let py1: int = maxy - 1
+    if py1 > h - 1 then { py1 = h - 1 } else { }
+    if px0 > px1 then { return 0 } else { }
+    if py0 > py1 then { return 0 } else { }
+    let den: int = 4 * area2
+    let py: int = py0
+    let step0: int = -2 * (by2 - ay2)
+    let step1: int = -2 * (cy2 - by2)
+    let step2: int = -2 * (ay2 - cy2)
+    let tl0: int = 0
+    if by2 > ay2 then { tl0 = 1 } else { }
+    if by2 == ay2 then {
+      if bx2 < ax2 then { tl0 = 1 } else { tl0 = 0 }
+    } else { }
+    let tl1: int = 0
+    if cy2 > by2 then { tl1 = 1 } else { }
+    if cy2 == by2 then {
+      if cx2 < bx2 then { tl1 = 1 } else { tl1 = 0 }
+    } else { }
+    let tl2: int = 0
+    if ay2 > cy2 then { tl2 = 1 } else { }
+    if ay2 == cy2 then {
+      if ax2 < cx2 then { tl2 = 1 } else { tl2 = 0 }
+    } else { }
+    while py <= py1 {
+      let py2: int = py * 2 + 1
+      let px2: int = px0 * 2 + 1
+      let e0: int = edge2(ax2, ay2, bx2, by2, px2, py2)
+      let e1: int = edge2(bx2, by2, cx2, cy2, px2, py2)
+      let e2: int = edge2(cx2, cy2, ax2, ay2, px2, py2)
+      let px: int = px0
+      while px <= px1 {
+        let bad0: int = 0
+        if tl0 == 1 then { if e0 < 0 then { bad0 = 1 } } else { if e0 <= 0 then { bad0 = 1 } }
+        let bad1: int = 0
+        if tl1 == 1 then { if e1 < 0 then { bad1 = 1 } } else { if e1 <= 0 then { bad1 = 1 } }
+        let bad2: int = 0
+        if tl2 == 1 then { if e2 < 0 then { bad2 = 1 } } else { if e2 <= 0 then { bad2 = 1 } }
+        if bad0 == 0 then {
+          if bad1 == 0 then {
+            if bad2 == 0 then {
+              let idx: int = py * w + px
+              let i_num: int = i0 * e1 + i1 * e2 + i2 * e0
+              let iz: int = i_num / den
+              if iz > zbuf[idx] then {
+                let u_num: int = u0 * i0 * e1 + u1 * i1 * e2 + u2 * i2 * e0
+                let v_num: int = v0 * i0 * e1 + v1 * i1 * e2 + v2 * i2 * e0
+                let r_num: int = r0 * i0 * e1 + r1 * i1 * e2 + r2 * i2 * e0
+                let g_num: int = g0 * i0 * e1 + g1 * i1 * e2 + g2 * i2 * e0
+                let b_num: int = b0 * i0 * e1 + b1 * i1 * e2 + b2 * i2 * e0
+                let u: int = floor_div(u_num, i_num)
+                let v: int = floor_div(v_num, i_num)
+                let r: int = floor_div(r_num, i_num)
+                let g: int = floor_div(g_num, i_num)
+                let b: int = floor_div(b_num, i_num)
+                let tx: int = mod_pos(u, tw)
+                let ty: int = mod_pos(v, th)
+                let src: int = tex[ty * tw + tx]
+                let sr: int = (((src / 65536) * r) / 255 * tr) / 255
+                let sg: int = (((src / 256) % 256 * g) / 255 * tg) / 255
+                let sb: int = (((src % 256) * b) / 255 * tb) / 255
+                zbuf[idx] = iz
+                buf[idx] = blend(buf[idx], sr, sg, sb, a)
+              }
+            }
+          }
+        }
+        e0 += step0
+        e1 += step1
+        e2 += step2
+        px += 1
+      }
+      py += 1
+    }
+    return 0
+  }
+
+  func fill_textured_polygon3d_gouraud(buf: [int], zbuf: [int], w: int, h: int,
+    xs: [int], ys: [int], zs: [int], us: [int], vs: [int], cs: [int], n: int,
+    tex: [int], tw: int, th: int,
+    tr: int, tg: int, tb: int, a: int) type int {
+    if canvas_ok(w, h) == 0 then { return -1 } else { }
+    if tw <= 0 then { return -1 } else { }
+    if th <= 0 then { return -1 } else { }
+    if tw > 256 then { return -1 } else { }
+    if th > 256 then { return -1 } else { }
+    if n < 3 then { return 0 } else { }
+    if n > 32 then { return 0 } else { }
+    let i: int = 0
+    while i < n {
+      if xs[i] < -4096 then { return 0 } else { }
+      if xs[i] > 4096 then { return 0 } else { }
+      if ys[i] < -4096 then { return 0 } else { }
+      if ys[i] > 4096 then { return 0 } else { }
+      if zs[i] <= 0 then { return 0 } else { }
+      i += 1
+    }
+    i = 1
+    while i < n - 1 {
+      fill_textured_triangle3d_gouraud(buf, zbuf, w, h,
+        xs[0], ys[0], xs[i], ys[i], xs[i + 1], ys[i + 1],
+        zs[0], zs[i], zs[i + 1],
+        us[0], vs[0], us[i], vs[i], us[i + 1], vs[i + 1],
+        cs[0], cs[1], cs[2],
+        cs[3 * i], cs[3 * i + 1], cs[3 * i + 2],
+        cs[3 * i + 3], cs[3 * i + 4], cs[3 * i + 5],
+        tex, tw, th, tr, tg, tb, a)
+      i += 1
+    }
+    return 0
+  }
+
+}

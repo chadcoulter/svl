@@ -25,7 +25,7 @@ rug, extra barrels/crates/debris, pillar bases/capitals, side windows with a
 skyline, a workstation with a glowing monitor, a vending machine, a water
 cooler, planters, a door, sconce/window light pools, ambient dust, volumetric
 light shafts, a locker bank, a wall clock, an alarm pull station, a wet-floor
-sign, a wall poster, ceiling fans, a break nook, a whiteboard, and a cable ramp, a near-wall doorway, two safety cones, a printer, ceiling access panels/smoke detector/vent, and a blinking far-end strobe, a far-end exit door with hazard stripes and a fire extinguisher, a podium banner/lectern/spotlight, and two far-center ceiling lights, a far-wall clock, extinguisher cabinet, wall emergency light, podium presentation screen, and a fourth humanoid near the podium, two far-end ceiling lights, a brass/cyan floor medallion, and a fifth humanoid, a red carpet with a cyan border along the far aisle, and a far-end threshold mat, a large potted plant at the right-center (7, 14) and a hanging sign above the central aisle (z 15), three ceiling beams, a skylight with glow/shaft, 12 extra dust motes, two additional ceiling fans at (±7.5, 8/20), two more ceiling fans at (±9.5, 12/22), and 20 more dust motes (50 total)), which is not oracle-checked. The FPS
+sign, a wall poster, ceiling fans, a break nook, a whiteboard, and a cable ramp, a near-wall doorway, two safety cones, a printer, ceiling access panels/smoke detector/vent, and a blinking far-end strobe, a far-end exit door with hazard stripes and a fire extinguisher, a podium banner/lectern/spotlight, and two far-center ceiling lights, a far-wall clock, extinguisher cabinet, wall emergency light, podium presentation screen, and a fourth humanoid near the podium, two far-end ceiling lights, a brass/cyan floor medallion, and a fifth humanoid, a red carpet with a cyan border along the far aisle, and a far-end threshold mat, a large potted plant at the right-center (7, 14) and a hanging sign above the central aisle (z 15), three ceiling beams, a skylight with glow/shaft, 12 extra dust motes, two additional ceiling fans at (±7.5, 8/20), two more ceiling fans at (±9.5, 12/22), and 20 more dust motes (50 total)), which is not oracle-checked. The live room uses texture kinds 7 (floor), 8 (brick wall), 9 (ceiling panels), and 10 (wood planks, including the crate props via addTexBox) at 64x64 with a 64-unit UV scale; the checked Demo scene remains non-textured. The FPS
 showcase has humanoid enemies (cylinders/spheres with animated limbs), tracers,
 a first-person pistol with recoil/muzzle flash, an ammo/targets/score HUD, a
 vignette, and thirteen warm/cool Gouraud floor light pools under the ceiling
@@ -73,8 +73,8 @@ verified the committed primitives and canvas pixels.
    PASS — SVL wasm engine matches the independent oracle on all 921600 pixels
    ```
 
-   The info panel should show the wasm sha `e2521428819c29f0…`, the page sha
-   `62b741782e7077d3…`, the engine pixel sha `9190edffd50940b9…`, FNV
+   The info panel should show the wasm sha `bde3cf5926a15705…`, the page sha
+   `a4a4254e601a306d…`, the engine pixel sha `9190edffd50940b9…`, FNV
    `0x1fa0ce69`, the same oracle values, the export list (including the internal
    `gfx_line3d` and the two Gouraud polygon functions), and canvas `1280x720`.
    The demo scene is 42 primitives, including a 12-line wireframe box. Use
@@ -129,17 +129,17 @@ verified the committed primitives and canvas pixels.
 |---|---|---|
 || real `site/` on 8781 | default FPS | `LIVE FPS — 20 fps · 4222 prims · score 0`, 400x225 internal, humanoid/tracer/pistol/HUD scene plus 13 Gouraud floor pools (five ceiling, six sconce, two window), a Gouraud aisle, and the new dressing (windows/skyline, workstation, vending machine, water cooler, planters, door, sconce/window pools, dust, volumetric shafts, locker bank, clock, pull station, wet-floor sign, poster, ceiling fans, break nook, whiteboard, cable ramp, a near-wall doorway, two safety cones, a printer, ceiling access panels/smoke detector/vent, and a blinking far-end strobe, a far-end exit door with hazard stripes and a fire extinguisher, a podium banner/lectern/spotlight, and two far-center ceiling lights, a far-wall clock, extinguisher cabinet, wall emergency light, podium presentation screen, and a fourth humanoid near the podium, two far-end ceiling lights, a brass/cyan floor medallion, and a fifth humanoid, a red carpet with a cyan border along the far aisle, and a far-end threshold mat, a large potted plant at the right-center (7, 14) and a hanging sign above the central aisle (z 15), three ceiling beams, a skylight with glow/shaft, 12 extra dust motes, two additional ceiling fans at (±7.5, 8/20), two more ceiling fans at (±9.5, 12/22), and 20 more dust motes (50 total)), no console errors |
 | real `site/` on 8781 | FPS headshot/tracer | aim at target 0 head, fire: score 30, 1 `line3d` tracer in `buildFPS()`, clean `rasterize3d`; after 0.3 s: 0 tracers/0 line3d, no console errors |
-|| real `site/` on 8781 | Demo (checked) | PASS — 921,600 pixels; wasm sha `e2521428819c29f0…`; page sha `62b741782e7077d3…`; pixel sha `9190edffd50940b9…`; FNV `0x1fa0ce69`; 42 primitives; no console errors |
+|| real `site/` on 8781 | Demo (checked) | PASS — 921,600 pixels; wasm sha `bde3cf5926a15705…`; page sha `a4a4254e601a306d…`; pixel sha `9190edffd50940b9…`; FNV `0x1fa0ce69`; 42 primitives; no console errors |
 | real `site/` on 8781 | Classic | `LIVE SHOWCASE — 20 fps · 357 primitives`, 1280x720, no console errors |
 | real `site/` on 8781 | Draw: line (100,100)-(300,100), rect (80,80)-(180,140), circle (300,200)-(360,200), triangle (100,300),(250,300),(175,420), undo, clear, load demo | Draw committed 4 primitives; pixels [59,130,246,255] at (200,100), (100,100), (300,200), (175,360); a 2-point triangle preview rendered with no console error; Undo returned to 3, Clear to 0, Demo re-PASSed 42 (pixel sha `9190edffd50940b9…`, FNV `0x1fa0ce69`) |
 | `/tmp/negB` on 8782 | manifest wasm SHA zeroed | FAIL on load — `served gfx.wasm does not match build/manifest.json (stale artifact?)` |
 | `/tmp/negA` on 8783 | expected SHA zeroed | after Demo: `pixel mismatch (sha256 DIFF, fnv 0x1fa0ce69 vs 0x1fa0ce69)` |
 | `/tmp/negC` on 8784 | expected FNV xor 1 | after Demo: `pixel mismatch (sha256 ok, fnv 0x1fa0ce69 vs 0x1fa0ce68)` |
 
-`tests/check_site.py` passed with wasm sha `e2521428819c29f0c9802578717531b1…`,
+`tests/check_site.py` passed with wasm sha `bde3cf5926a15705c9802578717531b1…`,
 expected sha `9190edffd50940b98efc3fb0473afdf6a099a907ce7813315964c151e775307c`,
-page sha `62b741782e7077d34a4d…`,
-and build `gfx.wasm` 29124 bytes.
+page sha `a4a4254e601a306d4a4d…`,
+and build `gfx.wasm` 31534 bytes.
 
 ### Draw-mode verification (this run)
 
