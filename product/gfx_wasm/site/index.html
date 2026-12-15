@@ -1372,6 +1372,70 @@ function addCableRamp(prims) {
   addBoxR(prims, 8.55, 0.06, 9.15, 0.35, 0.02, 0.25, 0, [255, 210, 60]);
 }
 
+function addNearDoor(prims) {
+  // Doorway on the near wall (behind the spawn): frame, door, handle, sign,
+  // and a floor mat in front of it.
+  addBoxR(prims, 0, 2.065, 0.12, 1.13, 0.13, 0.16, 0, [84, 78, 96]);
+  addBoxR(prims, 0, 0.065, 0.12, 1.13, 0.13, 0.16, 0, [84, 78, 96]);
+  addBoxR(prims, -0.565, 1.065, 0.12, 0.13, 2.13, 0.16, 0, [84, 78, 96]);
+  addBoxR(prims, 0.565, 1.065, 0.12, 0.13, 2.13, 0.16, 0, [84, 78, 96]);
+  addBoxR(prims, 0, 1.0, 0.20, 0.90, 1.00, 0.05, 0, [52, 46, 58]);
+  addBoxR(prims, 0.36, 1.0, 0.26, 0.05, 0.09, 0.10, 0, [220, 200, 140]);
+  addBoxR(prims, 0, 2.30, 0.14, 0.70, 0.22, 0.08, 0, [30, 30, 40]);
+  addBoxR(prims, 0, 2.30, 0.19, 0.50, 0.14, 0.03, 0, [255, 210, 90]);
+  addBoxR(prims, 0, 0.015, 0.9, 1.2, 0.01, 0.8, 0, [40, 40, 48]);
+}
+
+function addSafetyCone(prims, x, z) {
+  // Orange traffic cone with a white band around the middle.
+  const base = 0.28, h = 1.15;
+  for (let i = 0; i < 4; i++) {
+    const a0 = i * Math.PI / 2, a1 = (i + 1) * Math.PI / 2;
+    pushWorldTri(prims,
+      [x + Math.cos(a0) * base, 0, z + Math.sin(a0) * base],
+      [x + Math.cos(a1) * base, 0, z + Math.sin(a1) * base],
+      [x, h, z], [255, 140, 40]);
+  }
+  const yr = base * (1 - 0.55 / h) + 0.02;
+  for (const sx of [-1, 1])
+    addBoxR(prims, sx * yr, 0.55, 0, 0.03, 0.10, 0.50, 0, [240, 240, 245]);
+  for (const sz of [-1, 1])
+    addBoxR(prims, 0, 0.55, sz * yr, 0.50, 0.10, 0.03, 0, [240, 240, 245]);
+}
+function addSafetyCones(prims) {
+  addSafetyCone(prims, 7.0, 8.2);
+  addSafetyCone(prims, 10.5, 8.2);
+}
+
+function addPrinter(prims) {
+  // Printer/copier against the left wall near the whiteboard.
+  addBoxR(prims, -11.7, 0.72, 18.5, 0.60, 0.72, 0.55, 0, [96, 98, 112]);
+  addBoxR(prims, -11.7, 1.12, 18.5, 0.55, 0.08, 0.50, 0, [70, 72, 86]);
+  addBoxR(prims, -11.7, 1.175, 18.5, 0.45, 0.015, 0.40, 0, [225, 245, 255]);
+  addBoxR(prims, -11.45, 0.35, 18.82, 0.30, 0.20, 0.10, 0, [190, 190, 200]);
+  addBoxR(prims, -11.45, 0.22, 18.82, 0.18, 0.05, 0.08, 0, [230, 230, 235]);
+  addBoxR(prims, -11.38, 0.95, 18.75, 0.02, 0.04, 0.05, 0, [255, 210, 90]);
+}
+
+function addCeilingDetails(prims) {
+  // Access panels, a smoke detector, and a vent grille.
+  addBoxR(prims, -6.0, 5.95, 12.0, 0.50, 0.03, 0.50, 0, [34, 36, 48]);
+  addBoxR(prims, 6.0, 5.95, 20.0, 0.50, 0.03, 0.50, 0, [34, 36, 48]);
+  addCylinder(prims, 0, 5.86, 8.0, 0, 5.96, 8.0, 0.12, [225, 228, 240], 6);
+  addCylinder(prims, 0, 5.96, 8.0, 0, 6.02, 8.0, 0.06, [180, 184, 200], 4);
+  addBoxR(prims, 4.5, 5.94, 13.0, 0.80, 0.03, 0.40, 0, [40, 42, 56]);
+  for (let i = 0; i < 4; i++)
+    addBoxR(prims, 4.5, 5.98, 12.75 + i * 0.10, 0.74, 0.02, 0.04, 0, [110, 114, 132]);
+}
+
+function addFarStrobe(prims, time) {
+  // Blinking red strobe above the far-end alarm.
+  const on = Math.sin(time * 5) > -0.1;
+  const c = on ? [255, 90, 90, 240] : [255, 90, 90, 16];
+  addBoxR(prims, 6.5, 5.55, 23.85, 0.22, 0.22, 0.10, 0, c);
+  addBoxR(prims, 6.5, 5.55, 23.92, 0.14, 0.14, 0.03, 0, c);
+}
+
 function buildFPS() {
   const prims = [];
   addRoom(prims);
@@ -1404,6 +1468,11 @@ function buildFPS() {
   addBreakNook(prims);
   addWhiteboard(prims);
   addCableRamp(prims);
+  addNearDoor(prims);
+  addSafetyCones(prims);
+  addPrinter(prims);
+  addCeilingDetails(prims);
+  addFarStrobe(prims, fps.time);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
     addHumanoid(prims, t, fps.time);
