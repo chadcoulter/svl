@@ -1519,6 +1519,29 @@ function addFarCarpet(prims) {
   addBoxR(prims, 0, 0.033, 23.6, 2.0, 0.012, 0.8, 0, [60, 60, 70]);
 }
 
+function addCenterPlant(prims) {
+  // Large potted plant at the right-center, near the aisle and rug.
+  addBoxR(prims, 7.0, 0.30, 14.0, 0.70, 0.30, 0.70, 0, [112, 82, 62]);
+  addBoxR(prims, 7.0, 0.47, 14.0, 0.60, 0.02, 0.60, 0, [70, 50, 40]);
+  addCylinder(prims, 7.0, 0.48, 14.0, 7.0, 1.58, 14.0, 0.07, [70, 140, 80], 6);
+  for (let i = 0; i < 7; i++) {
+    const a = i / 7 * 2 * Math.PI + 0.4;
+    const lx = 7.0 + Math.cos(a) * 0.55, lz = 14.0 + Math.sin(a) * 0.55;
+    const ly = 1.6 + (i % 3) * 0.55 + Math.sin(i * 1.7) * 0.25;
+    addSphere(prims, lx, ly, lz, 0.30, [55, 130, 75]);
+  }
+  addSphere(prims, 7.0, 2.90, 14.0, 0.35, [70, 150, 90]);
+}
+
+function addHangingSign(prims) {
+  // Hanging sign above the central aisle, chained to the ceiling.
+  addCylinder(prims, 0, 4.9, 15.0, 0, 6.0, 15.0, 0.03, [60, 60, 70], 4);
+  addCylinder(prims, 0, 4.9, 15.2, 0, 6.0, 15.2, 0.03, [60, 60, 70], 4);
+  addBoxR(prims, 0, 4.45, 15.1, 1.80, 0.90, 0.08, 0, [40, 42, 56]);
+  addBoxR(prims, 0, 4.45, 15.05, 1.60, 0.70, 0.02, 0, [60, 140, 255]);
+  addBoxR(prims, 0, 4.45, 15.02, 1.00, 0.35, 0.01, 0, [255, 210, 90]);
+}
+
 function buildFPS() {
   const prims = [];
   addRoom(prims);
@@ -1562,6 +1585,8 @@ function buildFPS() {
   addPodiumScreen(prims);
   addFloorMedallion(prims);
   addFarCarpet(prims);
+  addCenterPlant(prims);
+  addHangingSign(prims);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
     addHumanoid(prims, t, fps.time);
