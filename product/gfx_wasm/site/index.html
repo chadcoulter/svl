@@ -1253,6 +1253,70 @@ function addDust(prims, time) {
   }
 }
 
+function addLightShafts(prims) {
+  // Soft volumetric shafts from each ceiling light to the floor.
+  for (const L of FPS_LIGHTS) {
+    const tx = 0.7, ty = 5.3, bx = 1.8, by = 0.15;
+    const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+    for (const [dx, dz] of dirs) {
+      pushWorldQuad(prims,
+        [L.x + dx * tx, ty, L.z + dz * tx],
+        [L.x - dx * tx, ty, L.z - dz * tx],
+        [L.x - dx * bx, by, L.z - dz * bx],
+        [L.x + dx * bx, by, L.z + dz * bx],
+        [255, 220, 170, 12]);
+    }
+  }
+}
+
+function addLockers(prims) {
+  // Locker bank along the left wall near the spawn.
+  const colors = [[120, 130, 150], [100, 110, 136], [132, 140, 158],
+                  [110, 120, 144], [124, 132, 152]];
+  for (let i = 0; i < 5; i++) {
+    const z = 2.0 + i;
+    addBoxR(prims, -11.75, 0.9, z, 0.25, 0.9, 0.5, 0, colors[i]);
+    for (const dz of [-0.25, 0.25]) {
+      addBoxR(prims, -11.48, 0.9, z + dz, 0.02, 0.8, 0.42, 0, [70, 76, 96]);
+      addBoxR(prims, -11.44, 0.9, z + dz, 0.02, 0.06, 0.08, 0, [210, 210, 220]);
+    }
+  }
+}
+
+function addClock(prims) {
+  // Wall clock on the right wall.
+  addCylinder(prims, 11.92, 3.5, 8.5, 11.84, 3.5, 8.5, 0.50, [40, 42, 52], 6);
+  addCylinder(prims, 11.83, 3.5, 8.5, 11.80, 3.5, 8.5, 0.42, [230, 230, 240], 6);
+  addCylinder(prims, 11.78, 3.5, 8.5, 11.78, 3.5, 8.95, 0.02, [30, 30, 40], 4);
+  addCylinder(prims, 11.78, 3.5, 8.5, 11.78, 3.5, 8.20, 0.03, [30, 30, 40], 4);
+}
+
+function addPullStation(prims) {
+  // Fire alarm pull station on the left wall.
+  addBoxR(prims, -11.90, 3.00, 13.0, 0.12, 0.06, 0.20, 0, [60, 60, 70]);
+  addBoxR(prims, -11.86, 3.20, 13.0, 0.08, 0.18, 0.14, 0, [220, 60, 60]);
+  addBoxR(prims, -11.80, 3.20, 13.0, 0.04, 0.14, 0.10, 0, [200, 240, 255, 200]);
+}
+
+function addWetFloorSign(prims) {
+  // Wet-floor sign on a stand near the workstation/window.
+  addCylinder(prims, 9.8, 0.0, 11.8, 9.8, 0.90, 11.8, 0.02, [80, 80, 90], 6);
+  const x = 9.82;
+  pushWorldTri(prims,
+    [x, 0.95, 11.40], [x, 0.95, 12.20], [x, 1.55, 11.80],
+    [20, 20, 28]);
+  pushWorldTri(prims,
+    [x, 1.00, 11.48], [x, 1.00, 12.12], [x, 1.48, 11.80],
+    [255, 210, 60]);
+}
+
+function addPoster(prims) {
+  // Wall poster on the right wall.
+  addBoxR(prims, 11.90, 2.50, 15.0, 0.04, 0.55, 0.75, 0, [50, 50, 64]);
+  addBoxR(prims, 11.86, 2.50, 15.0, 0.02, 0.45, 0.65, 0, [220, 220, 230]);
+  addBoxR(prims, 11.83, 2.50, 15.0, 0.01, 0.25, 0.40, 0, [120, 180, 255]);
+}
+
 function buildFPS() {
   const prims = [];
   addRoom(prims);
@@ -1275,6 +1339,12 @@ function buildFPS() {
   addPool(prims, -10.4, 11.5, 2.4, [170, 210, 255], [60, 100, 170]);
   addPool(prims, 10.4, 11.5, 2.4, [170, 210, 255], [60, 100, 170]);
   addDust(prims, fps.time);
+  addLightShafts(prims);
+  addLockers(prims);
+  addClock(prims);
+  addPullStation(prims);
+  addWetFloorSign(prims);
+  addPoster(prims);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
     addHumanoid(prims, t, fps.time);
