@@ -1317,6 +1317,61 @@ function addPoster(prims) {
   addBoxR(prims, 11.83, 2.50, 15.0, 0.01, 0.25, 0.40, 0, [120, 180, 255]);
 }
 
+function addCeilingFans(prims, time) {
+  // Four ceiling fans with slowly rotating blades.
+  const fans = [[-4.5, 10], [4.5, 10], [-4.5, 15], [4.5, 15]];
+  for (const [fx, fz] of fans) {
+    addCylinder(prims, fx, 5.80, fz, fx, 5.94, fz, 0.20, [46, 48, 62], 8);
+    addBoxR(prims, fx, 5.78, fz, 0.34, 0.06, 0.34, 0, [36, 38, 52]);
+    for (let b = 0; b < 3; b++) {
+      const a = time * 1.6 + b * 2 * Math.PI / 3;
+      addBoxR(prims, fx, 5.70, fz, 0.05, 0.012, 1.15, a, [70, 74, 92]);
+    }
+  }
+}
+
+function addBreakNook(prims) {
+  // Break nook against the right wall: table, two chairs, microwave,
+  // mini-fridge, mugs/pitcher.
+  addBoxR(prims, 9.4, 0.74, 5.6, 1.15, 0.04, 0.75, 0, [120, 96, 76]);
+  for (const dx of [-0.9, 0.9]) for (const dz of [-0.35, 0.35])
+    addBoxR(prims, 9.4 + dx, 0.37, 5.6 + dz, 0.06, 0.37, 0.06, 0, [66, 56, 50]);
+  for (const cz of [5.0, 6.2]) {
+    addBoxR(prims, 8.2, 0.22, cz, 0.40, 0.22, 0.40, 0, [70, 60, 52]);
+    addBoxR(prims, 8.2, 0.46, cz, 0.42, 0.06, 0.42, 0, [96, 74, 62]);
+    addBoxR(prims, 7.80, 0.76, cz, 0.06, 0.34, 0.42, 0, [82, 64, 54]);
+  }
+  // Microwave on the table, front facing the chairs (-x).
+  addBoxR(prims, 9.4, 1.0, 5.1, 0.42, 0.22, 0.32, 0, [70, 72, 84]);
+  addBoxR(prims, 8.96, 1.0, 5.1, 0.02, 0.16, 0.24, 0, [240, 240, 250]);
+  addBoxR(prims, 8.92, 1.12, 5.1, 0.01, 0.10, 0.12, 0, [80, 220, 255]);
+  // Mini-fridge against the right wall.
+  addBoxR(prims, 11.2, 0.9, 6.8, 0.70, 0.90, 0.60, 0, [110, 112, 124]);
+  addBoxR(prims, 10.52, 0.9, 6.8, 0.03, 0.80, 0.50, 0, [140, 142, 154]);
+  addBoxR(prims, 10.46, 0.9, 6.8, 0.02, 0.08, 0.12, 0, [200, 200, 210]);
+  // Mugs / pitcher on the table.
+  addCylinder(prims, 9.0, 0.78, 5.7, 9.0, 0.95, 5.7, 0.07, [220, 220, 230], 8);
+  addCylinder(prims, 9.8, 0.78, 5.7, 9.8, 1.05, 5.7, 0.12, [200, 220, 255], 8);
+}
+
+function addWhiteboard(prims) {
+  // Whiteboard with notes on the left wall.
+  addBoxR(prims, -11.90, 2.50, 15.5, 0.06, 0.80, 1.60, 0, [70, 70, 84]);
+  addBoxR(prims, -11.84, 2.50, 15.5, 0.02, 0.70, 1.50, 0, [230, 230, 235]);
+  addBoxR(prims, -11.80, 2.62, 15.20, 0.01, 0.16, 0.34, 0, [255, 220, 120]);
+  addBoxR(prims, -11.80, 2.80, 15.70, 0.01, 0.14, 0.30, 0, [120, 180, 255]);
+  addBoxR(prims, -11.80, 2.45, 15.45, 0.01, 0.12, 0.26, 0, [255, 150, 150]);
+}
+
+function addCableRamp(prims) {
+  // Yellow/black cable ramp across a floor run near the workstation.
+  addBoxR(prims, 8.5, 0.03, 9.0, 1.4, 0.03, 0.6, 0, [60, 60, 70]);
+  addBoxR(prims, 8.15, 0.06, 8.85, 0.35, 0.02, 0.25, 0, [255, 210, 60]);
+  addBoxR(prims, 8.55, 0.06, 8.85, 0.35, 0.02, 0.25, 0, [30, 30, 34]);
+  addBoxR(prims, 8.15, 0.06, 9.15, 0.35, 0.02, 0.25, 0, [30, 30, 34]);
+  addBoxR(prims, 8.55, 0.06, 9.15, 0.35, 0.02, 0.25, 0, [255, 210, 60]);
+}
+
 function buildFPS() {
   const prims = [];
   addRoom(prims);
@@ -1345,6 +1400,10 @@ function buildFPS() {
   addPullStation(prims);
   addWetFloorSign(prims);
   addPoster(prims);
+  addCeilingFans(prims, fps.time);
+  addBreakNook(prims);
+  addWhiteboard(prims);
+  addCableRamp(prims);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
     addHumanoid(prims, t, fps.time);
