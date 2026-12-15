@@ -16,16 +16,19 @@ handles, expands `0xRRGGBB` to RGBA, and compares the full buffer to
 console error is a failure.
 
 The page has four modes. It defaults to the live FPS showcase (400x225
-internal, upscaled; 1541 prims at load, including four Gouraud floor light
-pools, a Gouraud central aisle, and the new dressing: a tiered podium with a
-cyan screen, wainscot panels/baseboards/chair rail, ceiling beams and a
-hanging lamp, a far-end colonnade with EXIT sign and alarm, wall sconces,
-floor expansion joints, a rug, extra barrels/crates/debris, and pillar
-bases/capitals), which is not oracle-checked. The FPS
+internal, upscaled; 2041 prims at load, including thirteen Gouraud floor light
+pools (five ceiling, six sconce, two window), a Gouraud central aisle, and
+the new dressing: a tiered podium with a cyan screen, wainscot
+panels/baseboards/chair rail, ceiling beams and a hanging lamp, a far-end
+colonnade with EXIT sign and alarm, wall sconces, floor expansion joints, a
+rug, extra barrels/crates/debris, pillar bases/capitals, side windows with a
+skyline, a workstation with a glowing monitor, a vending machine, a water
+cooler, planters, a door, sconce/window light pools, and ambient dust), which
+is not oracle-checked. The FPS
 showcase has humanoid enemies (cylinders/spheres with animated limbs), tracers,
 a first-person pistol with recoil/muzzle flash, an ammo/targets/score HUD, a
-vignette, and four warm Gouraud floor light pools under the ceiling lights plus a
-Gouraud central aisle. **Demo (checked)** renders `scene.json` (42 prims) and runs the
+vignette, and thirteen warm/cool Gouraud floor light pools under the ceiling
+lights, sconces, and windows plus a Gouraud central aisle. **Demo (checked)** renders `scene.json` (42 prims) and runs the
 full-pixel oracle comparison. **Classic** is the PS5-style parallax showcase at
 1280x720 (357 prims), live and not oracle-checked.
 **Draw** starts empty and paints line/rect/circle/triangle primitives with the
@@ -70,14 +73,14 @@ verified the committed primitives and canvas pixels.
    ```
 
    The info panel should show the wasm sha `e2521428819c29f0…`, the page sha
-   `3caffeb254aadc9be7…`, the engine pixel sha `9190edffd50940b9…`, FNV
+   `7eb00dabac03ec2e…`, the engine pixel sha `9190edffd50940b9…`, FNV
    `0x1fa0ce69`, the same oracle values, the export list (including the internal
    `gfx_line3d` and the two Gouraud polygon functions), and canvas `1280x720`.
    The demo scene is 42 primitives, including a 12-line wireframe box. Use
    **Classic** for the parallax showcase (expected `LIVE SHOWCASE — … fps` with
    ~357 primitives) and **Draw** to paint; Demo re-runs the checked comparison
    when selected or when Load demo is used. On **FPS** the result line should
-   read `LIVE FPS — 20 fps · 1541 prims · score 0` at load; a headshot scores 30
+   read `LIVE FPS — 20 fps · 2041 prims · score 0` at load; a headshot scores 30
    and leaves one `line3d` tracer that expires after ~0.3 s.
 
 4. Run the negative controls. Each must fail with the stated reason. Use fresh
@@ -123,9 +126,9 @@ verified the committed primitives and canvas pixels.
 
 | Served | Tamper | Result |
 |---|---|---|
-|| real `site/` on 8781 | default FPS | `LIVE FPS — 20 fps · 1541 prims · score 0`, 400x225 internal, humanoid/tracer/pistol/HUD scene plus 4 Gouraud floor pools, a Gouraud aisle, and the new dressing, no console errors |
+|| real `site/` on 8781 | default FPS | `LIVE FPS — 20 fps · 2041 prims · score 0`, 400x225 internal, humanoid/tracer/pistol/HUD scene plus 13 Gouraud floor pools (five ceiling, six sconce, two window), a Gouraud aisle, and the new dressing (windows/skyline, workstation, vending machine, water cooler, planters, door, sconce/window pools, dust), no console errors |
 | real `site/` on 8781 | FPS headshot/tracer | aim at target 0 head, fire: score 30, 1 `line3d` tracer in `buildFPS()`, clean `rasterize3d`; after 0.3 s: 0 tracers/0 line3d, no console errors |
-|| real `site/` on 8781 | Demo (checked) | PASS — 921,600 pixels; wasm sha `e2521428819c29f0…`; page sha `3caffeb254aadc9be7…`; pixel sha `9190edffd50940b9…`; FNV `0x1fa0ce69`; 42 primitives; no console errors |
+|| real `site/` on 8781 | Demo (checked) | PASS — 921,600 pixels; wasm sha `e2521428819c29f0…`; page sha `7eb00dabac03ec2e…`; pixel sha `9190edffd50940b9…`; FNV `0x1fa0ce69`; 42 primitives; no console errors |
 | real `site/` on 8781 | Classic | `LIVE SHOWCASE — 20 fps · 357 primitives`, 1280x720, no console errors |
 | real `site/` on 8781 | Draw: line (100,100)-(300,100), rect (80,80)-(180,140), circle (300,200)-(360,200), triangle (100,300),(250,300),(175,420), undo, clear, load demo | Draw committed 4 primitives; pixels [59,130,246,255] at (200,100), (100,100), (300,200), (175,360); a 2-point triangle preview rendered with no console error; Undo returned to 3, Clear to 0, Demo re-PASSed 42 (pixel sha `9190edffd50940b9…`, FNV `0x1fa0ce69`) |
 | `/tmp/negB` on 8782 | manifest wasm SHA zeroed | FAIL on load — `served gfx.wasm does not match build/manifest.json (stale artifact?)` |
@@ -134,7 +137,7 @@ verified the committed primitives and canvas pixels.
 
 `tests/check_site.py` passed with wasm sha `e2521428819c29f0c9802578717531b1…`,
 expected sha `9190edffd50940b98efc3fb0473afdf6a099a907ce7813315964c151e775307c`,
-page sha `3caffeb254aadc9be7dc58ff3c8384f2…`,
+page sha `7eb00dabac03ec2e8622…`,
 and build `gfx.wasm` 29124 bytes.
 
 ### Draw-mode verification (this run)
@@ -157,7 +160,7 @@ live by design.
 
 ### FPS tracer/viewmodel verification (this run)
 
-With the page on FPS at 20 fps / 1541 prims (including 4 Gouraud floor pools, a Gouraud aisle, and the new dressing),
+With the page on FPS at 20 fps / 2041 prims (including 13 Gouraud floor pools: five ceiling, six sconce, two window, plus a Gouraud aisle and the new dressing — windows/skyline, workstation, vending machine, water cooler, planters, door, sconce/window pools, dust),
 aiming at target 0's head and firing produced score 30, one `line3d` tracer in
 `buildFPS()`, and a clean `rasterize3d` frame; after `updateFps(0.3)` the tracer
 expired (0 tracers, 0 line3d), with no console errors. The scene shows humanoid

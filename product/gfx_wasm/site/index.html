@@ -597,6 +597,7 @@ const FPS_LIGHTS = [
   { x: 6, y: 5.6, z: 6, i: 1.00 },
   { x: -6, y: 5.6, z: 18, i: 0.85 },
   { x: 6, y: 5.6, z: 18, i: 0.85 },
+  { x: 0, y: 5.6, z: 6, i: 1.00 },
 ];
 const FOG_NEAR = 3.5, FOG_FAR = 27;
 const FPS_TEX = { floor: null, wall: null, ceil: null, wood: null };
@@ -1106,22 +1107,174 @@ function addProps(prims) {
   pushWorldQuad(prims, [sg,1.45,13.35-sg], [sg,1.45,13.35+sg], [sg,1.45+sg,13.35+sg], [sg,1.45+sg,13.35-sg], [120,240,255,26]);
   pushWorldQuad(prims, [-sg,1.45,13.35+sg], [-sg,1.45+sg,13.35+sg], [sg,1.45+sg,13.35+sg], [sg,1.45,13.35+sg], [120,240,255,26]);
 }
+function addPool(prims, x, z, r, c0, c1) {
+  const pts = [[x, 0.06, z]];
+  const cols = [c0];
+  for (let k = 0; k < 8; k++) {
+    const a = k / 8 * 2 * Math.PI;
+    pts.push([x + Math.cos(a) * r, 0.06, z + Math.sin(a) * r]);
+    cols.push(c1);
+  }
+  pushWorldGouraud(prims, pts, cols);
+}
+
+function addWindows(prims) {
+  // Side windows with a skyline; one opening per side wall.
+  for (const side of [-1, 1]) {
+    const s = side;
+    const skyX = s * 11.87, bldX = s * 11.89, winX = s * 11.91, frX = s * 11.96;
+    const z0 = 10.15, z1 = 12.85;
+    const sky = [[100, 150, 210], [140, 190, 240], [180, 215, 245], [215, 235, 250]];
+    for (let i = 0; i < 4; i++) {
+      const y0 = 4.0 + i * 0.5, y1 = y0 + 0.5;
+      pushWorldQuad(prims,
+        [skyX, y0, z0], [skyX, y0, z1], [skyX, y1, z1], [skyX, y1, z0],
+        sky[i]);
+    }
+    const blds = [
+      [10.2, 11.1, 3.75, 5.30],
+      [11.2, 12.0, 3.75, 4.70],
+      [12.1, 12.8, 3.75, 5.00],
+    ];
+    for (const b of blds) {
+      pushWorldQuad(prims,
+        [bldX, b[2], b[0]], [bldX, b[2], b[1]], [bldX, b[3], b[1]], [bldX, b[3], b[0]],
+        [42, 52, 84]);
+    }
+    const lights = [
+      [10.35, 4.35, 0.10, 0.16], [10.60, 4.75, 0.10, 0.16],
+      [11.40, 4.20, 0.10, 0.16], [11.65, 4.55, 0.10, 0.16],
+      [12.30, 4.30, 0.10, 0.16], [12.55, 4.80, 0.10, 0.16],
+    ];
+    for (const l of lights) {
+      pushWorldQuad(prims,
+        [winX, l[1], l[0]], [winX, l[1], l[0] + l[2]],
+        [winX, l[1] + l[3], l[0] + l[2]], [winX, l[1] + l[3], l[0]],
+        [255, 220, 150]);
+    }
+    addBoxR(prims, frX, 6.05, 11.5, 0.06, 0.12, 2.9, 0, [70, 74, 96]);
+    addBoxR(prims, frX, 3.75, 11.5, 0.06, 0.12, 2.9, 0, [70, 74, 96]);
+    addBoxR(prims, frX, 4.90, 10.05, 0.06, 2.40, 0.12, 0, [70, 74, 96]);
+    addBoxR(prims, frX, 4.90, 12.95, 0.06, 2.40, 0.12, 0, [70, 74, 96]);
+    addBoxR(prims, frX, 3.62, 11.5, 0.16, 0.08, 3.2, 0, [130, 130, 148]);
+  }
+}
+
+function addWorkstation(prims) {
+  // Desk + chair + monitor + keyboard on the right side near the window.
+  addBoxR(prims, 8, 0.78, 10, 1.0, 0.04, 0.6, 0, [122, 98, 78]);
+  for (const dx of [-0.85, 0.85]) for (const dz of [-0.45, 0.45])
+    addBoxR(prims, 8 + dx, 0.39, 10 + dz, 0.06, 0.39, 0.06, 0, [66, 56, 50]);
+  addBoxR(prims, 8, 0.48, 11.15, 0.45, 0.06, 0.45, 0, [96, 74, 62]);
+  addBoxR(prims, 8, 0.78, 11.45, 0.45, 0.34, 0.06, 0, [82, 64, 54]);
+  addBoxR(prims, 8, 0.95, 9.62, 0.04, 0.20, 0.04, 0, [48, 50, 62]);
+  addBoxR(prims, 8, 1.18, 9.55, 0.44, 0.30, 0.05, 0, [38, 40, 52]);
+  addBoxR(prims, 8, 1.18, 9.60, 0.38, 0.24, 0.015, 0, [130, 240, 255]);
+  const sg = 0.62;
+  pushWorldQuad(prims,
+    [8 - sg, 0.90, 9.58], [8 + sg, 0.90, 9.58], [8 + sg, 1.46, 9.58], [8 - sg, 1.46, 9.58],
+    [120, 240, 255, 22]);
+  addBoxR(prims, 8, 0.81, 10.35, 0.42, 0.012, 0.14, 0, [64, 66, 80]);
+  addBoxR(prims, 8.65, 0.806, 10.15, 0.18, 0.012, 0.14, 0, [220, 220, 230]);
+  addCylinder(prims, 7.45, 0.80, 10.2, 7.45, 0.92, 10.2, 0.05, [220, 220, 230], 6);
+}
+
+function addVendingMachine(prims) {
+  // Left wall, near the far end.
+  addBoxR(prims, -11.15, 1.0, 20.6, 0.55, 1.0, 0.45, 0, [58, 62, 82]);
+  addBoxR(prims, -10.55, 1.12, 20.6, 0.04, 0.72, 0.42, 0, [255, 210, 130]);
+  pushWorldQuad(prims,
+    [-10.45, 0.50, 20.0], [-10.45, 0.50, 21.2], [-10.45, 1.75, 21.2], [-10.45, 1.75, 20.0],
+    [255, 210, 130, 20]);
+  addBoxR(prims, -10.50, 1.45, 20.55, 0.03, 0.12, 0.10, 0, [60, 64, 84]);
+  addBoxR(prims, -10.50, 0.95, 20.55, 0.03, 0.30, 0.10, 0, [80, 220, 255]);
+  addBoxR(prims, -11.15, 0.08, 20.6, 0.70, 0.08, 0.60, 0, [40, 42, 56]);
+}
+
+function addWaterCooler(prims) {
+  // Right wall.
+  addBoxR(prims, 11.4, 0.06, 7.6, 0.45, 0.06, 0.45, 0, [80, 90, 112]);
+  addCylinder(prims, 11.4, 0.08, 7.6, 11.4, 1.35, 7.6, 0.28, [120, 190, 255], 10);
+  addCylinder(prims, 11.4, 1.35, 7.6, 11.4, 1.75, 7.6, 0.12, [225, 240, 255], 8);
+  addCylinder(prims, 11.4, 1.75, 7.6, 11.4, 1.95, 7.6, 0.07, [200, 220, 240], 6);
+  addBoxR(prims, 11.10, 1.05, 7.6, 0.10, 0.10, 0.22, 0, [160, 165, 180]);
+}
+
+function addPlant(prims, x, z, h) {
+  addBoxR(prims, x, 0.22, z, 0.55, 0.22, 0.55, 0, [112, 82, 62]);
+  addBoxR(prims, x, 0.45, z, 0.48, 0.02, 0.48, 0, [70, 50, 40]);
+  addCylinder(prims, x, 0.46, z, x, 0.46 + h * 0.5, z, 0.06, [70, 140, 80], 6);
+  for (let i = 0; i < 5; i++) {
+    const a = i / 5 * 2 * Math.PI + 0.4;
+    const lx = x + Math.cos(a) * 0.28, lz = z + Math.sin(a) * 0.28;
+    const ly = 0.75 + h * 0.45 + Math.sin(i * 1.7) * 0.2;
+    addSphere(prims, lx, ly, lz, 0.22, [55, 130, 75]);
+  }
+  addSphere(prims, x, 0.46 + h, z, 0.18, [70, 150, 90]);
+}
+function addPlanters(prims) {
+  addPlant(prims, -10.5, 1.6, 1.5);
+  addPlant(prims, -10.9, 8.2, 1.2);
+}
+
+function addDoor(prims) {
+  // Right wall, near the corner.
+  addBoxR(prims, 11.94, 1.15, 1.8, 0.10, 1.18, 1.00, 0, [84, 78, 96]);
+  addBoxR(prims, 11.88, 1.05, 1.8, 0.06, 1.05, 0.85, 0, [46, 40, 50]);
+  addBoxR(prims, 11.80, 1.05, 1.8, 0.04, 0.08, 0.10, 0, [220, 200, 140]);
+  addBoxR(prims, 11.94, 2.35, 1.8, 0.04, 0.22, 0.50, 0, [30, 30, 40]);
+  addBoxR(prims, 11.90, 2.35, 1.82, 0.03, 0.16, 0.38, 0, [255, 210, 90]);
+  addBoxR(prims, 11.60, 0.06, 1.8, 0.40, 0.06, 0.80, 0, [120, 120, 132]);
+}
+
+const FPS_DUST = [];
+for (let i = 0; i < 18; i++) {
+  FPS_DUST.push({
+    x: -10 + Math.random() * 20,
+    y: 1.0 + Math.random() * 4.0,
+    z: 2 + Math.random() * 20,
+    s: 0.05 + Math.random() * 0.05,
+    sp: 0.4 + Math.random() * 0.8,
+    ph: Math.random() * 6.283,
+    cool: Math.random() < 0.35,
+  });
+}
+function addDust(prims, time) {
+  for (const d of FPS_DUST) {
+    const x = d.x + Math.sin(time * d.sp + d.ph) * 0.8;
+    const y = d.y + Math.cos(time * d.sp * 0.8 + d.ph) * 0.5;
+    const z = d.z + Math.sin(time * d.sp * 0.6 + d.ph * 1.7) * 0.6;
+    const s = d.s * (1 + 0.25 * Math.sin(time * 1.3 + d.ph));
+    const a = 28 + 26 * (0.5 + 0.5 * Math.sin(time * 1.7 + d.ph * 2));
+    const c = d.cool ? [170, 210, 255] : [255, 235, 200];
+    pushWorldQuad(prims,
+      [x - s, y - s, z], [x + s, y - s, z], [x + s, y + s, z], [x - s, y + s, z],
+      [c[0], c[1], c[2], Math.round(a)]);
+  }
+}
+
 function buildFPS() {
   const prims = [];
   addRoom(prims);
   addProps(prims);
-  // Warm floor light pools under each ceiling light, shaded per vertex by
-  // the new Gouraud polygon primitive (bright center -> dark rim).
-  for (const L of FPS_LIGHTS) {
-    const pts = [[L.x, 0.06, L.z]];
-    const cols = [[255, 226, 170]];
-    for (let k = 0; k < 8; k++) {
-      const a = k / 8 * 2 * Math.PI;
-      pts.push([L.x + Math.cos(a) * 2.6, 0.06, L.z + Math.sin(a) * 2.6]);
-      cols.push([96, 74, 52]);
-    }
-    pushWorldGouraud(prims, pts, cols);
-  }
+  addWindows(prims);
+  addWorkstation(prims);
+  addVendingMachine(prims);
+  addWaterCooler(prims);
+  addPlanters(prims);
+  addDoor(prims);
+  // Floor light pools: ceiling lights (warm), wall sconces (warm),
+  // side windows (cool). Gouraud gradients, bright center -> dark rim.
+  for (const L of FPS_LIGHTS) addPool(prims, L.x, L.z, 2.6, [255, 226, 170], [96, 74, 52]);
+  addPool(prims, -11.3, 6, 1.5, [255, 214, 160], [92, 70, 52]);
+  addPool(prims, 11.3, 6, 1.5, [255, 214, 160], [92, 70, 52]);
+  addPool(prims, -11.3, 18, 1.5, [255, 214, 160], [92, 70, 52]);
+  addPool(prims, 11.3, 18, 1.5, [255, 214, 160], [92, 70, 52]);
+  addPool(prims, -5.5, 23.2, 1.3, [255, 214, 160], [92, 70, 52]);
+  addPool(prims, 5.5, 23.2, 1.3, [255, 214, 160], [92, 70, 52]);
+  addPool(prims, -10.4, 11.5, 2.4, [170, 210, 255], [60, 100, 170]);
+  addPool(prims, 10.4, 11.5, 2.4, [170, 210, 255], [60, 100, 170]);
+  addDust(prims, fps.time);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
     addHumanoid(prims, t, fps.time);
