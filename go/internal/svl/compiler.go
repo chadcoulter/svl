@@ -2,6 +2,7 @@ package svl
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -1160,11 +1161,15 @@ func (c *Compiler) generateFunction(b *strings.Builder, f *FuncDecl) {
 	for i := 0; i < 4; i++ {
 		locals = append(locals, fmt.Sprintf("(local $svl-sf%d f64)", i))
 	}
-	for name, k := range c.localKind {
-		if paramNames[name] {
-			continue
+	localNames := make([]string, 0, len(c.localKind))
+	for name := range c.localKind {
+		if !paramNames[name] {
+			localNames = append(localNames, name)
 		}
-		locals = append(locals, fmt.Sprintf("(local $%s %s)", name, wasmValType(k)))
+	}
+	sort.Strings(localNames)
+	for _, name := range localNames {
+		locals = append(locals, fmt.Sprintf("(local $%s %s)", name, wasmValType(c.localKind[name])))
 	}
 
 	fmt.Fprintf(b, "  (func %s", internal)
