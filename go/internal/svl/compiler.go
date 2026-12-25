@@ -42,17 +42,20 @@ func isIntLike(k Kind) bool { return k == KindI32 || k == KindBool }
 
 // FuncSig describes a function's parameter and result kinds.
 type FuncSig struct {
-	Params []Kind
-	Ret    Kind
-	IsMain bool
+	Params    []Kind
+	Ret       Kind
+	RetStruct string // struct name if Ret == KindStruct
+	IsMain    bool
 }
 
 // StructInfo is the flat i32 layout of a struct (each field occupies 4 bytes,
 // matching the reference backend).
 type StructInfo struct {
-	Fields []string
-	Offset map[string]int
-	Size   int
+	Fields     []string
+	Offset     map[string]int
+	Size       int
+	FieldKinds map[string]Kind   // field name -> kind (KindStruct, KindI32, KindF64, etc.)
+	FieldTypes map[string]string // field name -> struct type name (for nested field access)
 }
 
 // Compiler holds program indexes and per-function inference/codegen state.
@@ -68,12 +71,14 @@ type Compiler struct {
 	usesHeap      bool
 
 	// current-function inference/codegen state
-	curNodeKind  map[Expr]Kind
-	curLocals    map[string]Kind
-	curKinds     map[string]Kind
-	localStruct  map[string]string
-	fieldOffsets map[Expr]int
-	lines        *strings.Builder
+	curNodeKind     map[Expr]Kind
+	curLocals       map[string]Kind
+	curKinds        map[string]Kind
+	localStruct     map[string]string
+	fieldOffsets    map[Expr]int
+	fieldStructName map[*FieldAccess]string // struct type name for field access expressions
+	structNesting   int
+	lines           *strings.Builder
 
 	// per-function snapshots
 	funcLocals      map[string]map[string]Kind
@@ -181,16 +186,22 @@ func compileProg(prog *Program) (string, error) {
 		sigs:            map[string]*FuncSig{},
 		stringOffsets:   map[string]int{},
 		fieldOffsets:    map[Expr]int{},
+		fieldStructName: map[*FieldAccess]string{},
 		funcLocals:      map[string]map[string]Kind{},
 		funcNodeKind:    map[string]map[Expr]Kind{},
 		funcLocalStruct: map[string]map[string]string{},
 	}
 	for _, sd := range prog.Structs {
-		info := &StructInfo{Fields: []string{}, Offset: map[string]int{}}
+		info := &StructInfo{Fields: []string{}, Offset: map[string]int{}, FieldKinds: map[string]Kind{}, FieldTypes: map[string]string{}}
 		off := 0
 		for _, f := range sd.Fields {
 			info.Fields = append(info.Fields, f.Name)
 			info.Offset[f.Name] = off
+			fk := kindOfType(f.Type)
+			info.FieldKinds[f.Name] = fk
+			if fk == KindStruct && f.Type != nil {
+				info.FieldTypes[f.Name] = f.Type.Name
+			}
 			off += 4
 		}
 		info.Size = off
@@ -200,7 +211,11 @@ func compileProg(prog *Program) (string, error) {
 		c.funcs[f.Name] = f
 	}
 	for _, f := range prog.Funcs {
-		sig := &FuncSig{Ret: kindOfType(f.Return), IsMain: f.IsMain}
+		retKind := kindOfType(f.Return)
+		sig := &FuncSig{Ret: retKind, IsMain: f.IsMain}
+		if retKind == KindStruct && f.Return != nil {
+			sig.RetStruct = f.Return.Name
+		}
 		for _, p := range f.Params {
 			sig.Params = append(sig.Params, kindOfType(p.Type))
 		}
@@ -574,6 +589,8 @@ func (c *Compiler) inferStmt(s Stmt) error {
 				case *CallExpr:
 					if ann := st.TypeAnn; ann != nil && ann.Kind == "struct" {
 						c.localStruct[st.Name] = ann.Name
+					} else if sig, ok := c.sigs[v.Callee]; ok && sig.Ret == KindStruct {
+						c.localStruct[st.Name] = sig.RetStruct
 					}
 				}
 			}
@@ -812,6 +829,20 @@ func (c *Compiler) inferExpr(e Expr) (Kind, error) {
 		if sl, ok := x.Source.(*StructLit); ok {
 			sname = sl.Name
 		}
+		// Handle function call returns (e.g., create_track().field)
+		if cl, ok := x.Source.(*CallExpr); ok {
+			if sig, ok := c.sigs[cl.Callee]; ok && sig.Ret == KindStruct {
+				sname = sig.RetStruct
+			}
+		}
+		// Handle nested field access (e.g., t.start.x)
+		if fa, ok := x.Source.(*FieldAccess); ok {
+			// Recursively get the struct name of the inner field access
+			innerSname := c.fieldStructName[fa]
+			if innerSname != "" {
+				sname = innerSname
+			}
+		}
 		if sname == "" {
 			return 0, fmt.Errorf("cannot resolve struct type for field access")
 		}
@@ -824,7 +855,16 @@ func (c *Compiler) inferExpr(e Expr) (Kind, error) {
 			return 0, fmt.Errorf("struct %q has no field %q", sname, x.Name)
 		}
 		c.fieldOffsets[x] = off
-		k = KindI32
+		// Track the struct type of this field access for nested access
+		if ft, ok := si.FieldTypes[x.Name]; ok {
+			c.fieldStructName[x] = ft
+		}
+		// Return the field's kind
+		if fk, ok := si.FieldKinds[x.Name]; ok {
+			k = fk
+		} else {
+			k = KindI32
+		}
 	case *ArrayLit:
 		for _, el := range x.Elements {
 			if _, err := c.inferExpr(el); err != nil {
@@ -1112,7 +1152,7 @@ func (c *Compiler) generateFunction(b *strings.Builder, f *FuncDecl) {
 	}
 	var locals []string
 	// Reserved compiler scratch locals, emitted as $svl-scN / $svl-sfN.
-		// The hyphen cannot appear in an SVL identifier, so these can never
+	// The hyphen cannot appear in an SVL identifier, so these can never
 	// collide with any user local (no naming convention to remember).
 	for i := 0; i < 16; i++ {
 		locals = append(locals, fmt.Sprintf("(local $svl-sc%d i32)", i))
@@ -1588,7 +1628,19 @@ func (c *Compiler) genExpr(e Expr) {
 		if ln == "" {
 			ln = x.Name
 		}
-		fmt.Fprintf(c.lines, "local.get $%s\n", ln)
+		// Check if this is a global constant
+		isGlobal := false
+		for _, g := range c.prog.Globals {
+			if g.Name == x.Name && g.Const {
+				isGlobal = true
+				break
+			}
+		}
+		if isGlobal {
+			fmt.Fprintf(c.lines, "global.get $%s\n", ln)
+		} else {
+			fmt.Fprintf(c.lines, "local.get $%s\n", ln)
+		}
 	case *Unary:
 		operand := c.curNodeKind[x.Operand]
 		switch x.Op {
@@ -1635,14 +1687,29 @@ func (c *Compiler) genExpr(e Expr) {
 		c.lines.WriteString("local.get $svl-sc0\n")
 	case *StructLit:
 		si := c.structs[x.Name]
-		fmt.Fprintf(c.lines, "i32.const %d\ncall $alloc\nlocal.set $svl-sc0\n", si.Size)
+		// Use scratch locals based on nesting level to avoid conflicts
+		// Each level uses 3 i32 scratch locals: base*3, base*3+1, base*3+2
+		base := c.structNesting * 3
+		c.structNesting++
+		ptrLocal := fmt.Sprintf("$svl-sc%d", base)
+		valLocal := fmt.Sprintf("$svl-sc%d", base+1)
+		saveLocal := fmt.Sprintf("$svl-sc%d", base+2)
+
+		// Allocate struct and save pointer
+		fmt.Fprintf(c.lines, "i32.const %d\ncall $alloc\nlocal.set %s\n", si.Size, ptrLocal)
 		for _, f := range x.Fields {
 			off := si.Offset[f.Name]
+			// Save outer struct pointer
+			fmt.Fprintf(c.lines, "local.get %s\nlocal.set %s\n", ptrLocal, saveLocal)
 			c.genExpr(f.Value)
-			c.lines.WriteString("local.set $svl-sc1\n")
-			fmt.Fprintf(c.lines, "local.get $svl-sc0\nlocal.get $svl-sc1\ni32.store offset=%d\n", off)
+			// Restore outer struct pointer
+			fmt.Fprintf(c.lines, "local.get %s\nlocal.set %s\n", saveLocal, ptrLocal)
+			// Field value is on stack, store it
+			fmt.Fprintf(c.lines, "local.set %s\n", valLocal)
+			fmt.Fprintf(c.lines, "local.get %s\nlocal.get %s\ni32.store offset=%d\n", ptrLocal, valLocal, off)
 		}
-		c.lines.WriteString("local.get $svl-sc0\n")
+		fmt.Fprintf(c.lines, "local.get %s\n", ptrLocal)
+		c.structNesting--
 	case *MatchExpr:
 		c.genMatch(x)
 	}

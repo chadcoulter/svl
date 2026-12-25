@@ -15,7 +15,21 @@ set -euo pipefail
 VERSION="${1:-v0.36.0}"
 PLATFORM="${2:-linux-x86_64}"
 MODULE_PATH="github.com/bytecodealliance/wasmtime-go"
-PATCHED="third_party/wasmtime-go"
+
+# Resolve the Go module root whether this is invoked from the repo root or
+# from go/. The script must run with go.mod in the current directory so go mod
+# download/edit see the replace directive.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ ! -f go.mod ]; then
+  if [ -f "${SCRIPT_DIR}/go.mod" ]; then
+    cd "${SCRIPT_DIR}"
+  else
+    echo "error: go.mod not found in $(pwd) or ${SCRIPT_DIR}" >&2
+    exit 1
+  fi
+fi
+ROOT="$(pwd)"
+PATCHED="${ROOT}/third_party/wasmtime-go"
 
 DIR="$(go mod download -json "${MODULE_PATH}@${VERSION}" | sed -n 's/.*"Dir": "\(.*\)".*/\1/p')"
 if [ -z "${DIR}" ]; then
@@ -52,5 +66,5 @@ mkdir -p "${TMP}/ext" "${TMP}/obj"
 ar rcs "${TMP}/libwasmtime.a" "${TMP}"/obj/*.o
 cp "${TMP}/libwasmtime.a" "${LIB}"
 
-go mod edit -replace "${MODULE_PATH}=./${PATCHED}"
+go mod edit -replace "${MODULE_PATH}=./third_party/wasmtime-go"
 echo "patched ${MODULE_PATH}@${VERSION} -> ./${PATCHED} (LTO sections stripped)"
