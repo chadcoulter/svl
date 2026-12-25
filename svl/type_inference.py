@@ -372,6 +372,14 @@ class TypeInferencer:
     
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
+        _NUMERIC_ALIASES = {'f64': 'float', 'f32': 'float', 'i64': 'int', 'u64': 'int', 'i32': 'int', 'u32': 'int'}
+        _ann_val = getattr(ann, 'value', None)
+        if isinstance(_ann_val, str) and _ann_val in _NUMERIC_ALIASES:
+            # f64/f32/i64/u64/i32/u32 were being classified as struct kind, so they
+            # could never unify with the int/float literal kinds (false "Kind mismatch"
+            # on every qminsky-style f64/u64 annotation). Map them onto the backend's
+            # real primitives: float -> f64, int -> i32.
+            return Type.prim(_NUMERIC_ALIASES[_ann_val])
         if ann.kind == 'prim':
             return Type.prim(ann.value)
         elif ann.kind == 'struct':
@@ -1234,6 +1242,14 @@ class TypeChecker:
     
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
+        _NUMERIC_ALIASES = {'f64': 'float', 'f32': 'float', 'i64': 'int', 'u64': 'int', 'i32': 'int', 'u32': 'int'}
+        _ann_val = getattr(ann, 'value', None)
+        if isinstance(_ann_val, str) and _ann_val in _NUMERIC_ALIASES:
+            # f64/f32/i64/u64/i32/u32 were being classified as struct kind, so they
+            # could never unify with the int/float literal kinds (false "Kind mismatch"
+            # on every qminsky-style f64/u64 annotation). Map them onto the backend's
+            # real primitives: float -> f64, int -> i32.
+            return Type.prim(_NUMERIC_ALIASES[_ann_val])
         if ann.kind == 'prim':
             return Type.prim(ann.value)
         elif ann.kind == 'struct':
