@@ -1,0 +1,21 @@
+module teststr {
+func main() type void {
+  let s: string = "hello"
+  print_int(str_len(s)); print("\n")
+  print_int(str_at(s, 1)); print("\n")
+  print(str_concat(s, "!")); print("\n")
+  print(str_int(42)); print("\n")
+  print(str_int(-7)); print("\n")
+  print(str_int(0)); print("\n")
+  print(str_int(-42)); print("\n")
+  print(str_int(100)); print("\n")
+  // multibyte: codepoints, not bytes
+  let g: string = "αβγ"
+  print_int(str_len(g)); print("\n")
+  print_int(str_at(g, 1)); print("\n")
+  print(str_concat(g, "δ")); print("\n")
+  let h: string = "abc"
+  print_int(str_at(h, 0)); print("\n")
+  print_int(str_at(h, 2)); print("\n")
+}
+}

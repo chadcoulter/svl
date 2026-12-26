@@ -1,0 +1,81 @@
+// Gematria profiler (SVL) — step 3: string input + a gematria profile.
+//
+// profile_sum(word, profile) sums profile[str_at(word, i)] over the word's
+// codepoints, where `profile` is an int array indexed by UNICODE CODEPOINT ->
+// gematria value (0 for non-letters). A "gematria profile" is just that table,
+// so one engine serves english / greek / hebrew / any script.
+//
+// String builtins used: str_len / str_at (host, UTF-8 codepoints),
+// and the word is a real string (not an int code array).
+
+module gematria_profiler {
+func profile_sum(word: string, profile: int) type int {
+  let total: int = 0
+  let i: int = 0
+  let n: int = str_len(word)
+  while i < n {
+    let c: int = str_at(word, i)
+    total += profile[c]
+    i += 1
+  }
+  return total
+}
+
+// english: A-Z / a-z -> 1..26, indexed by codepoint (size 128).
+func english_profile() type int {
+  let p: int = zeros(128)
+  let i: int = 0
+  while i < 26 {
+    p[65 + i] = i + 1
+    p[97 + i] = i + 1
+    i += 1
+  }
+  return p
+}
+
+// greek (lowercase) isopsephy, indexed by codepoint (size 1000; omega = U+03C9 = 969).
+// Values: alpha1 beta2 gamma3 delta4 epsilon5 zeta7 eta8 theta9 iota10
+//         kappa20 lambda30 mu40 nu50 xi60 omicron70 pi80 rho100 sigma200
+//         tau300 upsilon400 phi500 chi600 psi700 omega800
+func greek_profile() type int {
+  let p: int = zeros(1000)
+  p[945] = 1
+  p[946] = 2
+  p[947] = 3
+  p[948] = 4
+  p[949] = 5
+  p[950] = 7
+  p[951] = 8
+  p[952] = 9
+  p[953] = 10
+  p[954] = 20
+  p[955] = 30
+  p[956] = 40
+  p[957] = 50
+  p[958] = 60
+  p[959] = 70
+  p[960] = 80
+  p[961] = 100
+  p[962] = 200   // final sigma (U+03C2)
+  p[963] = 200   // sigma (U+03C3)
+  p[964] = 300   // tau (U+03C4)
+  p[965] = 400   // upsilon (U+03C5)
+  p[966] = 500   // phi (U+03C6)
+  p[967] = 600   // chi (U+03C7)
+  p[968] = 700   // psi (U+03C8)
+  p[969] = 800   // omega (U+03C9)
+  return p
+}
+
+func main() type void {
+  let ep: int = english_profile()
+  let gp: int = greek_profile()
+  print("hello english = "); print_int(profile_sum("hello", ep)); print("\n")
+  print("cat english = "); print_int(profile_sum("cat", ep)); print("\n")
+  print("αβγ greek = "); print_int(profile_sum("αβγ", gp)); print("\n")   // 1+2+3
+  print("ω greek = "); print_int(profile_sum("ω", gp)); print("\n")        // 800 (omega)
+  print("τ greek = "); print_int(profile_sum("τ", gp)); print("\n")        // 300 (tau)
+  print("ψ greek = "); print_int(profile_sum("ψ", gp)); print("\n")        // 700 (psi)
+  print("σις greek = "); print_int(profile_sum("σις", gp)); print("\n")     // 200+10+200 (final sigma)
+}
+}

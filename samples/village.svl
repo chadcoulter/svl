@@ -1,0 +1,457 @@
+// Animatronic Christmas village around a model train - rendered in SVL.
+// Q-Minsky qmachine observables (mag/sus/corr) drive field-driven glow + ambient.
+// main(t, mag, sus, corr) -> pointer to int framebuffer [len][W*H packed 0xRRGGBB].
+// Inline std_math. 480x480. No structs/arrays. AI-clean target.
+
+module village {
+
+// ---- std_math (inlined) ----
+func abs(x:float) type float { if x < 0.0 then { return 0.0 - x } else { return x } }
+func sqrt(x:float) type float {
+  if x <= 0.0 then { return 0.0 }
+  let r:float = x; let i:int = 0
+  while i < 60 { r = (r + x / r) * 0.5; i += 1 }
+  return r
+}
+func ln(x:float) type float {
+  if x <= 0.0 then { return 0.0 }
+  let v:float = x; let shift:float = 0.0
+  while v >= 2.0 { v = v / 2.0; shift = shift + 0.6931471805599453 }
+  while v < 1.0 { v = v * 2.0; shift = shift - 0.6931471805599453 }
+  let t:float = (v - 1.0) / (v + 1.0); let cur:float = t; let den:float = 1.0; let sum:float = t
+  let j:int = 0
+  while j < 60 { cur = cur * t * t; den = den + 2.0; sum = sum + cur / den; j += 1 }
+  return 2.0 * sum + shift
+}
+func exp(x:float) type float {
+  let v:float = x; let mult:float = 1.0
+  while v > 0.6931471805599453 { v = v - 0.6931471805599453; mult = mult * 2.0 }
+  while v < -0.6931471805599453 { v = v + 0.6931471805599453; mult = mult / 2.0 }
+  let term:float = 1.0; let sum:float = 1.0; let n:float = 1.0; let j:int = 0
+  while j < 70 { term = term * v / n; sum = sum + term; n = n + 1.0; j += 1 }
+  return sum * mult
+}
+func atan_series(a:float) type float {
+  let term:float = a; let sum:float = a; let a2:float = a * a; let n:float = 3.0; let j:int = 0
+  while j < 70 { term = -term * a2; sum = sum + term / n; n = n + 2.0; j += 1 }
+  return sum
+}
+func atan_unit(a:float) type float {
+  if a > 0.5 then { return 0.7853981633974483 + atan_series((a - 1.0) / (a + 1.0)) } else { return atan_series(a) }
+}
+func atan(x:float) type float {
+  let neg:bool = x < 0.0; let ax:float = abs(x)
+  if ax > 1.0 then { let r:float = 1.5707963267948966 - atan_unit(1.0 / ax); if neg then { return 0.0 - r } else { return r } }
+  else { let r:float = atan_unit(ax); if neg then { return 0.0 - r } else { return r } }
+}
+func sin_taylor(v:float) type float {
+  let term:float = v; let sum:float = v; let v2:float = v * v; let n:float = 3.0; let j:int = 0
+  while j < 60 { term = -term * v2 / (n * (n - 1.0)); sum = sum + term; n = n + 2.0; j += 1 }
+  return sum
+}
+func sin(x:float) type float {
+  let v:float = x
+  while v > 3.141592653589793 { v = v - 6.283185307179586 }
+  while v < -3.141592653589793 { v = v + 6.283185307179586 }
+  if v > 1.5707963267948966 then { return sin_taylor(3.141592653589793 - v) }
+  else { if v < -1.5707963267948966 then { return sin_taylor(-3.141592653589793 - v) } else { return sin_taylor(v) } }
+}
+func cos(x:float) type float { return sin(x + 1.5707963267948966) }
+func pow(x:float, y:float) type float { if x <= 0.0 then { return 0.0 } else { return exp(y * ln(x)) } }
+func int_to_float_pos(n:int) type float {
+  let f:float = 0.0; let p:float = 1.0; let m:int = n
+  while m > 0 { if m % 2 == 1 then { f = f + p }; m = m / 2; p = p * 2.0 }
+  return f
+}
+func int_to_float(n:int) type float { if n < 0 then { return 0.0 - int_to_float_pos(0 - n) } else { return int_to_float_pos(n) } }
+func float_to_int_pos(v:float) type int {
+  let result:int = 0; let p:float = 1.0; let ip:int = 1
+  while p * 2.0 <= v { p = p * 2.0; ip = ip * 2 }
+  while p >= 1.0 { if v >= p then { v = v - p; result = result + ip }; p = p / 2.0; ip = ip / 2 }
+  return result
+}
+func float_to_int(v:float) type int { if v < 0.0 then { return 0 - float_to_int_pos(0.0 - v) } else { return float_to_int_pos(v) } }
+
+// ---- framebuffer (480x480, packed 0xRRGGBB) ----
+func setp(fb: int, w: int, h: int, x: int, y: int, c: int) {
+  if x >= 0 && x < w && y >= 0 && y < h then { fb[y * w + x] = c }
+}
+func getp(fb: int, w: int, h: int, x: int, y: int) type int {
+  if x >= 0 && x < w && y >= 0 && y < h then { return fb[y * w + x] } else { return 0 }
+}
+func pack(r:int, g:int, b:int) type int { return (r * 65536) + (g * 256) + b }
+func cr(c:int) type int { return c / 65536 }
+func cg(c:int) type int { return (c / 256) % 256 }
+func cb(c:int) type int { return c % 256 }
+func blendp(fb: int, w: int, h: int, x: int, y: int, tr:int, tg:int, tb:int, intensity:float) {
+  let old:int = getp(fb, w, h, x, y)
+  let fr:float = int_to_float(cr(old)) + (int_to_float(tr) - int_to_float(cr(old))) * intensity
+  let fg:float = int_to_float(cg(old)) + (int_to_float(tg) - int_to_float(cg(old))) * intensity
+  let fb2:float = int_to_float(cb(old)) + (int_to_float(tb) - int_to_float(cb(old))) * intensity
+  setp(fb, w, h, x, y, pack(float_to_int(fr), float_to_int(fg), float_to_int(fb2)))
+}
+func disc(fb: int, w: int, h: int, cx:float, cy:float, rad:float, r:int, g:int, b:int) {
+  let x0:int = float_to_int(cx - rad); let x1:int = float_to_int(cx + rad)
+  let y0:int = float_to_int(cy - rad); let y1:int = float_to_int(cy + rad)
+  let yy:int = y0
+  while yy <= y1 {
+    let xx:int = x0
+    while xx <= x1 {
+      let dx:float = int_to_float(xx) + 0.5 - cx
+      let dy:float = int_to_float(yy) + 0.5 - cy
+      if dx * dx + dy * dy <= rad * rad then { setp(fb, w, h, xx, yy, pack(r, g, b)) }
+      xx += 1
+    }
+    yy += 1
+  }
+}
+func glow(fb: int, w: int, h: int, cx:float, cy:float, rad:float, r:int, g:int, b:int, strength:float) {
+  let x0:int = float_to_int(cx - rad); let x1:int = float_to_int(cx + rad)
+  let y0:int = float_to_int(cy - rad); let y1:int = float_to_int(cy + rad)
+  let yy:int = y0
+  while yy <= y1 {
+    let xx:int = x0
+    while xx <= x1 {
+      let dx:float = int_to_float(xx) + 0.5 - cx
+      let dy:float = int_to_float(yy) + 0.5 - cy
+      let d:float = sqrt(dx * dx + dy * dy)
+      if d < rad then { let f:float = 1.0 - d / rad; let inten:float = f * f * strength; blendp(fb, w, h, xx, yy, r, g, b, inten) }
+      xx += 1
+    }
+    yy += 1
+  }
+}
+// min/max (floats) before tri
+func min2f(a:float, b:float) type float { if a < b then { return a } else { return b } }
+func max2f(a:float, b:float) type float { if a > b then { return a } else { return b } }
+// filled triangle via bbox + barycentric
+func tri(fb: int, w: int, h: int, x0:float, y0:float, x1:float, y1:float, x2:float, y2:float, r:int, g:int, b:int) {
+  let ix0:float = min2f(x0, x1); let ix1:float = max2f(x0, x1)
+  let iy0:float = min2f(y0, y1); let iy1:float = max2f(y0, y1)
+  let ax0:float = min2f(ix0, x2); let ax1:float = max2f(ix1, x2)
+  let ay0:float = min2f(iy0, y2); let ay1:float = max2f(iy1, y2)
+  let minx:int = float_to_int(ax0); let maxx:int = float_to_int(ax1)
+  let miny:int = float_to_int(ay0); let maxy:int = float_to_int(ay1)
+  let d:float = (y1 - y0) * (x2 - x0) - (x1 - x0) * (y2 - y0)
+  if abs(d) < 0.000001 then { return }
+  let yy:int = miny
+  while yy <= maxy {
+    let xx:int = minx
+    while xx <= maxx {
+      let pfx:float = int_to_float(xx) + 0.5
+      let pfy:float = int_to_float(yy) + 0.5
+      let w0:float = ((y1 - pfy) * (x2 - pfx) - (y2 - pfy) * (x1 - pfx)) / d
+      let w1:float = ((y2 - pfy) * (x0 - pfx) - (y0 - pfy) * (x2 - pfx)) / d
+      let w2:float = ((y0 - pfy) * (x1 - pfx) - (y1 - pfy) * (x0 - pfx)) / d
+      if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 then { setp(fb, w, h, xx, yy, pack(r, g, b)) }
+      xx += 1
+    }
+    yy += 1
+  }
+}
+// filled rotated rect
+func rect_rot(fb: int, w: int, h: int, cx:float, cy:float, tx:float, ty:float, nx:float, ny:float, hl:float, hw:float, r:int, g:int, b:int) {
+  let ex1:float = abs(tx) * hl + abs(nx) * hw
+  let ey1:float = abs(ty) * hl + abs(ny) * hw
+  let minx:int = float_to_int(cx - ex1); let maxx:int = float_to_int(cx + ex1)
+  let miny:int = float_to_int(cy - ey1); let maxy:int = float_to_int(cy + ey1)
+  let yy:int = miny
+  while yy <= maxy {
+    let xx:int = minx
+    while xx <= maxx {
+      let dx:float = int_to_float(xx) + 0.5 - cx
+      let dy:float = int_to_float(yy) + 0.5 - cy
+      let lt:float = dx * tx + dy * ty
+      let ln:float = dx * nx + dy * ny
+      if lt >= -hl && lt <= hl && ln >= -hw && ln <= hw then { setp(fb, w, h, xx, yy, pack(r, g, b)) }
+      xx += 1
+    }
+    yy += 1
+  }
+}
+// thick segment: stamp discs along (x0,y0)-(x1,y1)
+func stroke(fb: int, w: int, h: int, x0:float, y0:float, x1:float, y1:float, width:float, r:int, g:int, b:int) {
+  let dx:float = x1 - x0; let dy:float = y1 - y0
+  let len:float = sqrt(dx * dx + dy * dy)
+  if len < 0.000001 then { disc(fb, w, h, x0, y0, width * 0.5, r, g, b); return }
+  let steps:int = float_to_int(len / (width * 0.4))
+  let i:int = 0
+  while i <= steps {
+    let t:float = int_to_float(i) / int_to_float(steps + 1)
+    disc(fb, w, h, x0 + dx * t, y0 + dy * t, width * 0.5, r, g, b)
+    i += 1
+  }
+}
+
+// ---- village features ----
+func win_lx(i:int) type float { if i % 3 == 0 then { return -22.0 } else { if i % 3 == 1 then { return -6.0 } else { return 10.0 } } }
+func wheel_lx(i:int) type float { if i % 3 == 0 then { return -24.0 } else { if i % 3 == 1 then { return -4.0 } else { return 16.0 } } }
+func loco_lx(i:int) type float { if i % 4 == 0 then { return -30.0 } else { if i % 4 == 1 then { return -12.0 } else { if i % 4 == 2 then { return 8.0 } else { return 30.0 } } } }
+
+func draw_car(fb: int, w: int, h: int, u:float) {
+  let a:float = u * 6.283185307179586
+  let px:float = 240.0 + 170.0 * cos(a)
+  let py:float = 240.0 + 100.0 * sin(a)
+  let tx:float = -170.0 * sin(a); let ty:float = 100.0 * cos(a)
+  let tl:float = sqrt(tx * tx + ty * ty); let tx:float = tx / tl; let ty:float = ty / tl
+  // body blue + roof cream
+  stroke(fb, w, h, px - 34.0 * tx, py - 34.0 * ty, px + 30.0 * tx, py + 30.0 * ty, 26.0, 64, 116, 196)
+  stroke(fb, w, h, px - 32.0 * tx, py - 32.0 * ty, px + 28.0 * tx, py + 28.0 * ty, 20.0, 232, 224, 196)
+  // windows (3 per side)
+  let wi:int = 0
+  while wi < 6 {
+    let lx:float = win_lx(wi)
+    let ly:float = 10.0
+    disc(fb, w, h, px + lx * tx - ly * ty, py + lx * ty + ly * tx, 5.0, 140, 180, 210)
+    wi += 1
+  }
+  // wheels 3 stations x 2 sides
+  let wi2:int = 0
+  while wi2 < 6 {
+    let lx:float = wheel_lx(wi2)
+    let ly1:float = -13.0; let ly2:float = 13.0
+    disc(fb, w, h, px + lx * tx - ly1 * ty, py + lx * ty + ly1 * tx, 5.0, 24, 24, 28)
+    disc(fb, w, h, px + lx * tx - ly2 * ty, py + lx * ty + ly2 * tx, 5.0, 24, 24, 28)
+    wi2 += 1
+  }
+}
+
+func draw_train(fb: int, w: int, h: int, u:float) {
+  let a:float = u * 6.283185307179586
+  let px:float = 240.0 + 170.0 * cos(a)
+  let py:float = 240.0 + 100.0 * sin(a)
+  let tx:float = -170.0 * sin(a); let ty:float = 100.0 * cos(a)
+  let tl:float = sqrt(tx * tx + ty * ty); let tx:float = tx / tl; let ty:float = ty / tl
+  // loco body/cab/windows/chimney/headlight
+  stroke(fb, w, h, px - 40.0 * tx, py - 40.0 * ty, px + 34.0 * tx, py + 34.0 * ty, 30.0, 178, 30, 28)
+  stroke(fb, w, h, px + 24.0 * tx, py + 24.0 * ty, px + 46.0 * tx, py + 46.0 * ty, 34.0, 120, 22, 22)
+  stroke(fb, w, h, px + 28.0 * tx, py + 28.0 * ty, px + 42.0 * tx, py + 42.0 * ty, 20.0, 150, 190, 210)
+  disc(fb, w, h, px - 22.0 * tx + 8.0 * ty, py - 22.0 * ty - 8.0 * tx, 7.0, 40, 36, 40)
+  glow(fb, w, h, px + 46.0 * tx, py + 46.0 * ty, 14.0, 255, 240, 180, 0.6)
+  disc(fb, w, h, px + 46.0 * tx, py + 46.0 * ty, 6.0, 255, 240, 180)
+  // loco wheels 4 stations x 2 sides
+  let wi:int = 0
+  while wi < 8 {
+    let lx:float = loco_lx(wi)
+    let ly1:float = -14.0; let ly2:float = 14.0
+    disc(fb, w, h, px + lx * tx - ly1 * ty, py + lx * ty + ly1 * tx, 6.0, 24, 24, 28)
+    disc(fb, w, h, px + lx * tx - ly2 * ty, py + lx * ty + ly2 * tx, 6.0, 24, 24, 28)
+    wi += 1
+  }
+  // carriages behind
+  draw_car(fb, w, h, u - 0.06)
+  draw_car(fb, w, h, u - 0.12)
+}
+
+func draw_house(fb: int, w: int, h: int, cx:float, cy:float, s:float, body:int, roof:int) {
+  let half:float = s * 0.5
+  rect_rot(fb, w, h, cx, cy, 1.0, 0.0, 0.0, 1.0, half, half, body, body - 20, body - 36)
+  tri(fb, w, h, cx - half, cy + half * 0.35, cx + half, cy + half * 0.35, cx, cy - s * 0.62, roof, roof - 30, roof - 50)
+  tri(fb, w, h, cx - half * 0.8, cy + half * 0.28, cx + half * 0.8, cy + half * 0.28, cx, cy - s * 0.52, 238, 242, 240)
+  rect_rot(fb, w, h, cx, cy + half * 0.8, 1.0, 0.0, 0.0, 1.0, half * 0.16, half * 0.22, 60, 52, 48)
+  // two windows + glow
+  let wx0:float = cx - half * 0.42; let wy0:float = cy + half * 0.62
+  let wx1:float = cx + half * 0.42
+  glow(fb, w, h, wx0, wy0, half * 0.9, 255, 200, 110, 0.5)
+  rect_rot(fb, w, h, wx0, wy0, 1.0, 0.0, 0.0, 1.0, half * 0.2, half * 0.16, 255, 210, 120)
+  glow(fb, w, h, wx1, wy0, half * 0.9, 255, 200, 110, 0.5)
+  rect_rot(fb, w, h, wx1, wy0, 1.0, 0.0, 0.0, 1.0, half * 0.2, half * 0.16, 255, 210, 120)
+}
+
+func draw_tree(fb: int, w: int, h: int, cx:float, cy:float, hh:float) {
+  rect_rot(fb, w, h, cx, cy + hh * 0.18, 1.0, 0.0, 0.0, 1.0, hh * 0.07, hh * 0.12, 96, 72, 52)
+  tri(fb, w, h, cx - hh * 0.42, cy + hh * 0.12, cx + hh * 0.42, cy + hh * 0.12, cx, cy - hh * 0.30, 52, 34, 34)
+  tri(fb, w, h, cx - hh * 0.55, cy - hh * 0.05, cx + hh * 0.55, cy - hh * 0.05, cx, cy - hh * 0.48, 52, 34, 34)
+  tri(fb, w, h, cx - hh * 0.40, cy - hh * 0.32, cx + hh * 0.40, cy - hh * 0.32, cx, cy - hh * 0.80, 34, 34, 52)
+  tri(fb, w, h, cx - hh * 0.40, cy + hh * 0.10, cx + hh * 0.40, cy + hh * 0.10, cx, cy - hh * 0.24, 226, 232, 232)
+  tri(fb, w, h, cx - hh * 0.50, cy - hh * 0.02, cx + hh * 0.50, cy - hh * 0.02, cx, cy - hh * 0.44, 226, 232, 232)
+  tri(fb, w, h, cx, cy - hh * 1.02, cx - hh * 0.10, cy - hh * 0.90, cx + hh * 0.10, cy - hh * 0.90, 250, 220, 90)
+}
+
+func draw_lamp(fb: int, w: int, h: int, cx:float, cy:float, t:float, corr:float) {
+  let flick:float = 1.0 + 0.10 * sin(t * 7.0 + cx)
+  disc(fb, w, h, cx, cy, 5.0, 60, 56, 52)
+  stroke(fb, w, h, cx, cy, cx, cy - 14.0, 4.0, 70, 66, 62)
+  glow(fb, w, h, cx, cy - 20.0, 26.0 * flick, 255, 200, 110, 0.35 + corr * 0.5)
+  disc(fb, w, h, cx, cy - 20.0, 7.0, 255, 236, 170)
+  disc(fb, w, h, cx, cy - 20.0, 3.0, 255, 250, 220)
+}
+
+func draw_carousel(fb: int, w: int, h: int, cx:float, cy:float, t:float) {
+  let r:float = 34.0
+  disc(fb, w, h, cx, cy, r, 92, 74, 58)
+  disc(fb, w, h, cx, cy, r * 0.78, 176, 64, 60)
+  disc(fb, w, h, cx, cy, r * 0.60, 214, 96, 88)
+  let horses:int = 6
+  let rot:float = t * 0.9
+  let k:int = 0
+  while k < horses {
+    let a:float = rot + int_to_float(k) / int_to_float(horses) * 6.283185307179586
+    let hx:float = cx + r * 0.52 * cos(a)
+    let hy:float = cy + r * 0.52 * sin(a)
+    stroke(fb, w, h, cx, cy, hx, hy, 2.5, 120, 100, 70)
+    disc(fb, w, h, hx, hy, 7.0, 240, 236, 220)
+    disc(fb, w, h, hx + 6.0, hy - 3.0, 4.0, 240, 236, 220)
+    k += 1
+  }
+  disc(fb, w, h, cx, cy, 6.0, 120, 100, 70)
+}
+
+func draw_clock(fb: int, w: int, h: int, cx:float, cy:float, t:float) {
+  let s:float = 34.0
+  let half:float = s * 0.5
+  rect_rot(fb, w, h, cx, cy, 1.0, 0.0, 0.0, 1.0, half, half, 196, 192, 182)
+  tri(fb, w, h, cx - half, cy + half * 0.4, cx + half, cy + half * 0.4, cx, cy - s * 0.7, 96, 70, 110)
+  tri(fb, w, h, cx - half * 0.8, cy + half * 0.3, cx + half * 0.8, cy + half * 0.3, cx, cy - s * 0.55, 236, 240, 240)
+  let fr:float = half * 0.62
+  disc(fb, w, h, cx, cy - half * 0.1, fr, 250, 246, 230)
+  let mina:float = t * 1.2
+  let hra:float = t * 0.12 + 1.0
+  let fx:float = cx; let fy:float = cy - half * 0.1
+  stroke(fb, w, h, fx, fy, fx + 14.0 * cos(mina), fy + 14.0 * sin(mina), 3.0, 40, 40, 50)
+  stroke(fb, w, h, fx, fy, fx + 8.0 * cos(hra), fy + 8.0 * sin(hra), 4.0, 40, 40, 50)
+  disc(fb, w, h, fx, fy, 3.0, 40, 40, 50)
+}
+
+func draw_fountain(fb: int, w: int, h: int, cx:float, cy:float, t:float) {
+  let r:float = 30.0
+  disc(fb, w, h, cx, cy, r, 150, 148, 140)
+  disc(fb, w, h, cx, cy, r * 0.82, 120, 170, 210)
+  let wr:float = r * 0.5
+  let steps:int = 40; let i:int = 0
+  while i <= steps {
+    let a:float = int_to_float(i) / int_to_float(steps) * 6.283185307179586
+    disc(fb, w, h, cx + wr * cos(a), cy + wr * sin(a), 1.7, 90, 80, 90)
+    i += 1
+  }
+  let rot:float = t * 2.4
+  let paddles:int = 8; let k:int = 0
+  while k < paddles {
+    let a:float = rot + int_to_float(k) / int_to_float(paddles) * 6.283185307179586
+    let px:float = cx + wr * cos(a); let py:float = cy + wr * sin(a)
+    rect_rot(fb, w, h, px, py, -sin(a), cos(a), cos(a), sin(a), 4.0, 3.0, 120, 110, 100)
+    k += 1
+  }
+  disc(fb, w, h, cx, cy, 6.0, 90, 80, 90)
+  let k2:int = 0
+  while k2 < 5 {
+    let a:float = int_to_float(k2) / 5.0 * 6.283185307179586 + t * 0.6
+    disc(fb, w, h, cx + r * 0.55 * cos(a), cy + r * 0.55 * sin(a), 3.0, 170, 210, 240)
+    k2 += 1
+  }
+}
+
+func draw_snow(fb: int, w: int, h: int, t:float, sus:float) {
+  let n:int = 40 + float_to_int(sus * 160.0)
+  let i:int = 0
+  while i < n {
+    let xi:int = (i * 73) % 480
+    let yi:int = (i * 151) % 480
+    let sp:float = 30.0 + int_to_float(i % 6) * 14.0
+    let drift:float = 10.0 * int_to_float(i % 3)
+    let xr:float = int_to_float(xi) + t * drift
+    let yr:float = int_to_float(yi) + t * sp
+    let x:float = xr - int_to_float(float_to_int(xr / 480.0)) * 480.0
+    let y:float = yr - int_to_float(float_to_int(yr / 480.0)) * 480.0
+    disc(fb, w, h, x, y, 1.5 + sus * 1.5, 245, 248, 248)
+    i += 1
+  }
+}
+
+func draw_track(fb: int, w: int, h: int) {
+  let steps:int = 220
+  let i:int = 0
+  while i <= steps {
+    let u:float = int_to_float(i) / int_to_float(steps)
+    let a:float = u * 6.283185307179586
+    disc(fb, w, h, 240.0 + 170.0 * cos(a), 240.0 + 100.0 * sin(a), 15.0, 88, 70, 56)
+    i += 1
+  }
+  let ties:int = 70
+  let k:int = 0
+  while k < ties {
+    let u:float = int_to_float(k) / int_to_float(ties)
+    let a:float = u * 6.283185307179586
+    let c:float = cos(a); let s:float = sin(a)
+    let px:float = 240.0 + 170.0 * c
+    let py:float = 240.0 + 100.0 * s
+    let nx:float = c / 170.0; let ny:float = s / 100.0
+    let nl:float = sqrt(nx * nx + ny * ny)
+    let ux:float = nx / nl; let uy:float = ny / nl
+    let tx:float = -uy; let ty:float = ux
+    rect_rot(fb, w, h, px, py, tx, ty, ux, uy, 6.0, 13.0, 150, 108, 66)
+    k += 1
+  }
+  let s:int = 0
+  while s <= 1 {
+    let j:int = 0
+    while j <= 400 {
+      let u:float = int_to_float(j) / 400.0
+      let a:float = u * 6.283185307179586
+      let c:float = cos(a); let sn:float = sin(a)
+      let px:float = 240.0 + 170.0 * c
+      let py:float = 240.0 + 100.0 * sn
+      let nx:float = c / 170.0; let ny:float = sn / 100.0
+      let nl:float = sqrt(nx * nx + ny * ny)
+      let ox:float = px + (nx / nl) * 9.0 * int_to_float(s * 2 - 1)
+      let oy:float = py + (ny / nl) * 9.0 * int_to_float(s * 2 - 1)
+      disc(fb, w, h, ox, oy, 2.0, 40, 40, 46)
+      j += 1
+    }
+    s += 1
+  }
+}
+
+func render(t: float, mag: float, sus: float, corr: float) type int {
+  let w:int = 480
+  let h:int = 480
+  let fb: int = zeros(w * h)
+  let yy:int = 0
+  while yy < h {
+    let xx:int = 0
+    while xx < w { setp(fb, w, h, xx, yy, pack(200, 210, 212)); xx += 1 }
+    yy += 1
+  }
+  draw_track(fb, w, h)
+  draw_fountain(fb, w, h, 127.0, 193.0, t)
+  draw_clock(fb, w, h, 356.0, 193.0, t)
+  draw_carousel(fb, w, h, 240.0, 244.0, t)
+  draw_tree(fb, w, h, 172.0, 292.0, 37.0)
+  draw_tree(fb, w, h, 306.0, 292.0, 34.0)
+  draw_tree(fb, w, h, 240.0, 161.0, 29.0)
+  draw_house(fb, w, h, 42.0, 58.0, 32.0, 176, 120)
+  draw_house(fb, w, h, 438.0, 72.0, 34.0, 80, 110)
+  draw_house(fb, w, h, 58.0, 424.0, 31.0, 214, 96)
+  draw_house(fb, w, h, 428.0, 414.0, 33.0, 120, 96)
+  draw_tree(fb, w, h, 90.0, 90.0, 32.0)
+  draw_tree(fb, w, h, 390.0, 102.0, 36.0)
+  draw_tree(fb, w, h, 90.0, 390.0, 34.0)
+  draw_tree(fb, w, h, 396.0, 384.0, 32.0)
+  draw_lamp(fb, w, h, 240.0, 101.0, t, corr)
+  draw_lamp(fb, w, h, 240.0, 389.0, t, corr)
+  draw_lamp(fb, w, h, 61.0, 240.0, t, corr)
+  draw_lamp(fb, w, h, 429.0, 240.0, t, corr)
+  draw_lamp(fb, w, h, 140.0, 150.0, t, corr)
+  draw_lamp(fb, w, h, 348.0, 150.0, t, corr)
+  draw_lamp(fb, w, h, 140.0, 340.0, t, corr)
+  draw_lamp(fb, w, h, 348.0, 340.0, t, corr)
+  let u:float = t * 0.2
+  draw_train(fb, w, h, u - int_to_float(float_to_int(u)))
+  glow(fb, w, h, 240.0, 240.0, 150.0, 255, 220, 140, 0.18 + mag * 0.3)
+  draw_snow(fb, w, h, t, sus)
+  let sum:int = 0
+  let k:int = 0
+  while k < w * h { sum = sum + (getp(fb, w, h, k % w, k / w) % 256); k += 1 }
+  print_int(sum); print(" ")
+  print_int(getp(fb, w, h, 240, 240)); print(" ")
+  print_int(getp(fb, w, h, 0, 0)); print(" ")
+  print_int(getp(fb, w, h, 479, 479)); print("\n")
+  return fb
+}
+
+// Corpus entry point: no-arg main() (required by run_example.py / corpus gate).
+// The parameterized render() is what the animation host drives per frame with
+// real qmachine observables.
+func main() type int {
+  return render(0.0, 0.5, 0.3, 0.5)
+}
