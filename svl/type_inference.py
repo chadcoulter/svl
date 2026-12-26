@@ -49,6 +49,11 @@ BUILTIN_SIGNATURES = {
     'zeros':     (['int'], 'int'),   # allocates a length-n array, returns its pointer
     'len':       (['handle'], 'int'),  # length word of an array or string pointer
     'free':      (['handle'], 'void'), # return an allocation to the free list
+    # String builtins (string = pointer to [byte_len, utf8...]); see compiler_wasm.HOST_IMPORT_SIGS
+    'str_len':     (['string'], 'int'),      # codepoint count
+    'str_at':      (['string', 'int'], 'int'),  # codepoint at codepoint-index
+    'str_concat':  (['string', 'string'], 'string'),  # in-wasm, $alloc
+    'str_int':     (['int'], 'string'),      # in-wasm, $alloc, ASCII digits
 }
 
 # `extern "c" func name(...)` declarations are host imports, not user functions; they are
@@ -367,6 +372,14 @@ class TypeInferencer:
     
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
+        _NUMERIC_ALIASES = {'f64': 'float', 'f32': 'float', 'i64': 'int', 'u64': 'int', 'i32': 'int', 'u32': 'int'}
+        _ann_val = getattr(ann, 'value', None)
+        if isinstance(_ann_val, str) and _ann_val in _NUMERIC_ALIASES:
+            # f64/f32/i64/u64/i32/u32 were being classified as struct kind, so they
+            # could never unify with the int/float literal kinds (false "Kind mismatch"
+            # on every qminsky-style f64/u64 annotation). Map them onto the backend's
+            # real primitives: float -> f64, int -> i32.
+            return Type.prim(_NUMERIC_ALIASES[_ann_val])
         if ann.kind == 'prim':
             return Type.prim(ann.value)
         elif ann.kind == 'struct':
@@ -1229,6 +1242,14 @@ class TypeChecker:
     
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
+        _NUMERIC_ALIASES = {'f64': 'float', 'f32': 'float', 'i64': 'int', 'u64': 'int', 'i32': 'int', 'u32': 'int'}
+        _ann_val = getattr(ann, 'value', None)
+        if isinstance(_ann_val, str) and _ann_val in _NUMERIC_ALIASES:
+            # f64/f32/i64/u64/i32/u32 were being classified as struct kind, so they
+            # could never unify with the int/float literal kinds (false "Kind mismatch"
+            # on every qminsky-style f64/u64 annotation). Map them onto the backend's
+            # real primitives: float -> f64, int -> i32.
+            return Type.prim(_NUMERIC_ALIASES[_ann_val])
         if ann.kind == 'prim':
             return Type.prim(ann.value)
         elif ann.kind == 'struct':

@@ -1,0 +1,181 @@
+// Multilanguage Gematria Engine (SVL)
+//
+// Computes the gematria (isopsephy / letter-number value) of a word for several
+// languages, using per-language letter-value lookup tables.
+//
+// DESIGN NOTE — input is an ARRAY OF INT CODES, not a string.
+//   SVL today cannot process a string per-letter: there is no string indexing
+//   (`s[0]` is rejected), no char-code builtin, no map/dict type, and `for c in s`
+//   iterates UTF-8 BYTES with an opaque string value (not a char code). So a word
+//   is passed as an array of integer codes, and each language defines its own
+//   compact 1-based code -> value table. (Enabling direct string input needs a
+//   compiler extension: string indexing + char codes + maps.)
+//
+// CODE SCHEMES (1-based letter position within the language's alphabet):
+//   english : 1..26 = A..Z            value = code (A=1..Z=26)
+//   hebrew  : 1..22 = alef..tav       values per mispar gadol; 23..27 = final forms
+//   greek   : 1..24 = alpha..omega    standard isopsephy (zeta=7; koppa/digamma obsolete)
+//
+// ENGINE: sum_lookup(lut, codes, n) sums lut[codes[i]] over the word.
+// Build a language's lookup with zeros(n) + per-letter assignments, then sum.
+// (Nested array indexing lut[word[i]] is broken in this compiler — load the
+//  index into a temp var first, which sum_lookup does.)
+// Conventions: locals are `let`, counters use `+=`, temps use `let`.
+
+// Generic engine: sum the lookup values for a word given as an int code array.
+module gematria {
+func sum_lookup(lut: int, codes: int, n: int) type int {
+  let total: int = 0
+  let i: int = 0
+  while i < n {
+    let c: int = codes[i]
+    total += lut[c]
+    i += 1
+  }
+  return total
+}
+
+// English: A=1..Z=26, so value == code. Build identity lookup and sum.
+func english_gematria(codes: int, n: int) type int {
+  let lut: int = zeros(27)
+  let i: int = 1
+  while i <= 26 {
+    lut[i] = i
+    i += 1
+  }
+  return sum_lookup(lut, codes, n)
+}
+
+// Hebrew: mispar gadol. codes 1..22 = alef..tav; 23..27 = final forms.
+// Values: 1,2,3,4,5,6,7,8,9,10,20,30,40,50,60,70,80,90,100,200,300,400
+//         finals: kaf500 mem600 nun700 pe800 tsadi900
+func hebrew_gematria(codes: int, n: int) type int {
+  let lut: int = zeros(28)
+  lut[1] = 1
+  lut[2] = 2
+  lut[3] = 3
+  lut[4] = 4
+  lut[5] = 5
+  lut[6] = 6
+  lut[7] = 7
+  lut[8] = 8
+  lut[9] = 9
+  lut[10] = 10
+  lut[11] = 20
+  lut[12] = 30
+  lut[13] = 40
+  lut[14] = 50
+  lut[15] = 60
+  lut[16] = 70
+  lut[17] = 80
+  lut[18] = 90
+  lut[19] = 100
+  lut[20] = 200
+  lut[21] = 300
+  lut[22] = 400
+  lut[23] = 500
+  lut[24] = 600
+  lut[25] = 700
+  lut[26] = 800
+  lut[27] = 900
+  return sum_lookup(lut, codes, n)
+}
+
+// Greek: isopsephy, codes 1..24 = alpha..omega.
+// Values (standard 24-letter): 1,2,3,4,5,7,8,9,10,20,30,40,50,60,70,80,100,
+//   200,300,400,500,600,700,800   (zeta=7; digamma=6 and koppa=90 are obsolete)
+func greek_gematria(codes: int, n: int) type int {
+  let lut: int = zeros(25)
+  lut[1] = 1
+  lut[2] = 2
+  lut[3] = 3
+  lut[4] = 4
+  lut[5] = 5
+  lut[6] = 7
+  lut[7] = 8
+  lut[8] = 9
+  lut[9] = 10
+  lut[10] = 20
+  lut[11] = 30
+  lut[12] = 40
+  lut[13] = 50
+  lut[14] = 60
+  lut[15] = 70
+  lut[16] = 80
+  lut[17] = 100
+  lut[18] = 200
+  lut[19] = 300
+  lut[20] = 400
+  lut[21] = 500
+  lut[22] = 600
+  lut[23] = 700
+  lut[24] = 800
+  return sum_lookup(lut, codes, n)
+}
+
+// Test harness: run vectors and print PASS/FAIL. codes use each language's scheme.
+func main() type void {
+  let fails: int = 0
+
+  // english
+  let we: int = [1,2,3]
+  let re: int = english_gematria(we, 3)
+  print_int(re)
+  if re == 6 then { print(" PASS english abc\n") } else { print(" FAIL english abc\n");  fails += 1 }
+
+  let wc: int = [3,1,20]
+  let rc: int = english_gematria(wc, 3)
+  print_int(rc)
+  if rc == 24 then { print(" PASS english cat\n") } else { print(" FAIL english cat\n");  fails += 1 }
+
+  let wt: int = [20,8,5]
+  let rt: int = english_gematria(wt, 3)
+  print_int(rt)
+  if rt == 33 then { print(" PASS english the\n") } else { print(" FAIL english the\n");  fails += 1 }
+
+  let whl: int = [8,5,12,12,15]
+  let rwl: int = english_gematria(whl, 5)
+  print_int(rwl)
+  if rwl == 52 then { print(" PASS english hello\n") } else { print(" FAIL english hello\n");  fails += 1 }
+
+  // hebrew
+  let wh: int = [1,2]
+  let rh: int = hebrew_gematria(wh, 2)
+  print_int(rh)
+  if rh == 3 then { print(" PASS hebrew alef-bet\n") } else { print(" FAIL hebrew alef-bet\n");  fails += 1 }
+
+  let wh2: int = [22,23]
+  let rh2: int = hebrew_gematria(wh2, 2)
+  print_int(rh2)
+  if rh2 == 900 then { print(" PASS hebrew tav-finalkaf\n") } else { print(" FAIL hebrew tav-finalkaf\n");  fails += 1 }
+
+  let wh3: int = [1,2,3]
+  let rh3: int = hebrew_gematria(wh3, 3)
+  print_int(rh3)
+  if rh3 == 6 then { print(" PASS hebrew alef-bet-gimel\n") } else { print(" FAIL hebrew alef-bet-gimel\n");  fails += 1 }
+
+  // greek
+  let wg: int = [1,2,3]
+  let rg: int = greek_gematria(wg, 3)
+  print_int(rg)
+  if rg == 6 then { print(" PASS greek alpha-gamma\n") } else { print(" FAIL greek alpha-gamma\n");  fails += 1 }
+
+  let wg2: int = [17,18]
+  let rg2: int = greek_gematria(wg2, 2)
+  print_int(rg2)
+  if rg2 == 300 then { print(" PASS greek rho-sigma\n") } else { print(" FAIL greek rho-sigma\n");  fails += 1 }
+
+  let wg3: int = [23,24]
+  let rg3: int = greek_gematria(wg3, 2)
+  print_int(rg3)
+  if rg3 == 1500 then { print(" PASS greek psi-omega\n") } else { print(" FAIL greek psi-omega\n");  fails += 1 }
+
+  let wz: int = [6]
+  let rz: int = greek_gematria(wz, 1)
+  print_int(rz)
+  if rz == 7 then { print(" PASS greek zeta=7\n") } else { print(" FAIL greek zeta=7\n");  fails += 1 }
+
+  print_int(fails)
+  if fails == 0 then { print(" ALL PASS\n") } else { print(" FAILURES\n") }
+}
+}

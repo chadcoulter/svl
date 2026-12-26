@@ -42,6 +42,18 @@ def run_wasm(source: str) -> Tuple[Any, str]:
     linker.define_func('env', 'iterator_next', wasmtime.FuncType([i32], [i32]), lambda h: 0)
     linker.define_func('env', 'await', wasmtime.FuncType([i32], [i32]), lambda x: x)
 
+    def _sdec(p):
+        if memory[0] is None:
+            return ""
+        try:
+            n = int.from_bytes(memory[0].read(store, p, p + 4), "little")
+            return memory[0].read(store, p + 4, p + 4 + n).decode("utf-8")
+        except Exception:
+            return ""
+    linker.define_func('env', 'str_len', wasmtime.FuncType([i32], [i32]), lambda p: len(_sdec(p)))
+    linker.define_func('env', 'str_at', wasmtime.FuncType([i32, i32], [i32]),
+                       lambda p, i: ord(_sdec(p)[i]) if 0 <= i < len(_sdec(p)) else 0)
+
     instance = linker.instantiate(store, module)
     exports = instance.exports(store)
     try:

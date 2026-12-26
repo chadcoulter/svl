@@ -1,0 +1,11 @@
+module testret {
+func greet(name: string) type string {
+  return str_concat("hello, ", str_concat(name, "!"))
+}
+func main() type void {
+  let s: string = greet("world")
+  print(s)
+  print("\n")
+  print_int(str_len(s)); print("\n")
+}
+}

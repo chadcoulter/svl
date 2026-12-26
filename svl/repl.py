@@ -76,6 +76,17 @@ def run_wat(wat: str, foreign: Optional[Sequence[bytes]] = None):
     linker.define_func("env", "malloc", wasmtime.FuncType([i32], [i32]), lambda n: 1 << 20)
     linker.define_func("env", "iterator_next", wasmtime.FuncType([i32], [i32]), lambda h: 0)
     linker.define_func("env", "await", wasmtime.FuncType([i32], [i32]), lambda x: x)
+    # String host builtins (codepoints, matching the Python backend semantics).
+    def _sdec(p):
+        try:
+            n = int.from_bytes(read_mem(p, 4), "little")
+            return read_mem(p + 4, n).decode("utf-8")
+        except Exception:
+            return ""
+    linker.define_func("env", "str_len", wasmtime.FuncType([i32], [i32]),
+                       lambda p: len(_sdec(p)))
+    linker.define_func("env", "str_at", wasmtime.FuncType([i32, i32], [i32]),
+                       lambda p, i: ord(_sdec(p)[i]) if 0 <= i < len(_sdec(p)) else 0)
 
     from svl.foreign_link import define_foreign, load_foreign_module
     # Always planned, even with no foreign modules: a program that declares an
