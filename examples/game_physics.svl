@@ -1,0 +1,52 @@
+// Game Physics Engine — SVL Specification
+// Verified lattice-backed rigid body dynamics on 37x73 Q-Minsky lattice
+
+module game_physics {
+
+// Lattice constants
+const LATTICE_NX: u32 = 37
+const LATTICE_NY: u32 = 73
+const LATTICE_SITES: u32 = 2701
+
+// 2D vector in world coordinates [-10, 10] x [-10, 10]
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+// Body type constants
+const BODY_TYPE_STATIC: u8 = 0
+const BODY_TYPE_KINEMATIC: u8 = 1
+const BODY_TYPE_DYNAMIC: u8 = 2
+
+// Rigid body on the lattice
+struct RigidBody {
+    body_type: u8
+    position: Vec2
+    velocity: Vec2
+    mass: f64
+    inertia: f64
+    radius: f64
+    restitution: f64
+    friction: f64
+}
+
+// Contact between two bodies
+struct Contact {
+    body_a: u32
+    body_b: u32
+    point: Vec2
+    normal: Vec2
+    penetration: f64
+}
+
+// Gaussian field profile
+const GAUSSIAN_WIDTH: f64 = 2.0
+const GAUSSIAN_AMPLITUDE: f64 = 1.0
+
+// Game Physics Engine state
+struct GamePhysicsEngine {
+    dt: f64
+    gravity: Vec2
+    body_count: u32
+}

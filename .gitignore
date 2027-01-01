@@ -10,6 +10,7 @@ test_pgo_spike/
 test_rl_model.json
 *.wasm
 *.wat
+build/
 
 # Go build outputs (rebuild via go/scripts/patch_wasmtime_go.sh / go build)
 /go/svlc

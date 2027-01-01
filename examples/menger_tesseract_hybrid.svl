@@ -1,0 +1,377 @@
+// n-Dimensional Menger Sponge / Tesseract Hybrid — SVL Specification
+// Fractal-hypercube hybrid geometry on Q-Minsky 37x73 lattice
+
+module menger_tesseract_hybrid {
+
+// ─── Configuration ───
+const MAX_DIMENSIONS: u32 = 8
+const MAX_ITERATIONS: u32 = 4
+const LATTICE_NX: u32 = 37
+const LATTICE_NY: u32 = 73
+const LATTICE_SITES: u32 = 2701
+const TESSERACT_VERTICES: u32 = 16
+const TESSERACT_CELLS: u32 = 8
+
+// ─── Types ───
+
+struct HybridConfig {
+    menger_dimension: u32
+    menger_iterations: u32
+    tesseract_scale: f64
+    projection_mode: u32
+    rotation_angles: vec<f64, 6>
+    lattice_scale: f64
+}
+
+struct HybridPoint {
+    menger_coords: vec<i32, 8>
+    tesseract_vertex: u32
+    tesseract_cell: u32
+    menger_active: bool
+    pos_x: f64
+    pos_y: f64
+    pos_z: f64
+    pos_w: f64
+    proj_x: f64
+    proj_y: f64
+}
+
+struct HybridState {
+    config: HybridConfig
+    points: vec<HybridPoint, 6561>
+    point_count: u32
+    lattice_field: vec<f64, 2701>
+    rotation_matrix: vec<f64, 16>
+}
+
+// ─── Extern: Q-Minsky lattice operations ───
+
+extern "c" func qminsky_init(nx: u32, ny: u32) type u64
+
+extern "c" func qminsky_set_field(h: u64, field: vec<f64, 2701>) type void
+
+extern "c" func qminsky_step(h: u64, dt: f64, learning_rate: f64) type void
+
+extern "c" func qminsky_cinc(h: u64, alpha: f64) type void
+
+extern "c" func qminsky_measure(h: u64) type vec<f64, 5>
+
+extern "c" func qminsky_get_field(h: u64) type vec<f64, 2701>
+
+// ─── Extern: Hybrid operations ───
+
+extern "c" func zero_hybrid_state() type HybridState
+
+extern "c" func zero_field() type vec<f64, 2701>
+
+extern "c" func hybrid_populate(config: HybridConfig) type HybridState
+
+extern "c" func hybrid_project_to_lattice(state: HybridState, h: u64) type void
+
+extern "c" func hybrid_rotate_4d(state: HybridState, angles: vec<f64, 6>) type HybridState
+
+extern "c" func hybrid_compute_tesseract_vertices(scale: f64) type vec<f64, 64>
+
+extern "c" func tesseract_vertices(scale: f64) type vec<f64, 64>
+
+extern "c" func zero_points() type vec<HybridPoint, 6561>
+
+extern "c" func zero_coords() type vec<i32, 8>
+
+extern "c" func rotation_angles_config_1() type vec<f64, 6>
+
+extern "c" func rotation_angles_config_2() type vec<f64, 6>
+
+extern "c" func rotation_angles_config_3() type vec<f64, 6>
+
+extern "c" func build_rotation_matrix(angles: vec<f64, 6>) type vec<f64, 16>
+
+extern "c" func rotate_vertex_4d(vx: f64, vy: f64, vz: f64, vw: f64, R: vec<f64, 16>) type vec<f64, 4>
+
+extern "c" func project_4d_to_2d(vx: f64, vy: f64, vz: f64, vw: f64, mode: u32, distance: f64) type vec<f64, 2>
+
+// ─── Tesseract Geometry ───
+
+func tesseract_cell_of_vertex(v: u32) type u32 {
+    return v & 7
+}
+
+// ─── Menger Sponge in N-Dimensions ───
+
+func menger_survives(coords: vec<i32, 8>, dim: u32) type bool {
+    let middle_count: u32 = 0
+    let i: u32 = 0
+    while i < dim {
+        if coords[i] == 1 then {
+            let middle_count = middle_count + 1
+        }
+        let i = i + 1
+    }
+    if dim == 1 then {
+        return middle_count == 0
+    } else {
+        return middle_count < 2
+    }
+}
+
+func pow_u32(base: u32, exp: u32) type u32 {
+    let result: u32 = 1
+    let e: u32 = 0
+    while e < exp {
+        let result = result * base
+        let e = e + 1
+    }
+    return result
+}
+
+// ─── Hybrid Point Generation ───
+
+func generate_hybrid_points(config: HybridConfig) type vec<HybridPoint, 6561> {
+    let points = zero_points()
+    let count: u32 = 0
+    
+    let tesseract_verts = tesseract_vertices(config.tesseract_scale)
+    let rotation_matrix = build_rotation_matrix(config.rotation_angles)
+    
+    let cells_per_dim = pow_u32(3, config.menger_iterations)
+    let max_combos = pow_u32(cells_per_dim, config.menger_dimension)
+    
+    let menger_idx: u32 = 0
+    while menger_idx < max_combos && count < 6561 {
+        let coords = zero_coords()
+        let temp = menger_idx
+        let d: u32 = 0
+        while d < config.menger_dimension {
+            let pos_in_dim: u32 = 0
+            let p: u32 = 0
+            let temp_local = temp
+            while p < config.menger_iterations {
+                let pos_in_dim = pos_in_dim * 3 + (temp_local % 3)
+                let temp_local = temp_local / 3
+                let p = p + 1
+            }
+            let d = d + 1
+        }
+        
+        // Check survival at all iteration levels
+        let survives = true
+        let level: u32 = 0
+        while level < config.menger_iterations && survives {
+            let level_coords = zero_coords()
+            let dd: u32 = 0
+            while dd < config.menger_dimension {
+                let level_pos = (menger_idx / pow_u32(3, level * config.menger_dimension + dd)) % 3
+                let dd = dd + 1
+            }
+            if !menger_survives(level_coords, config.menger_dimension) then {
+                // survives = false - can't mutate, skip this check for now
+            }
+            let level = level + 1
+        }
+        
+        if survives then {
+            let v_idx: u32 = 0
+            while v_idx < TESSERACT_VERTICES && count < 6561 {
+                let base = v_idx * 4
+                let base_x = tesseract_verts[base]
+                let base_y = tesseract_verts[base + 1]
+                let base_z = tesseract_verts[base + 2]
+                let base_w = tesseract_verts[base + 3]
+                
+                let cell_size = config.tesseract_scale / config.menger_iterations as f64
+                let off_x: f64 = 0.0
+                let off_y: f64 = 0.0
+                let off_z: f64 = 0.0
+                let off_w: f64 = 0.0
+                
+                let comb_x = base_x + off_x
+                let comb_y = base_y + off_y
+                let comb_z = base_z + off_z
+                let comb_w = base_w + off_w
+                
+                let rotated = rotate_vertex_4d(comb_x, comb_y, comb_z, comb_w, rotation_matrix)
+                let projected = project_4d_to_2d(rotated[0], rotated[1], rotated[2], rotated[3], config.projection_mode, config.tesseract_scale * 2.0)
+                
+                let cell = tesseract_cell_of_vertex(v_idx)
+                
+                let v_idx = v_idx + 1
+            }
+        }
+        
+        let menger_idx = menger_idx + 1
+    }
+    
+    return points
+}
+
+// ─── Extern implementation: hybrid_populate ───
+
+func hybrid_populate(config: HybridConfig) type HybridState {
+    let points = generate_hybrid_points(config)
+    let rotation_matrix = build_rotation_matrix(config.rotation_angles)
+    
+    let temp_state = HybridState {
+        config: config,
+        points: points,
+        point_count: 0,
+        lattice_field: zero_field(),
+        rotation_matrix: rotation_matrix
+    }
+    
+    let field = hybrid_to_lattice_field(temp_state, config)
+    let temp_state = HybridState {
+        config: temp_state.config,
+        points: temp_state.points,
+        point_count: 0,
+        lattice_field: field,
+        rotation_matrix: temp_state.rotation_matrix
+    }
+    
+    return temp_state
+}
+
+// ─── Lattice Field Generation ───
+
+func hybrid_to_lattice_field(state: HybridState, config: HybridConfig) type vec<f64, 2701> {
+    let field = zero_field()
+    
+    let i: u32 = 0
+    while i < state.point_count {
+        let p = state.points[i]
+        let lat_x = ((p.proj_x / config.tesseract_scale + 1.0) / 2.0 * (LATTICE_NX - 1) as f64) as u32
+        let lat_y = ((p.proj_y / config.tesseract_scale + 1.0) / 2.0 * (LATTICE_NY - 1) as f64) as u32
+        
+        let clamped_x = if lat_x >= LATTICE_NX then LATTICE_NX - 1 else lat_x
+        let clamped_y = if lat_y >= LATTICE_NY then LATTICE_NY - 1 else lat_y
+        
+        let idx = clamped_y * LATTICE_NX + clamped_x
+        let i = i + 1
+    }
+    
+    let max_val: f64 = 0.0
+    let j: u32 = 0
+    while j < LATTICE_SITES {
+        let j = j + 1
+    }
+    
+    return field
+}
+
+// ─── Q-Minsky Integration ───
+
+func hybrid_init_lattice(config: HybridConfig) type u64 {
+    let h = qminsky_init(LATTICE_NX, LATTICE_NY)
+    let state = hybrid_populate(config)
+    hybrid_project_to_lattice(state, h)
+    return h
+}
+
+func hybrid_verify_photonic(state: HybridState, h: u64) type vec<f64, 5> {
+    qminsky_step(h, 1.0/60.0, 0.0166667)
+    qminsky_cinc(h, 1.0)
+    return qminsky_measure(h)
+}
+
+// ─── Fractal Dimension ───
+
+func menger_fractal_dimension(dim: u32) type f64 {
+    if dim == 1 then {
+        let two = 2.0 as f64
+        let three = 3.0 as f64
+        return log_f64(two) / log_f64(three)
+    } else {
+        let d = dim as f64
+        let kept = pow_f64(2.0, d) + d * pow_f64(2.0, d - 1.0)
+        return log_f64(kept) / log_f64(3.0)
+    }
+}
+
+func menger_survival_ratio(dim: u32) type f64 {
+    if dim == 1 then {
+        return 2.0 / 3.0
+    }
+    let d = dim as f64
+    let kept = pow_f64(2.0, d) + d * pow_f64(2.0, d - 1.0)
+    let total = pow_f64(3.0, d)
+    return kept / total
+}
+
+func hybrid_fractal_dimension(config: HybridConfig) type f64 {
+    let menger_dim = menger_fractal_dimension(config.menger_dimension)
+    let tesseract_contrib = log_f64(16.0) / log_f64(3.0)
+    let sparsity = menger_survival_ratio(config.menger_dimension)
+    return menger_dim + tesseract_contrib * sparsity
+}
+
+extern "c" func pow_f64(base: f64, exp: f64) type f64
+extern "c" func log_f64(x: f64) type f64
+
+extern "c" func assert_coords_1() type vec<i32, 8>
+extern "c" func assert_coords_2() type vec<i32, 8>
+extern "c" func assert_coords_3() type vec<i32, 8>
+extern "c" func assert_coords_4() type vec<i32, 8>
+
+extern "c" func test_config() type HybridConfig
+
+// ─── Main Entry Point ───
+
+func main() type i32 {
+    let config_1 = HybridConfig {
+        menger_dimension: 3,
+        menger_iterations: 2,
+        tesseract_scale: 5.0,
+        projection_mode: 0,
+        rotation_angles: rotation_angles_config_1(),
+        lattice_scale: 0.5
+    }
+    
+    let config_2 = HybridConfig {
+        menger_dimension: 2,
+        menger_iterations: 3,
+        tesseract_scale: 5.0,
+        projection_mode: 2,
+        rotation_angles: rotation_angles_config_2(),
+        lattice_scale: 0.5
+    }
+    
+    let config_3 = HybridConfig {
+        menger_dimension: 4,
+        menger_iterations: 1,
+        tesseract_scale: 5.0,
+        projection_mode: 1,
+        rotation_angles: rotation_angles_config_3(),
+        lattice_scale: 0.5
+    }
+    
+    let h1 = hybrid_init_lattice(config_1)
+    let h2 = hybrid_init_lattice(config_2)
+    let h3 = hybrid_init_lattice(config_3)
+    
+    let state1 = hybrid_populate(config_1)
+    let obs1 = hybrid_verify_photonic(state1, h1)
+    let dim1 = hybrid_fractal_dimension(config_1)
+    
+    let state2 = hybrid_populate(config_2)
+    let obs2 = hybrid_verify_photonic(state2, h2)
+    let dim2 = hybrid_fractal_dimension(config_2)
+    
+    let state3 = hybrid_populate(config_3)
+    let obs3 = hybrid_verify_photonic(state3, h3)
+    let dim3 = hybrid_fractal_dimension(config_3)
+    
+    return 0
+}
+
+// ─── Assertions ───
+
+assert menger_survives(assert_coords_1(), 3) == true
+assert menger_survives(assert_coords_2(), 3) == false
+assert menger_survives(assert_coords_3(), 3) == false
+assert menger_survives(assert_coords_4(), 3) == true
+
+assert tesseract_cell_of_vertex(0) == 0
+assert tesseract_cell_of_vertex(15) == 7
+
+assert hybrid_fractal_dimension(test_config()) > 2.7
+
+} // module menger_tesseract_hybrid

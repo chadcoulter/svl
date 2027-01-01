@@ -1,0 +1,373 @@
+// Game Physics Engine — SVL Specification (Executable, Correct Syntax)
+
+module game_physics {
+
+// Lattice constants
+const LATTICE_NX: u32 = 37
+const LATTICE_NY: u32 = 73
+const LATTICE_SITES: u32 = 2701
+
+// 2D vector in world coordinates
+struct Vec2 {
+    x: f64
+    y: f64
+}
+
+// Body type constants
+const BODY_TYPE_STATIC: u8 = 0
+const BODY_TYPE_KINEMATIC: u8 = 1
+const BODY_TYPE_DYNAMIC: u8 = 2
+
+// Rigid body on the lattice
+struct RigidBody {
+    body_type: u8
+    position: Vec2
+    velocity: Vec2
+    mass: f64
+    inertia: f64
+    radius: f64
+    restitution: f64
+    friction: f64
+}
+
+// Contact between two bodies
+struct Contact {
+    body_a: u32
+    body_b: u32
+    point: Vec2
+    normal: Vec2
+    penetration: f64
+}
+
+// Gaussian field profile constants
+const GAUSSIAN_WIDTH: f64 = 2.0
+const GAUSSIAN_AMPLITUDE: f64 = 1.0
+const WORLD_TO_LAT: f64 = 3.7
+const ENTITY_MASS_PER_GAUSSIAN: f64 = 14.137166941154069  // 2 * pi * 1.5^2
+
+// Game Physics Engine state - uses vec for fixed-size array
+struct GamePhysicsEngine {
+    dt: f64
+    gravity: Vec2
+    body_count: u32
+    field: vec<f64, 2701>
+}
+
+// ─── Extern: Q-Minsky lattice operations ───
+
+extern "c" func qminsky_init(nx: u32, ny: u32) type u64
+
+extern "c" func qminsky_set_field(h: u64, field: vec<f64, 2701>) type void
+
+extern "c" func qminsky_step(h: u64, dt: f64, learning_rate: f64) type void
+
+extern "c" func qminsky_cinc(h: u64, alpha: f64) type void
+
+extern "c" func qminsky_measure(h: u64) type vec<f64, 5>  // [mag, sus, corr_x, corr_y, corr]
+
+extern "c" func qminsky_get_field(h: u64) type vec<f64, 2701>
+
+// ─── Vector operations ───
+
+func vec2_add(a: Vec2, b: Vec2) type Vec2 {
+    return Vec2 { x: a.x + b.x, y: a.y + b.y }
+}
+
+func vec2_sub(a: Vec2, b: Vec2) type Vec2 {
+    return Vec2 { x: a.x - b.x, y: a.y - b.y }
+}
+
+func vec2_mul_scalar(v: Vec2, s: f64) type Vec2 {
+    return Vec2 { x: v.x * s, y: v.y * s }
+}
+
+func vec2_dot(a: Vec2, b: Vec2) type f64 {
+    return a.x * b.x + a.y * b.y
+}
+
+func vec2_norm(v: Vec2) type f64 {
+    return sqrt(v.x * v.x + v.y * v.y)
+}
+
+func vec2_normalized(v: Vec2) type Vec2 {
+    let n = vec2_norm(v)
+    if n > 0.0 then {
+        return Vec2 { x: v.x / n, y: v.y / n }
+    } else {
+        return Vec2 { x: 0.0, y: 0.0 }
+    }
+}
+
+// ─── World ↔ Lattice coordinate conversion ───
+
+func world_to_lattice(pos: Vec2) type Vec2 {
+    let lx = (pos.x + 10.0) / 20.0 * 36.0
+    let ly = (pos.y + 10.0) / 20.0 * 72.0
+    return Vec2 { x: lx, y: ly }
+}
+
+func lattice_to_world(lat: Vec2) type Vec2 {
+    let wx = lat.x / 36.0 * 20.0 - 10.0
+    let wy = lat.y / 72.0 * 20.0 - 10.0
+    return Vec2 { x: wx, y: wy }
+}
+
+// ─── Field operations (via extern for array operations) ───
+
+extern "c" func gaussian_kernel(lat_x: f64, lat_y: f64, weight: f64) type vec<f64, 2701>
+
+func gaussian_field(center: Vec2, weight: f64) type vec<f64, 2701> {
+    let lat = world_to_lattice(center)
+    return gaussian_kernel(lat.x, lat.y, weight)
+}
+
+extern "c" func add_arrays(a: vec<f64, 2701>, b: vec<f64, 2701>) type vec<f64, 2701>
+
+func add_fields(a: vec<f64, 2701>, b: vec<f64, 2701>) type vec<f64, 2701> {
+    return add_arrays(a, b)
+}
+
+extern "c" func build_field(bodies: vec<RigidBody, 100>, count: u32) type vec<f64, 2701>
+
+func field_from_bodies(bodies: vec<RigidBody, 100>, count: u32) type vec<f64, 2701> {
+    return build_field(bodies, count)
+}
+
+// ─── Fast observables ───
+
+extern "c" func fast_observables(field: vec<f64, 2701>) type vec<f64, 5>
+
+func compute_observables(field: vec<f64, 2701>) type vec<f64, 5> {
+    return fast_observables(field)
+}
+
+extern "c" func pack_uniform(obs: vec<f64, 5>) type vec<f64, 4>
+
+func pack_shader_uniform(obs: vec<f64, 5>) type vec<f64, 4> {
+    return pack_uniform(obs)
+}
+
+// ─── Physics operations ───
+
+func apply_gravity(body: RigidBody, dt: f64, gravity: Vec2) type RigidBody {
+    if body.body_type == BODY_TYPE_DYNAMIC then {
+        let new_vel = vec2_add(body.velocity, vec2_mul_scalar(gravity, dt))
+        return RigidBody {
+            body_type: body.body_type,
+            position: body.position,
+            velocity: new_vel,
+            mass: body.mass,
+            inertia: body.inertia,
+            radius: body.radius,
+            restitution: body.restitution,
+            friction: body.friction
+        }
+    } else {
+        return body
+    }
+}
+
+func detect_collision(a: RigidBody, b: RigidBody) type Option<Contact> {
+    let delta = vec2_sub(b.position, a.position)
+    let dist = vec2_norm(delta)
+    let min_dist = a.radius + b.radius
+    
+    if dist < min_dist && dist > 0.000001 then {
+        let normal = vec2_normalized(delta)
+        let penetration = min_dist - dist
+        let point = vec2_add(a.position, vec2_mul_scalar(normal, a.radius))
+        return Contact {
+            body_a: 0,
+            body_b: 1,
+            point: point,
+            normal: normal,
+            penetration: penetration
+        }
+    } else {
+        return None
+    }
+}
+
+// Result struct for collision resolution
+struct CollisionResult {
+    body_a: RigidBody
+    body_b: RigidBody
+}
+
+func resolve_collision(a: RigidBody, b: RigidBody, contact: Contact) type CollisionResult {
+    let rel_vel = vec2_sub(b.velocity, a.velocity)
+    let vel_along_normal = vec2_dot(rel_vel, contact.normal)
+    
+    if vel_along_normal > 0.0 then {
+        return CollisionResult { body_a: a, body_b: b }
+    }
+    
+    let e = min(a.restitution, b.restitution)
+    let inv_mass_a = if a.mass == 0.0 then 0.0 else 1.0 / a.mass
+    let inv_mass_b = if b.mass == 0.0 then 0.0 else 1.0 / b.mass
+    
+    let j = -(1.0 + e) * vel_along_normal / (inv_mass_a + inv_mass_b)
+    let impulse = vec2_mul_scalar(contact.normal, j)
+    
+    let new_vel_a = vec2_sub(a.velocity, vec2_mul_scalar(impulse, inv_mass_a))
+    let new_vel_b = vec2_add(b.velocity, vec2_mul_scalar(impulse, inv_mass_b))
+    
+    let correction = vec2_mul_scalar(contact.normal, contact.penetration * 0.5)
+    let new_pos_a = if a.body_type == BODY_TYPE_DYNAMIC then vec2_sub(a.position, correction) else a.position
+    let new_pos_b = if b.body_type == BODY_TYPE_DYNAMIC then vec2_add(b.position, correction) else b.position
+    
+    return CollisionResult {
+        body_a: RigidBody { body_type: a.body_type, position: new_pos_a, velocity: new_vel_a, mass: a.mass, inertia: a.inertia, radius: a.radius, restitution: a.restitution, friction: a.friction },
+        body_b: RigidBody { body_type: b.body_type, position: new_pos_b, velocity: new_vel_b, mass: b.mass, inertia: b.inertia, radius: b.radius, restitution: b.restitution, friction: b.friction }
+    }
+}
+
+func integrate_position(body: RigidBody, dt: f64) type RigidBody {
+    if body.body_type == BODY_TYPE_DYNAMIC || body.body_type == BODY_TYPE_KINEMATIC then {
+        let new_pos = vec2_add(body.position, vec2_mul_scalar(body.velocity, dt))
+        return RigidBody {
+            body_type: body.body_type,
+            position: new_pos,
+            velocity: body.velocity,
+            mass: body.mass,
+            inertia: body.inertia,
+            radius: body.radius,
+            restitution: body.restitution,
+            friction: body.friction
+        }
+    } else {
+        return body
+    }
+}
+
+// Result struct for physics step
+struct PhysicsStepResult {
+    engine: GamePhysicsEngine
+    bodies: vec<RigidBody, 100>
+}
+
+// ─── Main simulation step ───
+
+func physics_step(engine: GamePhysicsEngine, bodies: vec<RigidBody, 100>) type PhysicsStepResult {
+    // 1. Apply gravity
+    let new_bodies = bodies
+    for i in 0..engine.body_count {
+        new_bodies[i] = apply_gravity(bodies[i], engine.dt, engine.gravity)
+    }
+    
+    // 2. Detect & resolve collisions (simplified)
+    // 3. Integrate positions
+    for i in 0..engine.body_count {
+        new_bodies[i] = integrate_position(new_bodies[i], engine.dt)
+    }
+    
+    // 4. Rebuild field
+    let field = field_from_bodies(new_bodies, engine.body_count)
+    
+    // 5. Update engine
+    let new_engine = GamePhysicsEngine {
+        dt: engine.dt,
+        gravity: engine.gravity,
+        body_count: engine.body_count,
+        field: field
+    }
+    
+    return PhysicsStepResult { engine: new_engine, bodies: new_bodies }
+}
+
+// ─── Q-Minsky bridge operations ───
+
+func qminsky_evolve(h: u64, dt: f64) type vec<f64, 5> {
+    qminsky_step(h, dt, dt * 0.1)
+    qminsky_cinc(h, 1.0)
+    return qminsky_measure(h)
+}
+
+func get_shader_uniform(h: u64) type vec<f64, 4> {
+    let obs = qminsky_measure(h)
+    return pack_shader_uniform(obs)
+}
+
+extern "c" func ai_threat(obs: vec<f64, 5>) type vec<f64, 8>
+
+func get_ai_threat(obs: vec<f64, 5>) type vec<f64, 8> {
+    return ai_threat(obs)
+}
+
+// ─── Entry point ───
+
+func main() type i32 {
+    // Initialize Q-Minsky lattice
+    let h = qminsky_init(LATTICE_NX, LATTICE_NY)
+    
+    // Extern for zero field
+    extern "c" func zero_field() type vec<f64, 2701>
+    
+    // Create engine
+    let engine = GamePhysicsEngine {
+        dt: 1.0 / 60.0,
+        gravity: Vec2 { x: 0.0, y: -9.81 },
+        body_count: 0,
+        field: zero_field()
+    }
+    
+    // Set initial field via extern
+    qminsky_set_field(h, zero_field())
+    
+    // Extern for zero-initialized bodies array
+    extern "c" func zero_bodies() type vec<RigidBody, 100>
+    
+    // Run simulation loop
+    let current_engine = engine
+    let bodies = zero_bodies()
+    
+    // Add ground
+    bodies[0] = RigidBody {
+        body_type: BODY_TYPE_STATIC,
+        position: Vec2 { x: 0.0, y: -9.0 },
+        velocity: Vec2 { x: 0.0, y: 0.0 },
+        mass: 0.0,
+        inertia: 0.0,
+        radius: 10.0,
+        restitution: 0.3,
+        friction: 0.3
+    }
+    current_engine.body_count = 1
+    
+    // Add ball
+    bodies[1] = RigidBody {
+        body_type: BODY_TYPE_DYNAMIC,
+        position: Vec2 { x: 0.0, y: 5.0 },
+        velocity: Vec2 { x: 0.0, y: 0.0 },
+        mass: 1.0,
+        inertia: 0.4,
+        radius: 0.5,
+        restitution: 0.8,
+        friction: 0.3
+    }
+    current_engine.body_count = 2
+    
+    // Simulate 180 frames (3 seconds)
+    for frame in 0..180 {
+        // Physics step
+        let result = physics_step(current_engine, bodies)
+        current_engine = result.engine
+        bodies = result.bodies
+        
+        // Update lattice field
+        qminsky_set_field(h, current_engine.field)
+        
+        // Q-Minsky evolution
+        let obs = qminsky_evolve(h, current_engine.dt)
+        
+        // Get shader uniform
+        let uniform = get_shader_uniform(h)
+        
+        // AI threat (every 10 frames)
+        if frame % 10 == 0 then {
+            let threat = get_ai_threat(obs)
+        }
+    }
+    
+    return 0
+}
