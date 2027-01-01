@@ -1,0 +1,149 @@
+// ============================================================================
+// Minimal Attention Language Model in SVL
+// ============================================================================
+// Demonstrates all ML primitives working together:
+//   - Tensor library (create, get, set, matmul)
+//   - Quantized dequant (q4_0, q5_1, q8_0)
+//   - Attention: softmax(QK^T/sqrt(d))V
+//   - KV cache (create, store, load)
+//   - Sampling: top-k, top-p, temperature
+//   - Math: sin, cos, exp, log, sqrt
+//   - PRNG: srand, rand
+//   - File I/O: fopen, fread, fclose
+//   - String ops: substr, concat, char_at, len
+// ============================================================================
+
+module tiny_llm {
+
+  // ----------------------------------------------------------------
+  // Helper: create a tensor and fill it with a simple pattern
+  // ----------------------------------------------------------------
+  func make_weight(rows: int, cols: int, scale: int) type int {
+    let w: int = tensor_create(2, rows, cols, 1, 1);
+    let i: int = 0;
+    let j: int = 0;
+    let val: int = 0;
+    while i < rows {
+      j = 0;
+      while j < cols {
+        val = ((i * cols + j) * scale % 100) - 50;
+        tensor_set(w, i, j, 0, 0, val);
+        j += 1;
+      }
+      i += 1;
+    }
+    return w;
+  }
+
+  // ----------------------------------------------------------------
+  // Single-head self-attention with KV cache
+  // ----------------------------------------------------------------
+  func attention_with_cache(Q: int, K: int, V: int, d_k: int, 
+                           cache: int, layer: int, pos: int) type int {
+    // Store K and V in cache
+    kvcache_store(cache, layer, pos, K);
+    kvcache_store(cache, layer, pos + 100, V);  // offset V by 100
+
+    // Compute attention: softmax(QK^T/sqrt(d))V
+    let out: int = attention(Q, K, V, d_k);
+    return out;
+  }
+
+  // ----------------------------------------------------------------
+  // Forward pass through the tiny model
+  // input_ids: 1xd_model tensor
+  // Returns: logits tensor (1 x vocab_size)
+  // ----------------------------------------------------------------
+  func forward(input_ids: int, vocab_size: int, d_model: int) type int {
+    let seq_len: int = 4;
+    let num_layers: int = 2;
+
+    // Create Q, K, V projection matrices (d_model x d_model)
+    let W_q: int = make_weight(d_model, d_model, 3);
+    let W_k: int = make_weight(d_model, d_model, 5);
+    let W_v: int = make_weight(d_model, d_model, 7);
+    let W_o: int = make_weight(d_model, d_model, 11);
+
+    // Output projection (d_model x vocab_size)
+    let W_out: int = make_weight(d_model, vocab_size, 13);
+
+    // Create KV cache
+    let cache: int = kvcache_create(seq_len, d_model);
+
+    // Single position forward pass
+    let pos: int = 0;
+    let layer: int = 0;
+
+    // Q = x @ W_q  (x is 1xd_model, W_q is dxd -> output 1xd)
+    let Q: int = tensor_matmul(input_ids, W_q);
+    let K: int = tensor_matmul(input_ids, W_k);
+    let V: int = tensor_matmul(input_ids, W_v);
+
+    // Attention
+    let attn_out: int = attention_with_cache(Q, K, V, d_model, cache, layer, pos);
+
+    // Output projection
+    let logits: int = tensor_matmul(attn_out, W_out);
+
+    return logits;
+  }
+
+  // ----------------------------------------------------------------
+  // Sample next token from logits using top-k sampling
+  // ----------------------------------------------------------------
+  func sample_next(logits: int, k: int) type int {
+    let idx: int = sample_topk(logits, k);
+    return idx;
+  }
+
+  // ----------------------------------------------------------------
+  // Main: run forward pass and sample
+  // ----------------------------------------------------------------
+  func main() type int {
+    print("=== Tiny Attention Language Model (SVL) ===\n");
+
+    // Input: single position, d_model=4, stored as 1x4 matrix (ndim=2)
+    let vocab_size: int = 4;
+    let d_model: int = 4;
+    let input_ids: int = tensor_create(2, 1, 4, 1, 1);
+    tensor_set(input_ids, 0, 0, 0, 0, 1);  // x[0]=1
+    tensor_set(input_ids, 0, 1, 0, 0, 2);  // x[1]=2
+    tensor_set(input_ids, 0, 2, 0, 0, 3);  // x[2]=3
+    tensor_set(input_ids, 0, 3, 0, 0, 0);  // x[3]=0 (padding)
+
+    // Forward pass
+    let logits: int = forward(input_ids, vocab_size, d_model);
+
+    // Print logits
+    print("Logits: ");
+    let i: int = 0;
+    while i < vocab_size {
+      print_int(tensor_get(logits, 0, i, 0, 0));
+      print(" ");
+      i += 1;
+    }
+    print("\n");
+
+    // Sample next token
+    srand(42);
+    let next_tok: int = sample_next(logits, 2);
+    print("Sampled next token (top-k=2): ");
+    print_int(next_tok);
+    print("\n");
+
+    // Try temperature sampling
+    let next_tok_t: int = sample_temp(logits, 100);
+    print("Sampled next token (temp=1.0): ");
+    print_int(next_tok_t);
+    print("\n");
+
+    // Try top-p sampling
+    let next_tok_p: int = sample_topp(logits, 50);
+    print("Sampled next token (top-p=0.5): ");
+    print_int(next_tok_p);
+    print("\n");
+
+    print("=== Model forward pass complete ===\n");
+    return 0;
+  }
+}

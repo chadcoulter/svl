@@ -76,6 +76,75 @@ def run_wat(wat: str, foreign: Optional[Sequence[bytes]] = None):
     linker.define_func("env", "malloc", wasmtime.FuncType([i32], [i32]), lambda n: 1 << 20)
     linker.define_func("env", "iterator_next", wasmtime.FuncType([i32], [i32]), lambda h: 0)
     linker.define_func("env", "await", wasmtime.FuncType([i32], [i32]), lambda x: x)
+    # --- File I/O host imports ---
+    files = {}
+    next_fd = [3]
+
+    def read_mem_ptr(ptr, n):
+        if "m" not in memory or ptr < 0 or n < 0:
+            return b""
+        return bytes(memory["m"].read(store, ptr, ptr + n))
+
+    def write_mem_ptr(ptr, data):
+        if "m" not in memory or ptr < 0:
+            return
+        memory["m"].write(store, ptr, data)
+
+    def host_fopen(ptr_path, len_path, ptr_mode, len_mode):
+        path = bytes(read_mem_ptr(ptr_path, len_path)).decode("utf-8", "replace")
+        mode = bytes(read_mem_ptr(ptr_mode, len_mode)).decode("utf-8", "replace")
+        try:
+            f = open(path, mode)
+        except (OSError, IOError):
+            return -1
+        fd = next_fd[0]
+        next_fd[0] += 1
+        files[fd] = f
+        return fd
+    linker.define_func("env", "fopen",
+                       wasmtime.FuncType([i32, i32, i32, i32], [i32]), host_fopen)
+    def host_fread(fd, buf, count):
+        f = files.get(fd)
+        if f is None:
+            return -1
+        data = f.read(count)
+        write_mem_ptr(buf, data)
+        return len(data)
+    linker.define_func("env", "fread",
+                       wasmtime.FuncType([i32, i32, i32], [i32]), host_fread)
+    def host_fwrite(fd, buf, count):
+        f = files.get(fd)
+        if f is None:
+            return -1
+        data = read_mem_ptr(buf, count)
+        f.write(data)
+        return count
+    linker.define_func("env", "fwrite",
+                       wasmtime.FuncType([i32, i32, i32], [i32]), host_fwrite)
+    def host_fclose(fd):
+        f = files.pop(fd, None)
+        if f is None:
+            return -1
+        f.close()
+        return 0
+    linker.define_func("env", "fclose",
+                       wasmtime.FuncType([i32], [i32]), host_fclose)
+    def host_fgetc(fd):
+        f = files.get(fd)
+        if f is None:
+            return -1
+        ch = f.read(1)
+        return ord(ch) if ch else -1
+    linker.define_func("env", "fgetc",
+                       wasmtime.FuncType([i32], [i32]), host_fgetc)
+    def host_fputc(fd, val):
+        f = files.get(fd)
+        if f is None:
+            return -1
+        f.write(bytes([val & 0xFF]))
+        return 0
+    linker.define_func("env", "fputc",
+                       wasmtime.FuncType([i32, i32], [i32]), host_fputc)
 
     from svl.foreign_link import define_foreign, load_foreign_module
     # Always planned, even with no foreign modules: a program that declares an

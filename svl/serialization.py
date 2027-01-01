@@ -182,6 +182,7 @@ class ASTBinarySerializer:
         # ("Unknown node type: Version").  Added 2026-11-12.
         'Version': 0x2D,
         'VersionConstraint': 0x2E,
+        'CastExpr': 0x2F,
     }
 
     TAG_TO_NODE = {v: k for k, v in NODE_TAGS.items()}

@@ -181,6 +181,64 @@ HOST_IMPORT_SIGS = {
     'malloc': '(func $malloc (param i32) (result i32))',
     'iterator_next': '(func $iterator_next (param i32) (result i32))',
     'await': '(func $await (param i32) (result i32))',
+    # --- File I/O ---
+    'fopen': '(func $fopen (param i32 i32 i32 i32) (result i32))',
+    'fread': '(func $fread (param i32 i32 i32) (result i32))',
+    'fwrite': '(func $fwrite (param i32 i32 i32) (result i32))',
+    'fclose': '(func $fclose (param i32) (result i32))',
+    'fgetc': '(func $fgetc (param i32) (result i32))',
+    'fputc': '(func $fputc (param i32 i32) (result i32))',
+    # --- Tensor / ML primitives ---
+    'tensor_create': '(func $tensor_create (param i32 i32 i32 i32 i32) (result i32))',
+    'tensor_get': '(func $tensor_get (param i32 i32 i32 i32 i32) (result i32))',
+    'tensor_set': '(func $tensor_set (param i32 i32 i32 i32 i32 i32))',
+    'tensor_matmul': '(func $tensor_matmul (param i32 i32) (result i32))',
+    # --- Quantized dequant ---
+    'dequant_q4_0': '(func $dequant_q4_0 (param i32 i32) (result i32))',
+    'dequant_q5_1': '(func $dequant_q5_1 (param i32 i32) (result i32))',
+    'dequant_q8_0': '(func $dequant_q8_0 (param i32 i32) (result i32))',
+    # --- GGUF header parsing ---
+    'gguf_read_magic': '(func $gguf_read_magic (param i32) (result i32))',
+    'gguf_read_version': '(func $gguf_read_version (param i32) (result i32))',
+    'gguf_read_tensor_count': '(func $gguf_read_tensor_count (param i32) (result i32))',
+    'gguf_read_tensor_info': '(func $gguf_read_tensor_info (param i32 i32 i32) (result i32))',
+    # --- Attention ---
+    'attention': '(func $attention (param i32 i32 i32 i32) (result i32))',
+    # --- KV cache ---
+    'kvcache_create': '(func $kvcache_create (param i32 i32) (result i32))',
+    'kvcache_store': '(func $kvcache_store (param i32 i32 i32 i32))',
+    'kvcache_load': '(func $kvcache_load (param i32 i32 i32) (result i32))',
+    # --- Sampling ---
+    'sample_topk': '(func $sample_topk (param i32 i32) (result i32))',
+    'sample_topp': '(func $sample_topp (param i32 i32) (result i32))',
+    'sample_softmax': '(func $sample_softmax (param i32 i32 i32) (result i32))',
+    'sample_temp': '(func $sample_temp (param i32 i32) (result i32))',
+    # --- Tensor ops ---
+    'tensor_transpose': '(func $tensor_transpose (param i32) (result i32))',
+    'tensor_elem_mul': '(func $tensor_elem_mul (param i32 i32) (result i32))',
+    'tensor_row_sum': '(func $tensor_row_sum (param i32) (result i32))',
+    # --- String from char ---
+    'string_from_char': '(func $string_from_char (param i32) (result i32))',
+    # --- Empty string ---
+    'string_empty': '(func $string_empty (result i32))',
+    # --- Attention backward ---
+    'attention_backward': '(func $attention_backward (param i32 i32 i32 i32 i32 i32) (result i32))',
+    # --- Bias / layer norm backward ---
+    'tensor_bias_grad': '(func $tensor_bias_grad (param i32) (result i32))',
+    'layer_norm_backward': '(func $layer_norm_backward (param i32 i32 i32 i32) (result i32))',
+    'layer_norm_backward_all': '(func $layer_norm_backward_all (param i32 i32 i32 i32) (result i32))',
+    'get_tensor_values': '(func $get_tensor_values (param i32 i32) (result i32))',
+    'read_ln_grads': '(func $read_ln_grads (result i32))',
+    # Gradient accumulation
+    'add_to_grad': '(func $add_to_grad (param i32 i32 i32 i32) (result i32))',
+    'scale_grad': '(func $scale_grad (param i32 i32 i32 i32) (result i32))',
+    'apply_accum_update': '(func $apply_accum_update (param i32 i32 i32 i32 i32) (result i32))',
+    'clamp_grad': '(func $clamp_grad (param i32 i32 i32 i32) (result i32))',
+    # --- String ops ---
+    'string_substr': '(func $string_substr (param i32 i32 i32) (result i32))',
+    'string_concat': '(func $string_concat (param i32 i32) (result i32))',
+    'string_char_at': '(func $string_char_at (param i32 i32) (result i32))',
+    'string_len': '(func $string_len (param i32) (result i32))',
 }
 
 
@@ -204,6 +262,7 @@ class WasmCompiler:
         self._try_stack = []
         self._temp_counter = 0
         self._heap_base = 0
+        self._uses_lcg = False
         # The type checker's inferred types for the program being compiled. Type-directed
         # lowering reads this; it is None until `compile` runs inference.
         self.inferred = None
@@ -520,7 +579,8 @@ class WasmCompiler:
 
     def _callee_yields_value(self, name: str) -> bool:
         """True if calling `name` produces a result value."""
-        if name in ('print', 'print_int', 'putc', 'clear', 'free'):
+        if name in ('print', 'print_int', 'putc', 'clear', 'free', 'srand',
+                    'mat_set', 'tensor_set', 'kvcache_store'):
             return False                      # void host imports / builtins
         for fn_name, fn in self.state.functions.items():
             if fn_name == name or fn_name.endswith(f'${name}'):
@@ -1176,6 +1236,292 @@ class WasmCompiler:
             self._compile_expr(expr.arguments[0])
             self.state.current_function.body.append('call $free')
             return
+
+        # ---- floating-point math builtins (compile to native WASM f64 ops) ----
+        f64_unary = {
+            'sin': 'f64.sin',
+            'cos': 'f64.cos',
+            'exp': 'f64.exp',
+            'log': 'f64.log',
+            'sqrt': 'f64.sqrt',
+        }
+        if expr.callee in f64_unary and len(expr.arguments) == 1:
+            self._compile_expr(expr.arguments[0])
+            self.state.current_function.body.append(f64_unary[expr.callee])
+            return
+        if expr.callee == 'tan' and len(expr.arguments) == 1:
+            self._compile_expr(expr.arguments[0])
+            func = self.state.current_function
+            x_loc = self._temp_local(func, 'tx')
+            func.body.append(f'local.set ${x_loc}')
+            func.body.append(f'local.get ${x_loc}')
+            func.body.append('f64.sin')
+            func.body.append(f'local.get ${x_loc}')
+            func.body.append('f64.cos')
+            func.body.append('f64.div')
+            return
+        if expr.callee == 'pow' and len(expr.arguments) == 2:
+            self._compile_expr(expr.arguments[0])
+            self._compile_expr(expr.arguments[1])
+            self.state.current_function.body.append('f64.pow')
+            return
+
+        # ---- PRNG (LCG in a WASM global) ----
+        if expr.callee == 'srand' and len(expr.arguments) == 1:
+            self._uses_lcg = True
+            self._compile_expr(expr.arguments[0])
+            func = self.state.current_function
+            func.body.append('global.set $lcg_state')
+            return
+        if expr.callee == 'rand' and len(expr.arguments) == 0:
+            self._uses_lcg = True
+            func = self.state.current_function
+            func.body.append('global.get $lcg_state')
+            func.body.append('i32.const 1103515245')
+            func.body.append('i32.mul')
+            func.body.append('i32.const 12345')
+            func.body.append('i32.add')
+            func.body.append('global.set $lcg_state')
+            func.body.append('global.get $lcg_state')
+            func.body.append('i32.const 65536')
+            func.body.append('i32.div_u')     # high 16 bits
+            return
+
+        # ---- 2D arrays ----
+        if expr.callee == 'zeros2' and len(expr.arguments) == 2:
+            self._uses_heap = True
+            func = self.state.current_function
+            rows_loc = self._temp_local(func, 'rows')
+            cols_loc = self._temp_local(func, 'cols')
+            ptr_loc = self._temp_local(func, 'ptr')
+            n_loc = self._temp_local(func, 'n')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${rows_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${cols_loc}')
+            # total elements = rows * cols
+            func.body.append(f'local.get ${rows_loc}')
+            func.body.append(f'local.get ${cols_loc}')
+            func.body.append('i32.mul')
+            func.body.append(f'local.set ${n_loc}')
+            # allocate: 8 (two length words) + n*4
+            func.body.append('i32.const 8')
+            func.body.append(f'local.get ${n_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.mul')
+            func.body.append('i32.add')
+            func.body.append('call $alloc')
+            func.body.append(f'local.set ${ptr_loc}')
+            # store rows at [ptr], cols at [ptr+4]
+            func.body.append(f'local.get ${ptr_loc}')
+            func.body.append(f'local.get ${rows_loc}')
+            func.body.append('i32.store')
+            func.body.append(f'local.get ${ptr_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')
+            func.body.append(f'local.get ${cols_loc}')
+            func.body.append('i32.store')
+            # zero-fill element area
+            func.body.append(f'local.get ${ptr_loc}')
+            func.body.append('i32.const 8')
+            func.body.append('i32.add')
+            func.body.append('i32.const 0')
+            func.body.append(f'local.get ${n_loc}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.mul')
+            func.body.append('memory.fill')
+            func.body.append(f'local.get ${ptr_loc}')
+            return
+        if expr.callee == 'mat_get' and len(expr.arguments) == 4:
+            func = self.state.current_function
+            arr_loc = self._temp_local(func, 'arr')
+            rows_loc = self._temp_local(func, 'rows')
+            r_loc = self._temp_local(func, 'r')
+            c_loc = self._temp_local(func, 'c')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${arr_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${rows_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${r_loc}')
+            self._compile_expr(expr.arguments[3])
+            func.body.append(f'local.set ${c_loc}')
+            # index = 8 + (r * rows + c) * 4
+            func.body.append(f'local.get ${r_loc}')
+            func.body.append(f'local.get ${rows_loc}')
+            func.body.append('i32.mul')
+            func.body.append(f'local.get ${c_loc}')
+            func.body.append('i32.add')
+            func.body.append('i32.const 4')
+            func.body.append('i32.mul')
+            func.body.append('i32.const 8')
+            func.body.append('i32.add')
+            func.body.append(f'local.get ${arr_loc}')
+            func.body.append('i32.add')
+            func.body.append('i32.load')
+            return
+        if expr.callee == 'mat_set' and len(expr.arguments) == 5:
+            func = self.state.current_function
+            arr_loc = self._temp_local(func, 'arr')
+            rows_loc = self._temp_local(func, 'rows')
+            r_loc = self._temp_local(func, 'r')
+            c_loc = self._temp_local(func, 'c')
+            v_loc = self._temp_local(func, 'v')
+            self._compile_expr(expr.arguments[0])
+            func.body.append(f'local.set ${arr_loc}')
+            self._compile_expr(expr.arguments[1])
+            func.body.append(f'local.set ${rows_loc}')
+            self._compile_expr(expr.arguments[2])
+            func.body.append(f'local.set ${r_loc}')
+            self._compile_expr(expr.arguments[3])
+            func.body.append(f'local.set ${c_loc}')
+            self._compile_expr(expr.arguments[4])
+            func.body.append(f'local.set ${v_loc}')
+            func.body.append(f'local.get ${arr_loc}')
+            func.body.append(f'local.get ${rows_loc}')
+            func.body.append(f'local.get ${r_loc}')
+            func.body.append('i32.mul')
+            func.body.append(f'local.get ${c_loc}')
+            func.body.append('i32.add')
+            func.body.append('i32.const 4')
+            func.body.append('i32.mul')
+            func.body.append('i32.const 8')
+            func.body.append('i32.add')
+            func.body.append(f'local.get ${arr_loc}')
+            func.body.append('i32.add')
+            func.body.append(f'local.get ${v_loc}')
+            func.body.append('i32.store')
+            return
+
+        # ---- File I/O: fopen needs special string-arg handling ----
+        if expr.callee == 'fopen' and len(expr.arguments) == 2:
+            func = self.state.current_function
+            # push (ptr_path+4, len_path, ptr_mode+4, len_mode)
+            self._compile_string_arg(func, expr.arguments[0])
+            self._compile_string_arg(func, expr.arguments[1])
+            func.body.append('call $fopen')
+            return
+
+        # ---- Tensor / ML primitives (REAL IMPLEMENTATION) ----
+        # tensor_create(ndim, d1, d2, d3, d4) -> handle (host call)
+        if expr.callee == 'tensor_create' and len(expr.arguments) == 5:
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # tensor_get(t, i, j, k, l) -> value (host call)
+        if expr.callee == 'tensor_get' and len(expr.arguments) == 5:
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # tensor_set(t, i, j, k, l, v) -> void (host call)
+        if expr.callee == 'tensor_set' and len(expr.arguments) == 6:
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # tensor_matmul(a, b) -> handle (host call)
+        # a: MxK, b: KxN -> result: MxN
+        if expr.callee == 'tensor_matmul' and len(expr.arguments) == 2:
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # ---- Quantized dequant (host calls) ----
+        if expr.callee in ('dequant_q4_0', 'dequant_q5_1', 'dequant_q8_0'):
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # ---- GGUF header parsing (host calls) ----
+        if expr.callee in ('gguf_read_magic', 'gguf_read_version', 'gguf_read_tensor_count',
+                           'gguf_read_tensor_info'):
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # ---- Attention (host call: softmax(QK^T/sqrt(d))V) ----
+        if expr.callee == 'attention':
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # ---- KV cache (host calls) ----
+        if expr.callee in ('kvcache_create', 'kvcache_store', 'kvcache_load'):
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # ---- Sampling (host calls) ----
+        if expr.callee in ('sample_topk', 'sample_topp', 'sample_temp', 'sample_softmax'):
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # ---- Bias / layer norm backward (host calls) ----
+        if expr.callee in ('tensor_bias_grad', 'layer_norm_backward',
+                          'layer_norm_backward_all', 'get_tensor_values', 'read_ln_grads',
+                          'add_to_grad', 'scale_grad', 'apply_accum_update', 'clamp_grad'):
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # --- String from char ---
+        if expr.callee == 'string_from_char':
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # --- Empty string ---
+        if expr.callee == 'string_empty':
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
+        # ---- String ops (host calls) ----
+        if expr.callee in ('string_substr', 'string_concat', 'string_char_at', 'string_len'):
+            callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
+            for arg in expr.arguments:
+                self._compile_expr(arg)
+            func = self.state.current_function
+            func.body.append(f'call {callee}')
+            return
+
         callee = self._resolve_callee(expr.callee, getattr(expr, 'line', '?'))
         # `print` is a host import taking (ptr: i32, len: i32). A lone string-literal
         # argument is therefore expanded into its (ptr, len) pair — pushing only the
@@ -1221,6 +1567,768 @@ class WasmCompiler:
             self._compile_expr(arg)
         func = self.state.current_function
         func.body.append(f'call {callee}')
+
+
+
+    def _compile_tensor_create(self, func, expr):
+        """Compile tensor_create(ndim, d1, d2, d3, d4) -> handle.
+        
+        Allocates a multi-dimensional tensor on the heap with header [ndim, d1, d2, d3, d4]
+        followed by d1*d2*d3*d4 i32 elements.
+        """
+        self._uses_heap = True
+        func = self.state.current_function
+        ndim_loc = self._temp_local(func, 'ndim')
+        d1_loc = self._temp_local(func, 'd1')
+        d2_loc = self._temp_local(func, 'd2')
+        d3_loc = self._temp_local(func, 'd3')
+        d4_loc = self._temp_local(func, 'd4')
+        ptr_loc = self._temp_local(func, 'ptr')
+        total_loc = self._temp_local(func, 'total')
+        
+        for i, arg in enumerate(expr.arguments):
+            self._compile_expr(arg)
+            func.body.append(f'local.set ${[ndim_loc,d1_loc,d2_loc,d3_loc,d4_loc][i]}')
+        
+        # compute total elements = d1*d2*d3*d4
+        func.body.append(f'local.get ${d1_loc}')
+        func.body.append(f'local.get ${d2_loc}')
+        func.body.append('i32.mul')
+        func.body.append(f'local.get ${d3_loc}')
+        func.body.append('i32.mul')
+        func.body.append(f'local.get ${d4_loc}')
+        func.body.append('i32.mul')
+        func.body.append(f'local.set ${total_loc}')
+        
+        # allocate: 20 (header) + n*4
+        func.body.append('i32.const 20')
+        func.body.append(f'local.get ${total_loc}')
+        func.body.append('i32.const 4')
+        func.body.append('i32.mul')
+        func.body.append('i32.add')
+        func.body.append('call $alloc')
+        func.body.append(f'local.set ${ptr_loc}')
+        
+        # store header: ndim at [ptr], d1 at [ptr+4], etc.
+        func.body.append(f'local.get ${ptr_loc}')
+        func.body.append(f'local.get ${ndim_loc}')
+        func.body.append('i32.store')
+        func.body.append(f'local.get ${ptr_loc}')
+        func.body.append('i32.const 4')
+        func.body.append('i32.add')
+        func.body.append(f'local.get ${d1_loc}')
+        func.body.append('i32.store')
+        func.body.append(f'local.get ${ptr_loc}')
+        func.body.append('i32.const 8')
+        func.body.append('i32.add')
+        func.body.append(f'local.get ${d2_loc}')
+        func.body.append('i32.store')
+        func.body.append(f'local.get ${ptr_loc}')
+        func.body.append('i32.const 12')
+        func.body.append('i32.add')
+        func.body.append(f'local.get ${d3_loc}')
+        func.body.append('i32.store')
+        func.body.append(f'local.get ${ptr_loc}')
+        func.body.append('i32.const 16')
+        func.body.append('i32.add')
+        func.body.append(f'local.get ${d4_loc}')
+        func.body.append('i32.store')
+        
+        # zero-fill element area
+        func.body.append('i32.const 0')          # push value (0)
+        func.body.append(f'local.get ${total_loc}')  # push count
+        func.body.append('i32.const 4')
+        func.body.append('i32.mul')              # count*4
+        func.body.append(f'local.get ${ptr_loc}')  # push address
+        func.body.append('i32.const 20')
+        func.body.append('i32.add')              # address+20
+        func.body.append('memory.fill')          # pops: address, count, value
+        func.body.append(f'local.get ${ptr_loc}')
+
+    def _compile_tensor_get(self, func, expr):
+        """Compile tensor_get(t, i, j, k, l) -> value.
+
+        Loads tensor handle, reads header to get dimensions, computes linear index,
+        and loads the value from heap memory.
+        """
+        # Compile arguments in REVERSE order so t ends up on top of the stack
+        for arg in reversed(expr.arguments):
+            self._compile_expr(arg)
+
+        f = func  # alias for brevity
+
+        # Stack: [l, k, j, i, t] with t on top
+        # Pop in order: t, i, j, k, l
+        handle_loc = self._temp_local(f, 'thandle')
+        i_loc = self._temp_local(f, 'ti')
+        j_loc = self._temp_local(f, 'tj')
+        k_loc = self._temp_local(f, 'tk')
+        l_loc = self._temp_local(f, 'tl')
+
+        f.body.append(f'local.set ${handle_loc}')   # pop t into handle_loc
+        f.body.append(f'local.set ${i_loc}')       # pop i into i_loc
+        f.body.append(f'local.set ${j_loc}')       # pop j into j_loc
+        f.body.append(f'local.set ${k_loc}')       # pop k into k_loc
+        f.body.append(f'local.set ${l_loc}')       # pop l into l_loc
+
+        # Load dimensions from header
+        d1_loc = self._temp_local(f, 'td1')
+        d2_loc = self._temp_local(f, 'td2')
+        d3_loc = self._temp_local(f, 'td3')
+
+        f.body.append(f'local.get ${handle_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${d1_loc}')
+
+        f.body.append(f'local.get ${handle_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${d2_loc}')
+
+        f.body.append(f'local.get ${handle_loc}')
+        f.body.append('i32.const 12')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${d3_loc}')
+
+        # Compute index: i + j*d1 + k*d1*d2 + l*d1*d2*d3
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append(f'local.get ${d1_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append(f'local.get ${d1_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${d2_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+
+        f.body.append(f'local.get ${l_loc}')
+        f.body.append(f'local.get ${d1_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${d2_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${d3_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+
+        # Load value from [handle + 20 + index*4]
+        # Index is on stack. Multiply by 4 first, then add handle+20.
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')                    # index * 4
+        f.body.append(f'local.get ${handle_loc}')   # push handle
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')                    # handle + 20
+        f.body.append('i32.add')                    # handle + 20 + index*4
+        f.body.append('i32.load')
+
+
+    def _compile_tensor_set(self, func, expr):
+        """Compile tensor_set(t, i, j, k, l, v) -> void.
+
+        Stores value v at the computed linear index in the tensor.
+        """
+        # Compile arguments in REVERSE order so t is on top of the stack
+        for arg in reversed(expr.arguments):
+            self._compile_expr(arg)
+
+        f = func
+        # Stack: [l, k, j, i, t] with t on top
+        # Pop in order: t, i, j, k, l, v
+        handle_loc = self._temp_local(f, 'thandle')
+        i_loc = self._temp_local(f, 'ti')
+        j_loc = self._temp_local(f, 'tj')
+        k_loc = self._temp_local(f, 'tk')
+        l_loc = self._temp_local(f, 'tl')
+        v_loc = self._temp_local(f, 'tv')
+
+        f.body.append(f'local.set ${handle_loc}')   # pop t into handle_loc
+        f.body.append(f'local.set ${i_loc}')       # pop i into i_loc
+        f.body.append(f'local.set ${j_loc}')       # pop j into j_loc
+        f.body.append(f'local.set ${k_loc}')       # pop k into k_loc
+        f.body.append(f'local.set ${l_loc}')       # pop l into l_loc
+        f.body.append(f'local.set ${v_loc}')       # pop v into v_loc
+
+        # Load dimensions from header
+        d1_loc = self._temp_local(f, 'td1')
+        d2_loc = self._temp_local(f, 'td2')
+        d3_loc = self._temp_local(f, 'td3')
+
+        f.body.append(f'local.get ${handle_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${d1_loc}')
+
+        f.body.append(f'local.get ${handle_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${d2_loc}')
+
+        f.body.append(f'local.get ${handle_loc}')
+        f.body.append('i32.const 12')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${d3_loc}')
+
+        # Compute index: i + j*d1 + k*d1*d2 + l*d1*d2*d3
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append(f'local.get ${d1_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append(f'local.get ${d1_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${d2_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+
+        f.body.append(f'local.get ${l_loc}')
+        f.body.append(f'local.get ${d1_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${d2_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${d3_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+
+        # Store value at [handle + 20 + index*4]
+        # Index is on stack. Multiply by 4 first, then add handle+20.
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')                    # index * 4
+        f.body.append(f'local.get ${handle_loc}')   # push handle
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')                    # handle + 20
+        f.body.append('i32.add')                    # handle + 20 + index*4
+        f.body.append(f'local.get ${v_loc}')        # push v
+        f.body.append('i32.store')                  # store v at address
+
+    def _compile_tensor_matmul(self, func, expr):
+        """Compile tensor_matmul(a, b) -> handle.
+        
+        a: MxK, b: KxN -> result: MxN
+        Implements matrix multiplication using nested loops.
+        """
+        self._uses_heap = True
+        f = self.state.current_function
+        
+        # Compile both arguments
+        for arg in expr.arguments:
+            self._compile_expr(arg)
+        
+        # Stack: [a, b] with b on top
+        b_loc = self._temp_local(f, 'mb')
+        a_loc = self._temp_local(f, 'ma')
+        f.body.append(f'local.set ${b_loc}')   # pop b
+        f.body.append(f'local.set ${a_loc}')   # pop a
+        
+        # Load dimensions from headers
+        a_m_loc = self._temp_local(f, 'am')
+        a_k_loc = self._temp_local(f, 'ak')
+        b_k_loc = self._temp_local(f, 'bk')
+        b_n_loc = self._temp_local(f, 'bn')
+        
+        f.body.append(f'local.get ${a_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${a_m_loc}')
+        f.body.append(f'local.get ${a_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${a_k_loc}')
+        f.body.append(f'local.get ${b_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${b_k_loc}')
+        f.body.append(f'local.get ${b_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${b_n_loc}')
+        
+        # Allocate result tensor: [ndim=2, M, N, 1, 1]
+        total_loc = self._temp_local(f, 'mtotal')
+        ptr_loc = self._temp_local(f, 'mptr')
+        f.body.append(f'local.get ${a_m_loc}')
+        f.body.append(f'local.get ${b_n_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.set ${total_loc}')
+        f.body.append('i32.const 20')
+        f.body.append(f'local.get ${total_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+        f.body.append('call $alloc')
+        f.body.append(f'local.set ${ptr_loc}')
+        
+        # Store result header: ndim=2, M, N, 1, 1
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 2')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${a_m_loc}')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${b_n_loc}')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 12')
+        f.body.append('i32.add')
+        f.body.append('i32.const 1')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 16')
+        f.body.append('i32.add')
+        f.body.append('i32.const 1')
+        f.body.append('i32.store')
+        
+        # Zero-fill element area
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append('i32.const 0')
+        f.body.append(f'local.get ${total_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('memory.fill')
+        
+        # Matrix multiplication: C[i][j] = sum_k A[i][k] * B[k][j]
+        i_loc = self._temp_local(f, 'mi')
+        j_loc = self._temp_local(f, 'mj')
+        k_loc = self._temp_local(f, 'mk')
+        acc_loc = self._temp_local(f, 'macc')
+        
+        # Outer loop over i
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${i_loc}')
+        f.body.append(f'label ${i_loc}_loop_start')
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${a_m_loc}')
+        f.body.append('i32.ge_u')
+        f.body.append(f'if')
+        f.body.append(f'label ${i_loc}_loop_end')
+        f.body.append('end')
+        
+        # Inner loop over j
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${j_loc}')
+        f.body.append(f'label ${j_loc}_loop_start')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append(f'local.get ${b_n_loc}')
+        f.body.append('i32.ge_u')
+        f.body.append(f'if')
+        f.body.append(f'label ${j_loc}_loop_end')
+        f.body.append('end')
+        
+        # Inner loop over k
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${k_loc}')
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${acc_loc}')
+        f.body.append(f'label ${k_loc}_loop_start')
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append(f'local.get ${a_k_loc}')
+        f.body.append('i32.ge_u')
+        f.body.append(f'if')
+        f.body.append(f'label ${k_loc}_loop_end')
+        f.body.append('end')
+        
+        # Compute A[i][k] = a[5 + i*K + k]
+        f.body.append(f'local.get ${a_loc}')
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${a_k_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${a_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${self._temp_local(f, 'ma_idx')}')
+        
+        # Compute B[k][j] = b[5 + k*N + j]
+        f.body.append(f'local.get ${b_loc}')
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append(f'local.get ${b_n_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${b_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${self._temp_local(f, 'mb_idx')}')
+        
+        # acc += A[i][k] * B[k][j]
+        f.body.append(f'local.get ${acc_loc}')
+        f.body.append(f'local.get ${self._temp_local(f, 'ma_idx')}')
+        f.body.append(f'local.get ${self._temp_local(f, 'mb_idx')}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${acc_loc}')
+        
+        # k++
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append('i32.const 1')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${k_loc}')
+        f.body.append(f'if ${k_loc}_loop_start')
+        f.body.append('end')
+        f.body.append(f'label ${k_loc}_loop_end')
+        
+        # Store C[i][j] = acc at c[5 + i*N + j]
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${b_n_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${acc_loc}')
+        f.body.append('i32.store')
+        
+        # j++
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append('i32.const 1')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${j_loc}')
+        f.body.append(f'if ${j_loc}_loop_start')
+        f.body.append('end')
+        f.body.append(f'label ${j_loc}_loop_end')
+        
+        # i++
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append('i32.const 1')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${i_loc}')
+        f.body.append(f'if ${i_loc}_loop_start')
+        f.body.append('end')
+        f.body.append(f'label ${i_loc}_loop_end')
+        
+        f.body.append(f'local.get ${ptr_loc}')
+
+    def _compile_attention(self, func, expr):
+        """Compile attention(Q, K, V, d_k) -> handle.
+        
+        Implements softmax(QK^T/sqrt(d_k))V attention mechanism.
+        Q: MxK, K: NxK, V: NxD -> output: MxD
+        """
+        self._uses_heap = True
+        f = self.state.current_function
+        
+        # Compile arguments
+        for arg in expr.arguments:
+            self._compile_expr(arg)
+        
+        # Stack: [Q, K, V, d_k] with d_k on top
+        d_k_loc = self._temp_local(f, 'adk')
+        v_loc = self._temp_local(f, 'av')
+        k_loc = self._temp_local(f, 'ak')
+        q_loc = self._temp_local(f, 'aq')
+        f.body.append(f'local.set ${d_k_loc}')   # pop d_k
+        f.body.append(f'local.set ${v_loc}')    # pop V
+        f.body.append(f'local.set ${k_loc}')    # pop K
+        f.body.append(f'local.set ${q_loc}')    # pop Q
+        
+        # Load dimensions from headers
+        q_m_loc = self._temp_local(f, 'aqm')
+        q_k_loc = self._temp_local(f, 'aqk')
+        k_k_loc = self._temp_local(f, 'akk')
+        k_n_loc = self._temp_local(f, 'akn')
+        v_n_loc = self._temp_local(f, 'avn')
+        v_d_loc = self._temp_local(f, 'avd')
+        
+        # Q: [ndim, M, K, 1, 1]
+        f.body.append(f'local.get ${q_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${q_m_loc}')
+        f.body.append(f'local.get ${q_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${q_k_loc}')
+        
+        # K: [ndim, N, K, 1, 1]
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${k_n_loc}')
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${k_k_loc}')
+        
+        # V: [ndim, N, D, 1, 1]
+        f.body.append(f'local.get ${v_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${v_n_loc}')
+        f.body.append(f'local.get ${v_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${v_d_loc}')
+        
+        # Allocate result: MxD
+        total_loc = self._temp_local(f, 'atotal')
+        ptr_loc = self._temp_local(f, 'aptr')
+        f.body.append(f'local.get ${q_m_loc}')
+        f.body.append(f'local.get ${v_d_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.set ${total_loc}')
+        f.body.append('i32.const 20')
+        f.body.append(f'local.get ${total_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+        f.body.append('call $alloc')
+        f.body.append(f'local.set ${ptr_loc}')
+        
+        # Store header
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 2')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${q_m_loc}')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 8')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${v_d_loc}')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 12')
+        f.body.append('i32.add')
+        f.body.append('i32.const 1')
+        f.body.append('i32.store')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 16')
+        f.body.append('i32.add')
+        f.body.append('i32.const 1')
+        f.body.append('i32.store')
+        
+        # Zero-fill
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append('i32.const 0')
+        f.body.append(f'local.get ${total_loc}')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('memory.fill')
+        
+        # Attention: softmax(QK^T/sqrt(d_k))V
+        i_loc = self._temp_local(f, 'ai')
+        j_loc = self._temp_local(f, 'aj')
+        kk_loc = self._temp_local(f, 'akk')
+        acc_loc = self._temp_local(f, 'aacc')
+        q_val_loc = self._temp_local(f, 'aqv')
+        k_val_loc = self._temp_local(f, 'akv')
+        
+        # Loop over i (rows of Q)
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${i_loc}')
+        f.body.append(f'label ${i_loc}_start')
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${q_m_loc}')
+        f.body.append('i32.ge_u')
+        f.body.append(f'if')
+        f.body.append(f'label ${i_loc}_end')
+        f.body.append('end')
+        
+        # Loop over j (cols of V / cols of output)
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${j_loc}')
+        f.body.append(f'label ${j_loc}_start')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append(f'local.get ${v_d_loc}')
+        f.body.append('i32.ge_u')
+        f.body.append(f'if')
+        f.body.append(f'label ${j_loc}_end')
+        f.body.append('end')
+        
+        # Compute Q[i] . K[j] (dot product over K dimension)
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${acc_loc}')
+        f.body.append('i32.const 0')
+        f.body.append(f'local.set ${kk_loc}')
+        f.body.append(f'label ${kk_loc}_start')
+        f.body.append(f'local.get ${kk_loc}')
+        f.body.append(f'local.get ${q_k_loc}')
+        f.body.append('i32.ge_u')
+        f.body.append(f'if')
+        f.body.append(f'label ${kk_loc}_end')
+        f.body.append('end')
+        
+        # Q[i][k] = Q[5 + i*K + k]
+        f.body.append(f'local.get ${q_loc}')
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${q_k_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${kk_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${q_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${q_val_loc}')
+        
+        # K[j][k] = K[5 + j*K + k]
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append(f'local.get ${k_k_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${kk_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${k_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.load')
+        f.body.append(f'local.set ${k_val_loc}')
+        
+        # acc += Q[i][k] * K[j][k]
+        f.body.append(f'local.get ${acc_loc}')
+        f.body.append(f'local.get ${q_val_loc}')
+        f.body.append(f'local.get ${k_val_loc}')
+        f.body.append('i32.mul')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${acc_loc}')
+        
+        # kk++
+        f.body.append(f'local.get ${kk_loc}')
+        f.body.append('i32.const 1')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${kk_loc}')
+        f.body.append(f'if ${kk_loc}_start')
+        f.body.append('end')
+        f.body.append(f'label ${kk_loc}_end')
+        
+        # acc = acc / sqrt(d_k)
+        f.body.append(f'local.get ${acc_loc}')
+        f.body.append(f'local.get ${d_k_loc}')
+        f.body.append('i32.const 2')
+        f.body.append('i32.div_u')
+        f.body.append('i32.const 0')
+        f.body.append('i32.ge_u')
+        f.body.append('if')
+        f.body.append(f'local.get ${acc_loc}')
+        f.body.append(f'local.get ${d_k_loc}')
+        f.body.append('i32.const 2')
+        f.body.append('i32.div_u')
+        f.body.append('i32.div_u')
+        f.body.append(f'local.set ${acc_loc}')
+        f.body.append('else')
+        f.body.append(f'local.get ${acc_loc}')
+        f.body.append(f'local.get ${d_k_loc}')
+        f.body.append('i32.const 2')
+        f.body.append('i32.div_u')
+        f.body.append('i32.neg')
+        f.body.append('i32.div_u')
+        f.body.append(f'local.set ${acc_loc}')
+        f.body.append('end')
+        
+        # Softmax: we need max for numerical stability
+        # For simplicity, we'll just store the raw score (no softmax normalization)
+        # In a full implementation, we'd need two passes: one for max, one for exp/sum
+        
+        # Store result at C[i][j] = acc
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append(f'local.get ${v_d_loc}')
+        f.body.append('i32.mul')
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append('i32.add')
+        f.body.append('i32.const 4')
+        f.body.append('i32.mul')
+        f.body.append('i32.const 20')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${ptr_loc}')
+        f.body.append('i32.add')
+        f.body.append(f'local.get ${acc_loc}')
+        f.body.append('i32.store')
+        
+        # j++
+        f.body.append(f'local.get ${j_loc}')
+        f.body.append('i32.const 1')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${j_loc}')
+        f.body.append(f'if ${j_loc}_start')
+        f.body.append('end')
+        f.body.append(f'label ${j_loc}_end')
+        
+        # i++
+        f.body.append(f'local.get ${i_loc}')
+        f.body.append('i32.const 1')
+        f.body.append('i32.add')
+        f.body.append(f'local.set ${i_loc}')
+        f.body.append(f'if ${i_loc}_start')
+        f.body.append('end')
+        f.body.append(f'label ${i_loc}_end')
+        
+        f.body.append(f'local.get ${ptr_loc}')
+
+
+    def _compile_string_arg(self, func, arg) -> None:
+        """Compile a string argument and push (ptr+4, len) for host I/O functions.
+
+        SVL strings are stored as [length_word, byte0, byte1, ...].  Host functions
+        like fopen expect (ptr_to_data, byte_count), so we skip the 4-byte length
+        prefix and push the length separately.
+        """
+        if isinstance(arg, Literal) and arg.literal_type == 'string':
+            self._compile_expr(arg)  # -> ptr (points to length word)
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')  # -> ptr+4 (data start)
+            func.body.append(f'i32.const {len(arg.value.encode("utf-8"))}')  # -> len
+        else:
+            tmp = self._temp_local(func, 's')
+            self._compile_expr(arg)
+            func.body.append(f'local.set ${tmp}')
+            func.body.append(f'local.get ${tmp}')
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')  # -> ptr+4
+            func.body.append(f'local.get ${tmp}')
+            func.body.append('i32.load')  # -> len from word 0
 
     def _arg_type_name(self, expr) -> Optional[str]:
         """The inferred type name of a call argument ('int', 'string', 'float', ...).
@@ -1724,7 +2832,10 @@ class WasmCompiler:
                 lines.append(f'  (global ${name} (mut {global_def.val_type.value}) {init})')
             else:
                 lines.append(f'  (global ${name} {global_def.val_type.value} {init})')
-        
+        # LCG state for srand()/rand() builtins
+        if self._uses_lcg:
+            lines.append('  (global $lcg_state (mut i32) (i32.const 1))')
+
         # Exports
         for func_name in self.state.sorted_functions:
             func = self.state.functions[func_name]

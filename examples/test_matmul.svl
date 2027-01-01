@@ -1,0 +1,27 @@
+// Tensor + matmul test
+module matmul_test {
+
+  func main() type int {
+    let t: int = tensor_create(2, 3, 3, 1, 1);
+    tensor_set(t, 0, 0, 0, 0, 1);
+    tensor_set(t, 0, 1, 0, 0, 2);
+    tensor_set(t, 0, 2, 0, 0, 3);
+    tensor_set(t, 1, 0, 0, 0, 4);
+    tensor_set(t, 1, 1, 0, 0, 5);
+    tensor_set(t, 1, 2, 0, 0, 6);
+    tensor_set(t, 2, 0, 0, 0, 7);
+    tensor_set(t, 2, 1, 0, 0, 8);
+    tensor_set(t, 2, 2, 0, 0, 9);
+
+    let x: int = tensor_create(2, 3, 1, 1, 1);
+    tensor_set(x, 0, 0, 0, 0, 1);
+    tensor_set(x, 1, 0, 0, 0, 2);
+    tensor_set(x, 2, 0, 0, 0, 3);
+
+    let out: int = tensor_matmul(t, x);
+    print_int(tensor_get(out, 0, 0, 0, 0));
+    print_int(tensor_get(out, 1, 0, 0, 0));
+    print_int(tensor_get(out, 2, 0, 0, 0));
+    return 0;
+  }
+}

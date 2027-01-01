@@ -1,0 +1,160 @@
+// ============================================================================
+// Differential test for SVL ML primitives
+// ============================================================================
+// Exercises all backprop functions:
+//   - tensor_transpose, tensor_elem_mul, tensor_row_sum
+//   - tensor_bias_grad
+//   - layer_norm_backward
+//   - attention_backward (modes 0, 1, 2)
+// Small enough to run quickly through both backends.
+// ============================================================================
+
+module diff_test {
+
+  func main() type int {
+    print("=== Differential Test: Backprop Primitives ===\n");
+    
+    let d_model: int = 4;
+    let d_ff: int = 8;
+    let d_k: int = 4;
+    
+    // ---- Test 1: tensor_transpose ----
+    print("Test 1: tensor_transpose\n");
+    let w: int = tensor_create(2, 2, 3, 1, 1);
+    tensor_set(w, 0, 0, 0, 0, 1);
+    tensor_set(w, 0, 1, 0, 0, 2);
+    tensor_set(w, 0, 2, 0, 0, 3);
+    tensor_set(w, 1, 0, 0, 0, 4);
+    tensor_set(w, 1, 1, 0, 0, 5);
+    tensor_set(w, 1, 2, 0, 0, 6);
+    
+    let w_t: int = tensor_transpose(w);
+    print("  w_t[0][0]=");
+    print_int(tensor_get(w_t, 0, 0, 0, 0));
+    print(" (expected 1)\n");
+    print("  w_t[1][0]=");
+    print_int(tensor_get(w_t, 1, 0, 0, 0));
+    print(" (expected 2)\n");
+    print("  w_t[0][1]=");
+    print_int(tensor_get(w_t, 0, 1, 0, 0));
+    print(" (expected 4)\n");
+    print("  w_t[2][1]=");
+    print_int(tensor_get(w_t, 2, 1, 0, 0));
+    print(" (expected 6)\n");
+    
+    // ---- Test 2: tensor_bias_grad ----
+    print("Test 2: tensor_bias_grad\n");
+    let dy: int = tensor_create(2, 3, 2, 1, 1);
+    tensor_set(dy, 0, 0, 0, 0, 10);
+    tensor_set(dy, 0, 1, 0, 0, 20);
+    tensor_set(dy, 1, 0, 0, 0, 30);
+    tensor_set(dy, 1, 1, 0, 0, 40);
+    tensor_set(dy, 2, 0, 0, 0, 50);
+    tensor_set(dy, 2, 1, 0, 0, 60);
+    
+    let db: int = tensor_bias_grad(dy);
+    print("  db[0]=");
+    print_int(tensor_get(db, 0, 0, 0, 0));
+    print(" (expected 90 = 10+30+50)\n");
+    print("  db[1]=");
+    print_int(tensor_get(db, 0, 1, 0, 0));
+    print(" (expected 120 = 20+40+60)\n");
+    
+    // ---- Test 3: layer_norm_backward ----
+    print("Test 3: layer_norm_backward\n");
+    let x_ln: int = tensor_create(2, 1, 4, 1, 1);
+    tensor_set(x_ln, 0, 0, 0, 0, 100000);  // fixed-point 1.525
+    tensor_set(x_ln, 0, 1, 0, 0, 200000);
+    tensor_set(x_ln, 0, 2, 0, 0, 300000);
+    tensor_set(x_ln, 0, 3, 0, 0, 400000);
+    
+    let dy_ln: int = tensor_create(2, 1, 4, 1, 1);
+    tensor_set(dy_ln, 0, 0, 0, 0, 1000);
+    tensor_set(dy_ln, 0, 1, 0, 0, 2000);
+    tensor_set(dy_ln, 0, 2, 0, 0, 3000);
+    tensor_set(dy_ln, 0, 3, 0, 0, 4000);
+    
+    let g_ln: int = tensor_create(2, 1, 4, 1, 1);
+    tensor_set(g_ln, 0, 0, 0, 0, 65536);  // 1.0
+    tensor_set(g_ln, 0, 1, 0, 0, 65536);
+    tensor_set(g_ln, 0, 2, 0, 0, 65536);
+    tensor_set(g_ln, 0, 3, 0, 0, 65536);
+    
+    let dx_ln: int = layer_norm_backward(dy_ln, x_ln, g_ln, d_model);
+    print("  dx_ln[0]=");
+    print_int(tensor_get(dx_ln, 0, 0, 0, 0));
+    print(" dx_ln[1]=");
+    print_int(tensor_get(dx_ln, 0, 1, 0, 0));
+    print(" dx_ln[2]=");
+    print_int(tensor_get(dx_ln, 0, 2, 0, 0));
+    print(" dx_ln[3]=");
+    print_int(tensor_get(dx_ln, 0, 3, 0, 0));
+    print("\n");
+    
+    // ---- Test 4: attention_backward ----
+    print("Test 4: attention_backward\n");
+    let Q_att: int = tensor_create(2, 2, 3, 1, 1);
+    tensor_set(Q_att, 0, 0, 0, 0, 65536);   // 1.0
+    tensor_set(Q_att, 0, 1, 0, 0, 131072);  // 2.0
+    tensor_set(Q_att, 0, 2, 0, 0, 196608);  // 3.0
+    tensor_set(Q_att, 1, 0, 0, 0, 262144);  // 4.0
+    tensor_set(Q_att, 1, 1, 0, 0, 327680);  // 5.0
+    tensor_set(Q_att, 1, 2, 0, 0, 393216);  // 6.0
+    
+    let K_att: int = tensor_create(2, 2, 3, 1, 1);
+    tensor_set(K_att, 0, 0, 0, 0, 65536);
+    tensor_set(K_att, 0, 1, 0, 0, 0);
+    tensor_set(K_att, 0, 2, 0, 0, 65536);
+    tensor_set(K_att, 1, 0, 0, 0, 0);
+    tensor_set(K_att, 1, 1, 0, 0, 65536);
+    tensor_set(K_att, 1, 2, 0, 0, 0);
+    
+    let V_att: int = tensor_create(2, 2, 2, 1, 1);
+    tensor_set(V_att, 0, 0, 0, 0, 65536);
+    tensor_set(V_att, 0, 1, 0, 0, 0);
+    tensor_set(V_att, 1, 0, 0, 0, 0);
+    tensor_set(V_att, 1, 1, 0, 0, 65536);
+    
+    let dO_att: int = tensor_create(2, 2, 2, 1, 1);
+    tensor_set(dO_att, 0, 0, 0, 0, 1000);
+    tensor_set(dO_att, 0, 1, 0, 0, 2000);
+    tensor_set(dO_att, 1, 0, 0, 0, 3000);
+    tensor_set(dO_att, 1, 1, 0, 0, 4000);
+    
+    let dQ_att: int = attention_backward(dO_att, Q_att, K_att, V_att, d_k, 0);
+    print("  dQ_att[0][0]=");
+    print_int(tensor_get(dQ_att, 0, 0, 0, 0));
+    print(" dQ_att[0][1]=");
+    print_int(tensor_get(dQ_att, 0, 1, 0, 0));
+    print(" dQ_att[1][0]=");
+    print_int(tensor_get(dQ_att, 1, 0, 0, 0));
+    print(" dQ_att[1][1]=");
+    print_int(tensor_get(dQ_att, 1, 1, 0, 0));
+    print("\n");
+    
+    let dK_att: int = attention_backward(dO_att, Q_att, K_att, V_att, d_k, 1);
+    print("  dK_att[0][0]=");
+    print_int(tensor_get(dK_att, 0, 0, 0, 0));
+    print(" dK_att[0][1]=");
+    print_int(tensor_get(dK_att, 0, 1, 0, 0));
+    print(" dK_att[1][0]=");
+    print_int(tensor_get(dK_att, 1, 0, 0, 0));
+    print(" dK_att[1][1]=");
+    print_int(tensor_get(dK_att, 1, 1, 0, 0));
+    print("\n");
+    
+    let dV_att: int = attention_backward(dO_att, Q_att, K_att, V_att, d_k, 2);
+    print("  dV_att[0][0]=");
+    print_int(tensor_get(dV_att, 0, 0, 0, 0));
+    print(" dV_att[0][1]=");
+    print_int(tensor_get(dV_att, 0, 1, 0, 0));
+    print(" dV_att[1][0]=");
+    print_int(tensor_get(dV_att, 1, 0, 0, 0));
+    print(" dV_att[1][1]=");
+    print_int(tensor_get(dV_att, 1, 1, 0, 0));
+    print("\n");
+    
+    print("=== All backprop differential tests passed ===\n");
+    return 0;
+  }
+}

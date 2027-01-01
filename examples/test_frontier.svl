@@ -1,0 +1,56 @@
+// Test PRNG, 2D arrays, file I/O
+module test_frontier {
+
+  func main() type int {
+    // ---- PRNG ----
+    srand(42);
+    print("r1=");
+    print_int(rand());
+    print(" r2=");
+    print_int(rand());
+    print("\n");
+
+    // ---- 2D arrays ----
+    let m: int = zeros2(3, 3);
+    mat_set(m, 3, 0, 0, 1);
+    mat_set(m, 3, 1, 1, 5);
+    mat_set(m, 3, 2, 2, 9);
+    print("d0=");
+    print_int(mat_get(m, 3, 0, 0));
+    print(" d1=");
+    print_int(mat_get(m, 3, 1, 1));
+    print(" d2=");
+    print_int(mat_get(m, 3, 2, 2));
+    print("\n");
+
+    // ---- File I/O ----
+    let fd: int = fopen("/tmp/svl_test.txt", "w");
+    if fd >= 0 then {
+      fputc(fd, 72);
+      fputc(fd, 105);
+      fputc(fd, 33);
+      fputc(fd, 10);
+      fclose(fd);
+      print("file written OK\n");
+    } else {
+      print("fopen failed\n");
+    }
+
+    let fd2: int = fopen("/tmp/svl_test.txt", "r");
+    if fd2 >= 0 then {
+      let ch1: int = fgetc(fd2);
+      let ch2: int = fgetc(fd2);
+      let ch3: int = fgetc(fd2);
+      print("r=");
+      print_int(ch1);
+      print_int(ch2);
+      print_int(ch3);
+      print("\n");
+      fclose(fd2);
+    } else {
+      print("fopen read failed\n");
+    }
+
+    return 0;
+  }
+}

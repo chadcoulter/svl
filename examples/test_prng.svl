@@ -1,0 +1,18 @@
+// Test PRNG only
+module test_prng {
+  func main() type int {
+    srand(42);
+    print_int(rand());
+    print(" ");
+    print_int(rand());
+    print(" ");
+    print_int(rand());
+    print("\n");
+    srand(1);
+    print_int(rand());
+    print(" ");
+    print_int(rand());
+    print("\n");
+    return 0;
+  }
+}

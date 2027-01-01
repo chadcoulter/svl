@@ -1,1 +1,0 @@
-module m{func main()type void{let x:int=1 let u:int=~x return}}
