@@ -10,7 +10,7 @@ import os
 
 SVL_DIR = "/home/sudoshellz/Documents/svl"
 QMACHINE_DIR = "/home/sudoshellz/Documents/qmachine-lattice37x73"
-MENGER_SVL = os.path.join(SVL_DIR, "menger_sponge.svl")
+MENGER_SVL = os.path.join(SVL_DIR, "examples", "menger_sponge.svl")
 BRIDGE_PY = os.path.join(QMACHINE_DIR, "game_physics", "menger_sponge_bridge.py")
 
 def run_cmd(cmd, description, cwd=None):

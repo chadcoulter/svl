@@ -10,7 +10,7 @@ import subprocess
 import os
 
 SVL_DIR = "/home/sudoshellz/Documents/svl"
-GAME_PHYSICS_SVL = "/home/sudoshellz/Documents/svl/game_physics.svl"
+GAME_PHYSICS_SVL = "/home/sudoshellz/Documents/svl/examples/game_physics.svl"
 QMACHINE_DIR = "/home/sudoshellz/Documents/qmachine-lattice37x73"
 
 def run_svl_command(cmd, description):

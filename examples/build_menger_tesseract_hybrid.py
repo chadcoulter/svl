@@ -10,7 +10,7 @@ import os
 
 SVL_DIR = "/home/sudoshellz/Documents/svl"
 QMACHINE_DIR = "/home/sudoshellz/Documents/qmachine-lattice37x73"
-HYBRID_SVL = os.path.join(SVL_DIR, "menger_tesseract_hybrid.svl")
+HYBRID_SVL = os.path.join(SVL_DIR, "examples", "menger_tesseract_hybrid.svl")
 BRIDGE_PY = os.path.join(QMACHINE_DIR, "game_physics", "menger_tesseract_hybrid_bridge.py")
 
 def run_cmd(cmd, description, cwd=None):

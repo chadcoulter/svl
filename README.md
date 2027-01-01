@@ -435,6 +435,8 @@ pytest.ini, requirements-dev.txt   # test paths + every dependency the suite/spi
 | `classify_seq.svl` | sequence classifier + positive controls | `run_example.py <file>` / `test_classify_seq.py` |
 | `bpe_tokenizer.svl` | BPE merge demo | `run_example.py <file>` |
 | `ml_frontier.svl` | ML feature surface (tensor/quantized/GGUF/tokenizer/attention) | `run_example.py <file>` (stubs return 0) |
+| `game_physics.svl`, `game_physics_executable.svl` | lattice-backed rigid-body physics (37x73 qmachine) | spec/demo — compile with `--no-strict` (const kind mismatches) |
+| `menger_sponge.svl`, `menger_tesseract_hybrid.svl` | Menger sponge / tesseract hybrid on the lattice | spec/demo — `--no-strict` |
 
 `examples/grad_check.svl` is a minimal gradient fixture; `examples/debug_grad.py` is a debug helper.
 
@@ -447,6 +449,10 @@ pytest.ini, requirements-dev.txt   # test paths + every dependency the suite/spi
 - The classifier does not learn the invariant "overlapping-adjacent bigram" rule on the augmented
   split (44-47/79 floor) — characterized and regression-guarded (see Machine Learning section).
 - Full spike suite is 41/43 (H36/H37 deliberately unimplemented; the runner exits 2 by design).
+- `game_physics*.svl` and `menger_*.svl` (moved to `examples/`) are spec/demo programs: they
+  **compile with `strict=False`** but fail the strict verification gate (`Const type mismatch:
+  int vs u32/u8`, `float vs f64`) — pre-existing, not a regression from the file move. Use them as
+  specifications/starting points, or compile with `--no-strict`.
 
 ## Verification Gates
 
