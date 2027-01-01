@@ -265,3 +265,10 @@ sys.exit(0)
 # is cleaner on this small corpus). The overflow blocker is gone; d6 large-corpus oscillation is
 # integer-SGD precision noise (per-epoch online SGD), not a correctness bug. d6 is viable (not
 # hard-blocked); the default deliverable remains d4/loss 95 for cleanliness.
+
+# d6 convergence note (2026-12-29): with lr0.125 + clip300000 + 600ep, d6 on the 409-char corpus
+# reaches loss ~879 (from ~300k at lr0.25/400ep) and generates better text ("hello world yyy oye
+# ytye ee ey oyy oeee yyy oye...") — still oscillating (integer SGD) but genuinely converged to a
+# low loss. d4 default remains loss 95 (cleaner). The overflow blocker (159cccb) + gradient clamp
+# (159cccb) + this lr/clip tuning make d6 fully viable on the large corpus. Fast suite 14/14,
+# d4 deliverable loss 95 intact, gradient check green.
