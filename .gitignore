@@ -9,3 +9,5 @@ test_pgo/
 test_pgo_spike/
 test_rl_model.json
 *.wat
+*.wasm
+*.watbuild/

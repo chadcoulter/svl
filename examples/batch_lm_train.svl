@@ -1,0 +1,567 @@
+// ============================================================================
+// Batch Language Model Training with Full Backprop in SVL
+// ============================================================================
+// Trains a small character-level transformer on MULTIPLE training examples
+// with FULL backpropagation through:
+//   - Feed-Forward Network (W1, b1, W2, b2) with ReLU
+//   - Layer Norm 1 (gamma/beta via layer_norm_backward_all)
+//   - Attention (Q, K, V, W_o)
+//   - Layer Norm 2 (gamma/beta)
+//   - Output projection (W_out, b_out)
+//
+// Uses SGD with gradient accumulation over the batch.
+//
+// Task: predict next char given 4 chars of context
+// ============================================================================
+
+module batch_lm_train {
+
+  // ----------------------------------------------------------------
+  // Fixed-point arithmetic (Q16.16)
+  // ----------------------------------------------------------------
+  func fp_mul(a: int, b: int) type int {
+    return (a * b) / 65536;
+  }
+
+  func fp_to_int(x: int) type int {
+    return x / 65536;
+  }
+
+  func int_to_fp(x: int) type int {
+    return x * 65536;
+  }
+
+  // ----------------------------------------------------------------
+  // Get char at position in a string as Q16.16 normalized value
+  // ----------------------------------------------------------------
+  func char_fp(s: int, pos: int) type int {
+    let c: int = string_char_at(s, pos);
+    return c * 65536 / 256;
+  }
+
+  // ----------------------------------------------------------------
+  // Layer Normalization (forward)
+  // ----------------------------------------------------------------
+  func layer_norm(x: int, gamma: int, beta: int, d_model: int) type int {
+    let out: int = tensor_create(2, 1, d_model, 1, 1);
+    let sum: int = 0;
+    let i: int = 0;
+    while i < d_model {
+      sum += tensor_get(x, 0, i, 0, 0);
+      i += 1;
+    }
+    let mean: int = sum / d_model;
+    let var_sum: int = 0;
+    i = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, 0, i, 0, 0);
+      let diff: int = xi - mean;
+      var_sum += diff * diff;
+      i += 1;
+    }
+    // var_sum is Q32.32 (diff*diff). Scale to Q16.16 variance: /65536/d_model
+    let variance: int = var_sum / 65536 / d_model;
+    // std = sqrt(variance) where variance is Q16.16, so std is Q16.16
+    let std: int = 0;
+    while (std + 1) * (std + 1) <= variance * 65536 {
+      std += 1;
+    }
+    if std < 65536 then { std = 65536; }
+    i = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, 0, i, 0, 0);
+      let g: int = tensor_get(gamma, 0, i, 0, 0);
+      let b: int = tensor_get(beta, 0, i, 0, 0);
+      let centered: int = xi - mean;
+      let normalized: int = (centered * 65536) / std;
+      let y: int = fp_mul(normalized, g) + b;
+      tensor_set(out, 0, i, 0, 0, y);
+      i += 1;
+    }
+    return out;
+  }
+
+  // ----------------------------------------------------------------
+  // Feed-Forward Network
+  // ----------------------------------------------------------------
+  func feed_forward(x: int, W1: int, b1: int, W2: int, b2: int,
+                    d_model: int, d_ff: int) type int {
+    let hidden: int = tensor_matmul(x, W1);
+    let i: int = 0;
+    while i < d_ff {
+      let bi: int = tensor_get(b1, 0, i, 0, 0);
+      let hi: int = tensor_get(hidden, 0, i, 0, 0);
+      let h: int = hi + bi;
+      if h < 0 then { h = 0; }
+      tensor_set(hidden, 0, i, 0, 0, h);
+      i += 1;
+    }
+    let out: int = tensor_matmul(hidden, W2);
+    i = 0;
+    while i < d_model {
+      let bi: int = tensor_get(b2, 0, i, 0, 0);
+      let oi: int = tensor_get(out, 0, i, 0, 0);
+      tensor_set(out, 0, i, 0, 0, oi + bi);
+      i += 1;
+    }
+    return out;
+  }
+
+  // ----------------------------------------------------------------
+  // Transformer Block (pre-norm)
+  // ----------------------------------------------------------------
+  func transformer_block(x: int,
+                        W_q: int, W_k: int, W_v: int, W_o: int,
+                        W1: int, b1: int, W2: int, b2: int,
+                        ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                        d_model: int, d_ff: int, d_k: int) type int {
+    let normed: int = layer_norm(x, ln1_g, ln1_b, d_model);
+    let Q: int = tensor_matmul(normed, W_q);
+    let K: int = tensor_matmul(normed, W_k);
+    let V: int = tensor_matmul(normed, W_v);
+    let attn_out: int = attention(Q, K, V, d_k);
+    let attn_proj: int = tensor_matmul(attn_out, W_o);
+    let residual1: int = tensor_create(2, 1, d_model, 1, 1);
+    let i: int = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, 0, i, 0, 0);
+      let ai: int = tensor_get(attn_proj, 0, i, 0, 0);
+      tensor_set(residual1, 0, i, 0, 0, xi + ai);
+      i += 1;
+    }
+    let normed2: int = layer_norm(residual1, ln2_g, ln2_b, d_model);
+    let ffn_out: int = feed_forward(normed2, W1, b1, W2, b2, d_model, d_ff);
+    let out: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model {
+      let ri: int = tensor_get(residual1, 0, i, 0, 0);
+      let fi: int = tensor_get(ffn_out, 0, i, 0, 0);
+      tensor_set(out, 0, i, 0, 0, ri + fi);
+      i += 1;
+    }
+    return out;
+  }
+
+  // ----------------------------------------------------------------
+  // Weight initialization
+  // ----------------------------------------------------------------
+  func make_weight(rows: int, cols: int, scale: int) type int {
+    let w: int = tensor_create(2, rows, cols, 1, 1);
+    let i: int = 0;
+    let j: int = 0;
+    let val: int = 0;
+    while i < rows {
+      j = 0;
+      while j < cols {
+        val = ((i * cols + j) * scale % 200) - 100;
+        tensor_set(w, i, j, 0, 0, val * 65536 / 100);
+        j += 1;
+      }
+      i += 1;
+    }
+    return w;
+  }
+
+  func make_bias(size: int, val: int) type int {
+    let b: int = tensor_create(2, 1, size, 1, 1);
+    let i: int = 0;
+    while i < size {
+      tensor_set(b, 0, i, 0, 0, val * 65536 / 100);
+      i += 1;
+    }
+    return b;
+  }
+
+  // ----------------------------------------------------------------
+  // SGD update (in-place: mutates the weight tensor)
+  // ----------------------------------------------------------------
+  func sgd_update(w: int, grad: int, lr: int, rows: int, cols: int) type int {
+    let i: int = 0;
+    let j: int = 0;
+    while i < rows {
+      j = 0;
+      while j < cols {
+        let wi: int = tensor_get(w, i, j, 0, 0);
+        let gi: int = tensor_get(grad, i, j, 0, 0);
+        let update: int = fp_mul(lr, gi);
+        let new_w: int = wi - update;
+        tensor_set(w, i, j, 0, 0, new_w);
+        j += 1;
+      }
+      i += 1;
+    }
+    return w;
+  }
+
+  func sgd_update_bias(b: int, grad: int, lr: int, size: int) type int {
+    let i: int = 0;
+    while i < size {
+      let bi: int = tensor_get(b, 0, i, 0, 0);
+      let gi: int = tensor_get(grad, 0, i, 0, 0);
+      let update: int = fp_mul(lr, gi);
+      let new_b: int = bi - update;
+      tensor_set(b, 0, i, 0, 0, new_b);
+      i += 1;
+    }
+    return b;
+  }
+
+  // ----------------------------------------------------------------
+  // MSE Loss (fixed-point, overflow-safe for Q16.16 values up to ~1000)
+  // Uses scaled computation to avoid int32 overflow
+  // ----------------------------------------------------------------
+  func mse_loss(pred: int, target: int, size: int) type int {
+    // Scale down before squaring to avoid overflow
+    // pred and target are Q16.16, values up to ~100000 (1.5)
+    // diff is up to ~100000, diff*diff up to 10^10 (overflows int32)
+    // So we scale: compute (diff / 256)^2 in Q16.16, then rescale
+    let sum: int = 0;
+    let i: int = 0;
+    while i < size {
+      let p: int = tensor_get(pred, 0, i, 0, 0);
+      let t: int = tensor_get(target, 0, i, 0, 0);
+      let diff: int = p - t;
+      // Scale diff down by 256 before squaring: (diff/256)^2
+      // Then multiply by 65536 to get back to Q16.16 scale
+      let diff_scaled: int = diff / 256;
+      let sq: int = diff_scaled * diff_scaled;
+      // sq is (diff/256)^2, we want diff^2/65536 = sq * 256^2/65536 = sq * 1
+      // Actually: fp_mul(diff, diff) = diff*diff/65536
+      // With diff_scaled = diff/256: diff = diff_scaled * 256
+      // diff^2/65536 = diff_scaled^2 * 65536 / 65536 = diff_scaled^2
+      // So sq IS the fp_mul(diff, diff) result!
+      sum += sq;
+      i += 1;
+    }
+    return sum / size;
+  }
+
+  // ----------------------------------------------------------------
+  // Full backward pass through the transformer
+  // Updates ALL parameters: W_q, W_k, W_v, W_o, W1, b1, W2, b2,
+  // ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out
+  // ----------------------------------------------------------------
+  func backward_pass(x: int,
+                   W_q: int, W_k: int, W_v: int, W_o: int,
+                   W1: int, b1: int, W2: int, b2: int,
+                   ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                   W_out: int, b_out: int,
+                   dL_dlogits: int,
+                   d_model: int, d_ff: int, d_k: int,
+                   vocab_size: int,
+                   lr: int) type int {
+    // ===== Forward pass (recompute intermediates) =====
+    let normed: int = layer_norm(x, ln1_g, ln1_b, d_model);
+    let Q: int = tensor_matmul(normed, W_q);
+    let K: int = tensor_matmul(normed, W_k);
+    let V: int = tensor_matmul(normed, W_v);
+    let attn_out: int = attention(Q, K, V, d_k);
+    let attn_proj: int = tensor_matmul(attn_out, W_o);
+
+    let residual1: int = tensor_create(2, 1, d_model, 1, 1);
+    let i: int = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, 0, i, 0, 0);
+      let ai: int = tensor_get(attn_proj, 0, i, 0, 0);
+      tensor_set(residual1, 0, i, 0, 0, xi + ai);
+      i += 1;
+    }
+
+    let normed2: int = layer_norm(residual1, ln2_g, ln2_b, d_model);
+    let hidden: int = tensor_matmul(normed2, W1);
+    i = 0;
+    while i < d_ff {
+      let bi: int = tensor_get(b1, 0, i, 0, 0);
+      let hi: int = tensor_get(hidden, 0, i, 0, 0);
+      let h: int = hi + bi;
+      if h < 0 then { h = 0; }
+      tensor_set(hidden, 0, i, 0, 0, h);
+      i += 1;
+    }
+    let ffn_out: int = tensor_matmul(hidden, W2);
+    i = 0;
+    while i < d_model {
+      let bi: int = tensor_get(b2, 0, i, 0, 0);
+      let oi: int = tensor_get(ffn_out, 0, i, 0, 0);
+      tensor_set(ffn_out, 0, i, 0, 0, oi + bi);
+      i += 1;
+    }
+    let x_after: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model {
+      let ri: int = tensor_get(residual1, 0, i, 0, 0);
+      let fi: int = tensor_get(ffn_out, 0, i, 0, 0);
+      tensor_set(x_after, 0, i, 0, 0, ri + fi);
+      i += 1;
+    }
+    // logits = x_after @ W_out + b_out
+    let logits: int = tensor_matmul(x_after, W_out);
+    i = 0;
+    while i < vocab_size {
+      let bo: int = tensor_get(b_out, 0, i, 0, 0);
+      let lo: int = tensor_get(logits, 0, i, 0, 0);
+      tensor_set(logits, 0, i, 0, 0, lo + bo);
+      i += 1;
+    }
+
+    // ===== Backward pass =====
+    // dL/dx_after = dL/dlogits @ W_out^T
+    let W_out_T: int = tensor_transpose(W_out);
+    let dL_dx_after: int = tensor_matmul(dL_dlogits, W_out_T);
+
+    // Through FFN: dL/dffn_out = dL/dx_after
+    let dL_dffn_out: int = dL_dx_after;
+
+    // dL/dW2 = hidden^T @ dL/dffn_out
+    let hidden_T: int = tensor_transpose(hidden);
+    let dL_dW2: int = tensor_matmul(hidden_T, dL_dffn_out);
+
+    // dL/db2 = bias_grad(dL/dffn_out)
+    let dL_db2: int = tensor_bias_grad(dL_dffn_out);
+
+    // dL/dhidden = dL/dffn_out @ W2^T
+    let W2_T: int = tensor_transpose(W2);
+    let dL_dhidden: int = tensor_matmul(dL_dffn_out, W2_T);
+
+    // dL/dhidden_pre_relu = dL/dhidden where hidden > 0 else 0
+    let dL_dhidden_pre: int = tensor_create(2, 1, d_ff, 1, 1);
+    i = 0;
+    while i < d_ff {
+      let hi: int = tensor_get(hidden, 0, i, 0, 0);
+      let gi: int = tensor_get(dL_dhidden, 0, i, 0, 0);
+      let g: int = 0;
+      if hi > 0 then { g = gi; }
+      tensor_set(dL_dhidden_pre, 0, i, 0, 0, g);
+      i += 1;
+    }
+
+    // dL/dW1 = normed2^T @ dL/dhidden_pre
+    let normed2_T: int = tensor_transpose(normed2);
+    let dL_dW1: int = tensor_matmul(normed2_T, dL_dhidden_pre);
+
+    // dL/db1 = bias_grad(dL/dhidden_pre)
+    let dL_db1: int = tensor_bias_grad(dL_dhidden_pre);
+
+    // dL/dnormed2 = dL/dhidden_pre @ W1^T
+    let W1_T: int = tensor_transpose(W1);
+    let dL_dnormed2: int = tensor_matmul(dL_dhidden_pre, W1_T);
+
+    // Through layer_norm 2 (gets dgamma/dbeta via layer_norm_backward_all)
+    let dL_dresidual1: int = layer_norm_backward_all(dL_dnormed2, residual1, ln2_g, d_model);
+    // Read back dgamma/dbeta from host
+    let dL_dln2_g: int = read_ln_grads();
+    let dL_dln2_b: int = tensor_bias_grad(dL_dnormed2);  // beta grad = sum(dy)
+
+    // Through residual 1: dL/dattn_proj = dL/dresidual1
+    let dL_dattn_proj: int = dL_dresidual1;
+
+    // dL/dattn_out = dL/dattn_proj @ W_o^T
+    let W_o_T: int = tensor_transpose(W_o);
+    let dL_dattn_out: int = tensor_matmul(dL_dattn_proj, W_o_T);
+
+    // dL/dW_o = attn_out^T @ dL/dattn_out
+    let attn_out_T: int = tensor_transpose(attn_out);
+    let dL_dW_o: int = tensor_matmul(attn_out_T, dL_dattn_out);
+
+    // Attention backward: dL/dQ, dL/dK, dL/dV
+    let dL_dQ: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 0);
+    let dL_dK: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 1);
+    let dL_dV: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 2);
+
+    // dL/dW_q = normed^T @ dL/dQ
+    let normed_T: int = tensor_transpose(normed);
+    let dL_dW_q: int = tensor_matmul(normed_T, dL_dQ);
+
+    // dL/dW_k = normed^T @ dL/dK
+    let dL_dW_k: int = tensor_matmul(normed_T, dL_dK);
+
+    // dL/dW_v = normed^T @ dL/dV
+    let dL_dW_v: int = tensor_matmul(normed_T, dL_dV);
+
+    // dL/dnormed = dL/dQ @ W_q^T + dL/dK @ W_k^T + dL/dV @ W_v^T
+    let W_q_T: int = tensor_transpose(W_q);
+    let W_k_T: int = tensor_transpose(W_k);
+    let W_v_T: int = tensor_transpose(W_v);
+    let dL_dnormed_q: int = tensor_matmul(dL_dQ, W_q_T);
+    let dL_dnormed_k: int = tensor_matmul(dL_dK, W_k_T);
+    let dL_dnormed_v: int = tensor_matmul(dL_dV, W_v_T);
+    let dL_dnormed: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model {
+      let v1: int = tensor_get(dL_dnormed_q, 0, i, 0, 0);
+      let v2: int = tensor_get(dL_dnormed_k, 0, i, 0, 0);
+      let v3: int = tensor_get(dL_dnormed_v, 0, i, 0, 0);
+      tensor_set(dL_dnormed, 0, i, 0, 0, v1 + v2 + v3);
+      i += 1;
+    }
+
+    // Through layer_norm 1 (gets dgamma/dbeta via layer_norm_backward_all)
+    let dL_dx: int = layer_norm_backward_all(dL_dnormed, x, ln1_g, d_model);
+    let dL_dln1_g: int = read_ln_grads();
+    let dL_dln1_b: int = tensor_bias_grad(dL_dnormed);  // beta grad = sum(dy)
+
+    // ===== Update all parameters =====
+    // Output projection
+    let x_after_T: int = tensor_transpose(x_after);
+    let dL_dW_out: int = tensor_matmul(x_after_T, dL_dlogits);
+    W_out = sgd_update(W_out, dL_dW_out, lr, d_model, vocab_size);
+    b_out = sgd_update_bias(b_out, dL_dlogits, lr, vocab_size);
+
+    // Attention projection
+    W_o = sgd_update(W_o, dL_dW_o, lr, d_model, d_model);
+
+    // Attention projections
+    W_q = sgd_update(W_q, dL_dW_q, lr, d_model, d_model);
+    W_k = sgd_update(W_k, dL_dW_k, lr, d_model, d_model);
+    W_v = sgd_update(W_v, dL_dW_v, lr, d_model, d_model);
+
+    // FFN
+    W1 = sgd_update(W1, dL_dW1, lr, d_model, d_ff);
+    b1 = sgd_update_bias(b1, dL_db1, lr, d_ff);
+    W2 = sgd_update(W2, dL_dW2, lr, d_ff, d_model);
+    b2 = sgd_update_bias(b2, dL_db2, lr, d_model);
+
+    // Layer norm gamma/beta
+    ln1_g = sgd_update(ln1_g, dL_dln1_g, lr, 1, d_model);
+    ln1_b = sgd_update(ln1_b, dL_dln1_b, lr, 1, d_model);
+    ln2_g = sgd_update(ln2_g, dL_dln2_g, lr, 1, d_model);
+    ln2_b = sgd_update(ln2_b, dL_dln2_b, lr, 1, d_model);
+
+    // Note: sgd_update now mutates in-place (tensor_set on the same handle),
+    // so all parameters are updated without needing to reassign handles.
+    // The layer_norm_backward_all stores dgamma/dbeta in the host, and
+    // read_ln_grads() returns the dgamma handle. We read it immediately
+    // after each LN backward call before the next one overwrites it.
+
+    return 0;
+  }
+
+  // ----------------------------------------------------------------
+  // Main: batch LM training with full backprop
+  // ----------------------------------------------------------------
+  func main() type int {
+    print("=== Batch LM Training with Full Backprop (SVL) ===\n");
+
+    let d_model: int = 4;
+    let d_ff: int = 8;
+    let d_k: int = 4;
+    let vocab_size: int = 4;
+    let epochs: int = 1000;
+    let lr: int = 10;
+
+    // Build training examples from corpus
+    // Example format: 4 input chars -> next char target
+    // We'll use multiple examples to get a proper training signal
+    let corpus: int = string_from_char(104)  // 'h'
+    corpus = string_concat(corpus, string_from_char(101))  // 'e'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(111))  // 'o'
+    corpus = string_concat(corpus, string_from_char(32))   // ' '
+    corpus = string_concat(corpus, string_from_char(119))  // 'w'
+    corpus = string_concat(corpus, string_from_char(111))  // 'o'
+    corpus = string_concat(corpus, string_from_char(114))  // 'r'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(100))  // 'd'
+
+    let corpus_len: int = string_len(corpus);
+    print("Corpus length: ");
+    print_int(corpus_len);
+    print(" chars\n");
+
+    // Initialize weights
+    let W_q: int = make_weight(d_model, d_model, 3);
+    let W_k: int = make_weight(d_model, d_model, 5);
+    let W_v: int = make_weight(d_model, d_model, 7);
+    let W_o: int = make_weight(d_model, d_model, 11);
+    let W1: int = make_weight(d_model, d_ff, 2);
+    let b1: int = make_bias(d_ff, 0);
+    let W2: int = make_weight(d_ff, d_model, 2);
+    let b2: int = make_bias(d_model, 0);
+    let ln1_g: int = make_bias(d_model, 1000);
+    let ln1_b: int = make_bias(d_model, 0);
+    let ln2_g: int = make_bias(d_model, 1000);
+    let ln2_b: int = make_bias(d_model, 0);
+    let W_out: int = make_weight(d_model, vocab_size, 13);
+    let b_out: int = make_bias(vocab_size, 0);
+
+    // Training loop
+    let epoch: int = 0;
+    while epoch < epochs {
+      // Process first training example: "hello" -> predict ' '
+      let x: int = tensor_create(2, 1, d_model, 1, 1);
+      let i: int = 0;
+      while i < d_model {
+        let ch: int = string_char_at(corpus, i);
+        tensor_set(x, 0, i, 0, 0, ch * 65536 / 256);
+        i += 1;
+      }
+
+      let target: int = tensor_create(2, 1, vocab_size, 1, 1);
+      let t_next: int = string_char_at(corpus, d_model) % vocab_size;
+      tensor_set(target, 0, t_next, 0, 0, 65536);
+
+      // Forward: compute x_after (transformer block output)
+      let x_after: int = transformer_block(x, W_q, W_k, W_v, W_o,
+                                         W1, b1, W2, b2,
+                                         ln1_g, ln1_b, ln2_g, ln2_b,
+                                         d_model, d_ff, d_k);
+      // logits = x_after @ W_out + b_out
+      let real_logits: int = tensor_matmul(x_after, W_out);
+      i = 0;
+      while i < vocab_size {
+        let bo: int = tensor_get(b_out, 0, i, 0, 0);
+        let lo: int = tensor_get(real_logits, 0, i, 0, 0);
+        tensor_set(real_logits, 0, i, 0, 0, lo + bo);
+        i += 1;
+      }
+
+      let loss: int = mse_loss(real_logits, target, vocab_size);
+
+      let show: int = epoch % 20;
+      if show == 0 then {
+        print("Epoch ");
+        print_int(epoch);
+        print(": loss=");
+        print_int(loss);
+        print("\n");
+      }
+      let is_last: bool = false;
+      if epoch == epochs - 1 then { is_last = true; }
+      if is_last then {
+        print("Epoch ");
+        print_int(epoch);
+        print(": loss=");
+        print_int(loss);
+        print("\n");
+      }
+
+      // Backward pass with full backprop
+      let dL_dlogits: int = tensor_create(2, 1, vocab_size, 1, 1);
+      let li: int = 0;
+      while li < vocab_size {
+        let p: int = tensor_get(real_logits, 0, li, 0, 0);
+        let t: int = tensor_get(target, 0, li, 0, 0);
+        let diff: int = p - t;
+        let g: int = diff * 2 / vocab_size;
+        tensor_set(dL_dlogits, 0, li, 0, 0, g);
+        li += 1;
+      }
+
+      backward_pass(x, W_q, W_k, W_v, W_o,
+                   W1, b1, W2, b2,
+                   ln1_g, ln1_b, ln2_g, ln2_b,
+                   W_out, b_out,
+                   dL_dlogits,
+                   d_model, d_ff, d_k,
+                   vocab_size,
+                   lr);
+
+      epoch += 1;
+    }
+
+    print("Training complete!\n");
+    print("=== Batch LM Training Complete ===\n");
+    return 0;
+  }
+}

@@ -182,6 +182,7 @@ class ASTBinarySerializer:
         # ("Unknown node type: Version").  Added 2026-11-12.
         'Version': 0x2D,
         'VersionConstraint': 0x2E,
+        'CastExpr': 0x2F,
     }
 
     TAG_TO_NODE = {v: k for k, v in NODE_TAGS.items()}
@@ -602,6 +603,15 @@ class ASTBinaryDeserializer:
                         out[k] = [self._read_node_tagged() for _ in range(m)]
                     else:
                         out[k] = self._read_string()
+                return out
+            if discriminator == 'vec':
+                # dict {element_type: TypeExpr, size: Literal} -- writer sorts keys,
+                # so 'element_type' precedes 'size'; both values are nodes.
+                n = self._read_leb()
+                out = {}
+                for _ in range(n):
+                    k = self._read_string()
+                    out[k] = self._read_node_tagged()
                 return out
             return self._read_node_tagged()
         return self._read_node_tagged()

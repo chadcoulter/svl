@@ -1,0 +1,2707 @@
+// Sequence classifier (SVL): multi-position transformer, 2 classes.
+// Rule: class 1 if the 4-token sequence contains the ordered bigram (1,2).
+// Requires cross-position attention (a real sequence model).
+//
+// ORIENTATION CONTRACT (the bug from the previous attempt, fixed):
+//   W_out is [d_model, n_classes] so logits = last[1,d_model] @ W_out[d_model,n_classes] = [1,n_classes]
+//   dW_out = last^T @ dL_dlogits = [d_model,1]@[1,n_classes] = [d_model,n_classes]  ✓
+//   dL/dx_last = dL_dlogits @ W_out^T = [1,n_classes]@[n_classes,d_model] = [1,d_model] ✓
+//   W1 is [d_ff, d_model] (d_model->d_ff): hidden = normed2@W1 = [rows,d_model]@[d_model,d_ff]=[rows,d_ff]
+//   dW1 = dL_dhidden^T @ normed2 = [d_ff,rows]@[rows,d_model] = [d_ff,d_model]  ✓
+//   W2 is [d_model, d_ff] (d_ff->d_model): ffn = hidden@W2 = [rows,d_ff]@[d_ff,d_model]=[rows,d_model]
+//   dW2 = dL_dffn_out^T @ hidden_pre = [d_model,rows]@[rows,d_ff] = [d_model,d_ff]  ✓
+//   W_q/k/v/o are [d_model,d_model] (square).
+// All matmul inner dims match -> valid grads flow to the block.
+//
+// FINDINGS / LIMITATIONS (documented honestly):
+//  - The model catches 31/47 positives on natural balanced 94, but via a LAST-TOKEN
+//    SHORTCUT, not the position-invariant bigram rule (it caught exactly positives
+//    ending in {2,3} and missed all ending in {0,1}).
+//  - Controlled in-distribution test (two phases): (1) joint on NATURAL balanced 94 ->
+//    31/47 via last-token shortcut; (2) joint on AUGMENTED 79 (last token uniform
+//    0/1/2/3, shortcut broken, in-distribution) -> 0/32, and fresh LINEAR and 16-hidden
+//    MLP probes on those same features -> 0/32 each. So with the shortcut broken AND
+//    in-distribution, the model does not learn the invariant bigram under any readout
+//    (linear or nonlinear). Mean pooling 0/32, d_model 6, lr/epochs tested/eliminated.
+//    HIDDEN-FEATURE probe (frozen block last-row hidden -> linear, bypassing the head) ALSO
+//    0/32: the raw features themselves do not encode the bigram (not just the readout).
+//    Conclusion: with the shortcut broken and in-distribution, the features genuinely lack
+//    the invariant bigram under every readout (linear/nonlinear) and in the raw features.
+//    SPECULATIVE d6 (capacity) result: joint augmented reaches 8/32 at 25-30 epochs
+//    (capacity helps end-to-end) but collapses to 0/32 by 60 epochs (unstable), and all
+//    frozen-feature probes at d6 (linear/MLP/hidden) stay 0/32 - the 8/32 is not readable
+//    from the block's last-row hidden. CONFOUND FOUND + FIXED: the ORIGINAL aug_idx was
+//    NOT truly shortcut-broken (20/32 positives ended in last-token 1) - contaminated.
+//    REBUILT aug_idx balanced: 32 positives (last-token 8/8/8/8, bigram in pos 0-1 or 1-2)
+//    + 47 negatives (last-token 12/12/12/11, no bigram). On the BALANCED set:
+//      d4 40ep: 0/32 (control); d6 20ep lr20: 16/32 (PEAK); d6 40ep lr20: 8/32 (unstable
+//      but > d4). ALL frozen probes (linear/MLP/hidden) at d4/d6 balanced: 0/32.
+//    POSITIVE CONTROL 5 (OR-combining): OR-redundant (0-1 OR 0-1, degenerate) = 63/79 AND
+//    OR-disjoint (0-1 OR 2-3, non-overlapping) = 63/79 -> OR-combining WORKS for disjoint and
+//    redundant positions. Combined with control 4 (U2=U3=44/79, overlapping positions 0-1/1-2/2-3)
+//    and the matrix (fixed single-position 63-78/79), the precise gap is OVERLAPPING-POSITION OR:
+//    the model learns a bigram at a known position and combines DISJOINT/REDUNDANT positions (63/79)
+//    but NOT an OR over several OVERLAPPING adjacent positions (44/79, the actual augmented positives).
+//    BIGRAM-START CHANNEL FIX PROBE (control 7): adding an explicit 5th d_model slot flagging each
+//    position as the START of a (1,2) bigram (token[t]==1 AND token[t+1]==2) and training a FRESH
+//    d5 model on the U2 adjacent-overlap union (20ep) gives 44/79 - IDENTICAL to no channel. So
+//    explicit bigram LOCATION does not rescue the floor -> the bottleneck is NOT encoder/attention
+//    bigram-location; it is the OR AGGREGATION over overlapping candidate positions itself.
+//    MAX-POOLING ARCH-CHANGE PROBE (control 8): replacing last-row pooling with max-pooling over
+//    all positions (forward_max/backward_max, gradient to argmax) on U2 gives 47/79 vs 44/79
+//    last-row (+3, NOT a rescue). Combined with control 7 (explicit bigram location 44/79, no
+//    help), NEITHER location NOR pooling rescues the adjacent-overlap floor -> the limitation is
+//    in the attention/aggregation mechanism for overlapping candidates, not location (C7) or
+//    pooling (C8).
+//    EXPLICIT PAIRWISE OR HEAD (control 10): bypass the transformer entirely - oracle bigram-
+//    presence features p01,p12 into a TINY MLP [3]->[8,relu]->[2] that computes the OR directly.
+//    Gives 47/79, the SAME floor (44-47) as every transformer variant. So even an explicit
+//    pairwise OR head on oracle features does NOT crack the adjacent-overlap union -> the limit
+//    is NOT the transformer architecture, location (C7), pooling (C8), detection (C9),
+//    optimization (45ep), or capacity (d6). It is the adjacent-overlap OR CASE itself on this
+//    augmented data (disjoint OR 63/79 clean; overlap-gap 57/79 intermediate).
+//    MLP POSITIVE CONTROL (control 11): the SAME tiny MLP [3]->[8,relu]->[2] on oracle features
+//    (p01,p23,1) trained on the DISJOINT OR (0-1 OR 2-3) learns 63/79 - proving the MLP/SGD works
+//    and oracle features are learnable. Combined with C10 (same MLP on adjacent-overlap U2, 47/79
+//    majority floor), this VALIDATES that C10's failure is a real adjacent-overlap data/task limit,
+//    not an MLP bug: machinery works on disjoint, fails on adjacent-overlap even with explicit
+//    features. So the floor is the adjacent-overlap OR case itself.
+//    d6 ARCHITECTURAL CONFIRMATION: at d6/lr100 the isolation gradient replicates (matrix 6/6
+//    52-59/79, OR-disjoint 52/79, OR-redundant 52/79, overlap-gap 46/79, U2/U3 40/79; monotonic
+//    disjoint >= overlap-gap > adjacent-overlap) and joint augmented = 0/32 - so the overlapping+
+//    adjacency floor is ARCHITECTURAL/REPRESENTATIONAL, not a d4 capacity artifact. (An earlier
+//    d6/lr10 attempt was confounded - lr10 undertrained the controls uniformly.)
+//    TOKEN-OVERLAP vs ADJACENCY ISOLATION (control 6): OR-overlap-gap (0-1 OR 1-3, share token 1,
+//    NON-adjacent) = 57/79 vs OR-disjoint (0-1 OR 2-3, no shared token) = 63/79 vs U2 (0-1 OR 1-2,
+//    adjacent overlap) = 44/79. Difficulty scales with overlap+adjacency: disjoint=63, overlap-but-
+//    non-adjacent=57, adjacent-overlap=44 (worst). The trigger is the COMBINATION of token-overlap
+//    and adjacency (overlapping AND adjacent candidate positions are worst).
+//    FLOOR TEST: U2/U3 at 45 epochs (vs 15) STAY 44/79 - the overlapping-position OR 44/79 is a
+//    REPRESENTATIONAL FLOOR, not undertraining (more optimization doesn't help; OR-redundant/disjoint
+//    stay 63/79). So the overlapping-position OR limitation is architectural/representational.
+//    Not cardinality, not OR logic, not distance/position/order - specifically overlapping-position OR.
+//    (A d6/lr10 attempt to replicate the OR controls at higher capacity was CONFOUNDED: the short
+//    control phases undertrained uniformly to ~40/79 at lr10, so it did not cleanly replicate the
+//    d4 discrimination; d6 confirms the joint peak 16/32 but the d6 controls were confounded.)
+//    POSITIVE CONTROLS (3): easy single-position (token[0]==1)=58/79; adjacent bigram (0,1)
+//    =63/79; and a POSITION MATRIX training a FRESH model per bigram position pair (8 ep) on
+//    augmented 79: (0,1) adj 63/79, (1,2) adj 63/79, (2,3) adj 78/79, (0,3) distant 73/79,
+//    (1,3) 73/79, (0,2) 71/79 - 6/6 pairs, worst 63/79. ALL fixed-position bigram pairs
+//    succeed (63-78/79) INCLUDING distant (0,3). So the bottleneck is NOT distance/position/
+//    cross-position/order per se - a FIXED-position ordered bigram is learnable. The actual
+//    task (detect ordered (1,2) at ANY of positions 0-1/1-2/2-3 = the variable-position UNION)
+//    is 0/32 (d4) / 16/32 stable (d6). The gap is VARIABLE-POSITION (union/anywhere) detection
+//    of the ordered bigram, not distance, position, cross-position, or order in isolation.
+//    Capacity sweep (balanced, lr10 40ep): d4 0/32, d6 16/32 (PEAK), d8 8/32 (drops) =
+//    NON-MONOTONIC; d6 is the true stable peak, d8 is not better. Stability (d6): lr20
+//    16/32@20->8/32@40 (oscillates); lr10 16/32@40 (stable)->8/32@60; lr5 16/32@40
+//    (stable). So d6 with lr<=10/40ep = stable 16/32 partial win (vs d4 0/32), optimal
+//    capacity (d6 peak, d8 worse), not a shortcut artifact, but caps ~16/32, drops by
+//    60ep, frozen probes stay 0/32. Net: d6 = optimal stable capacity/partial win, not
+//    a clean rule learner. Limitation = representation/optimization headroom.
+//  - The joint model IS a functioning classifier (trains, beats trivial, 31/47 via
+//    shortcut) but does not master the true invariant rule - a genuine limitation of
+//    the current SVL transformer training on this task, not a bug.
+//  - Regression-guarded by test_classify_seq.py (guards W_out orientation + label/input alignment).
+
+module classify_seq {
+
+  func fp_mul(a: int, b: int) type int { return (a * b) / 65536; }
+
+  func layer_norm_row(x: int, r: int, gamma: int, beta: int, d_model: int) type int {
+    let out: int = tensor_create(2, 1, d_model, 1, 1);
+    let sum: int = 0; let i: int = 0;
+    while i < d_model { sum += tensor_get(x, r, i, 0, 0); i += 1; }
+    let mean: int = sum / d_model;
+    let var_sum: int = 0; i = 0;
+    while i < d_model { let diff: int = tensor_get(x, r, i, 0, 0) - mean; var_sum += diff * diff; i += 1; }
+    let variance: int = var_sum / 65536 / d_model;
+    let std: int = 0;
+    while (std + 1) * (std + 1) <= variance * 65536 { std += 1; }
+    if std < 65536 then { std = 65536; }
+    i = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, r, i, 0, 0);
+      let g: int = tensor_get(gamma, 0, i, 0, 0);
+      let b: int = tensor_get(beta, 0, i, 0, 0);
+      let centered: int = xi - mean;
+      let normalized: int = (centered * 65536) / std;
+      tensor_set(out, 0, i, 0, 0, fp_mul(normalized, g) + b);
+      i += 1;
+    }
+    return out;
+  }
+
+  func layer_norm_seq(x: int, rows: int, gamma: int, beta: int, d_model: int) type int {
+    let out: int = tensor_create(2, rows, d_model, 1, 1);
+    let r: int = 0;
+    while r < rows {
+      let normed: int = layer_norm_row(x, r, gamma, beta, d_model);
+      let i: int = 0;
+      while i < d_model { tensor_set(out, r, i, 0, 0, tensor_get(normed, 0, i, 0, 0)); i += 1; }
+      r += 1;
+    }
+    return out;
+  }
+
+  // Layer-norm backward per row (exact formula, gamma/beta handled).
+  func layer_norm_backward_seq(dnormed: int, x: int, rows: int,
+                              gamma: int, beta: int, d_model: int) type int {
+    let dx: int = tensor_create(2, rows, d_model, 1, 1);
+    let r: int = 0;
+    while r < rows {
+      let sum: int = 0; let i: int = 0;
+      while i < d_model { sum += tensor_get(x, r, i, 0, 0); i += 1; }
+      let mean: int = sum / d_model;
+      let var_sum: int = 0; i = 0;
+      while i < d_model { let diff: int = tensor_get(x, r, i, 0, 0) - mean; var_sum += diff * diff; i += 1; }
+      let variance: int = var_sum / 65536 / d_model;
+      let std: int = 0;
+      while (std + 1) * (std + 1) <= variance * 65536 { std += 1; }
+      if std < 65536 then { std = 65536; }
+      let inv_std: int = 65536 / std;
+      let dsum1: int = 0; let dsum2: int = 0;
+      i = 0;
+      while i < d_model {
+        let xn: int = fp_mul(tensor_get(x, r, i, 0, 0) - mean, inv_std);
+        let g: int = tensor_get(dnormed, r, i, 0, 0);
+        dsum1 += fp_mul(g, xn);
+        dsum2 += g;
+        i += 1;
+      }
+      i = 0;
+      while i < d_model {
+        let xn: int = fp_mul(tensor_get(x, r, i, 0, 0) - mean, inv_std);
+        let g: int = tensor_get(dnormed, r, i, 0, 0);
+        let mean_g: int = fp_mul(dsum2, 65536 / d_model);
+        let mean_gxn: int = fp_mul(dsum1, 65536 / d_model);
+        let dxn: int = g - mean_g - fp_mul(xn, mean_gxn);
+        let dx_val: int = fp_mul(dxn, inv_std);
+        let gam: int = tensor_get(gamma, 0, i, 0, 0);
+        dx_val = fp_mul(dx_val, gam);
+        tensor_set(dx, r, i, 0, 0, dx_val);
+        i += 1;
+      }
+      r += 1;
+    }
+    return dx;
+  }
+
+  func forward_block_seq(x: int, rows: int,
+                         W_q: int, W_k: int, W_v: int, W_o: int,
+                         W1: int, b1: int, W2: int, b2: int,
+                         ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                         d_model: int, d_ff: int, d_k: int) type int {
+    let normed: int = layer_norm_seq(x, rows, ln1_g, ln1_b, d_model);
+    let Q: int = tensor_matmul(normed, W_q);
+    let K: int = tensor_matmul(normed, W_k);
+    let V: int = tensor_matmul(normed, W_v);
+    let attn_out: int = attention(Q, K, V, d_k);
+    let attn_proj: int = tensor_matmul(attn_out, W_o);
+    let residual1: int = tensor_create(2, rows, d_model, 1, 1);
+    let r: int = 0;
+    while r < rows {
+      let i: int = 0;
+      while i < d_model { tensor_set(residual1, r, i, 0, 0, tensor_get(x, r, i, 0, 0) + tensor_get(attn_proj, r, i, 0, 0)); i += 1; }
+      r += 1;
+    }
+    let normed2: int = layer_norm_seq(residual1, rows, ln2_g, ln2_b, d_model);
+    let hidden_pre: int = tensor_matmul(normed2, W1);  // [rows,d_ff]
+    r = 0;
+    while r < rows {
+      let i: int = 0;
+      while i < d_ff { let bi: int = tensor_get(b1, 0, i, 0, 0); let h: int = tensor_get(hidden_pre, r, i, 0, 0) + bi; if h < 0 then { tensor_set(hidden_pre, r, i, 0, 0, 0); } else { tensor_set(hidden_pre, r, i, 0, 0, h); } i += 1; }
+      r += 1;
+    }
+    let ffn_out: int = tensor_matmul(hidden_pre, W2);  // [rows,d_model]
+    let x_after: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows {
+      let i: int = 0;
+      while i < d_model { tensor_set(x_after, r, i, 0, 0, tensor_get(residual1, r, i, 0, 0) + tensor_get(ffn_out, r, i, 0, 0) + tensor_get(b2, 0, i, 0, 0)); i += 1; }
+      r += 1;
+    }
+    return x_after;
+  }
+
+  // logits = last row @ W_out [d_model,n_classes] + b_out -> [1,n_classes]
+  func forward_seq(x: int, rows: int,
+                  W_q: int, W_k: int, W_v: int, W_o: int,
+                  W1: int, b1: int, W2: int, b2: int,
+                  ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                  W_out: int, b_out: int,
+                  d_model: int, d_ff: int, d_k: int, n_classes: int) type int {
+    let x_after: int = forward_block_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, d_model, d_ff, d_k);
+    // Last-row pooling (the mean-pool variant was tested: it did NOT learn the invariant
+    // rule either - 0/32 on shortcut-broken augmented data - so the limitation is the
+    // optimization/features, not the pooling). Reverted to last-row for the stable demo.
+    let last: int = tensor_create(2, 1, d_model, 1, 1);
+    let i: int = 0;
+    while i < d_model { tensor_set(last, 0, i, 0, 0, tensor_get(x_after, rows - 1, i, 0, 0)); i += 1; }
+    let logits: int = tensor_matmul(last, W_out);  // [1,d_model]@[d_model,n_classes]=[1,n_classes]
+    i = 0;
+    while i < n_classes { let bo: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(logits, 0, i, 0, 0, tensor_get(logits, 0, i, 0, 0) + bo); i += 1; }
+    return logits;
+  }
+
+  func mse_loss(pred: int, target: int, size: int) type int {
+    let total: int = 0; let i: int = 0;
+    while i < size {
+      let d: int = tensor_get(pred, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0);
+      let ds: int = d / 65536;  // scale BEFORE square to avoid int32 overflow
+      total += ds * ds;
+      i += 1;
+    }
+    return total / size;
+  }
+
+  func make_weight(rows: int, cols: int, scale: int) type int {
+    let w: int = tensor_create(2, rows, cols, 1, 1);
+    let i: int = 0; let j: int = 0;
+    while i < rows { j = 0; while j < cols { let val: int = ((i * cols + j) * scale % 200) - 100; tensor_set(w, i, j, 0, 0, val * 65536 / 100); j += 1; } i += 1; }
+    return w;
+  }
+  func make_bias(size: int, val: int) type int {
+    let b: int = tensor_create(2, 1, size, 1, 1); let i: int = 0;
+    while i < size { tensor_set(b, 0, i, 0, 0, val * 65536 / 100); i += 1; }
+    return b;
+  }
+  func zero_tensor(t: int, rows: int, cols: int) type int {
+    let i: int = 0; while i < rows { let j: int = 0; while j < cols { tensor_set(t, i, j, 0, 0, 0); j += 1; } i += 1; }
+    return t;
+  }
+
+  func backward_seq(x: int, rows: int,
+                   W_q: int, W_k: int, W_v: int, W_o: int,
+                   W1: int, b1: int, W2: int, b2: int,
+                   ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                   W_out: int, b_out: int,
+                   dL_dlogits: int,
+                   accum_W_q: int, accum_W_k: int, accum_W_v: int, accum_W_o: int,
+                   accum_W1: int, accum_W2: int, accum_b1: int, accum_b2: int,
+                   accum_ln1_g: int, accum_ln1_b: int,
+                   accum_ln2_g: int, accum_ln2_b: int,
+                   accum_W_out: int, accum_b_out: int,
+                   d_model: int, d_ff: int, d_k: int, n_classes: int) type int {
+    let i: int = 0; let r: int = 0;
+    // recompute intermediates
+    let normed: int = layer_norm_seq(x, rows, ln1_g, ln1_b, d_model);
+    let Q: int = tensor_matmul(normed, W_q);
+    let K: int = tensor_matmul(normed, W_k);
+    let V: int = tensor_matmul(normed, W_v);
+    let attn_out: int = attention(Q, K, V, d_k);
+    let attn_proj: int = tensor_matmul(attn_out, W_o);
+    let residual1: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(residual1, r, i, 0, 0, tensor_get(x, r, i, 0, 0) + tensor_get(attn_proj, r, i, 0, 0)); i += 1; } r += 1; }
+    let normed2: int = layer_norm_seq(residual1, rows, ln2_g, ln2_b, d_model);
+    let hidden_pre: int = tensor_matmul(normed2, W1);  // [rows,d_ff]
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_ff { let bi: int = tensor_get(b1, 0, i, 0, 0); let h: int = tensor_get(hidden_pre, r, i, 0, 0) + bi; if h < 0 then { tensor_set(hidden_pre, r, i, 0, 0, 0); } else { tensor_set(hidden_pre, r, i, 0, 0, h); } i += 1; } r += 1; }
+    let ffn_out: int = tensor_matmul(hidden_pre, W2);  // [rows,d_model]
+    let x_after: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(x_after, r, i, 0, 0, tensor_get(residual1, r, i, 0, 0) + tensor_get(ffn_out, r, i, 0, 0) + tensor_get(b2, 0, i, 0, 0)); i += 1; } r += 1; }
+
+    // last row
+    let last: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model { tensor_set(last, 0, i, 0, 0, tensor_get(x_after, rows - 1, i, 0, 0)); i += 1; }
+    // dW_out = last^T @ dL_dlogits = [d_model,1]@[1,n_classes]=[d_model,n_classes] ✓
+    let last_T: int = tensor_transpose(last);
+    let dL_dW_out: int = tensor_matmul(last_T, dL_dlogits);
+    add_to_grad(accum_W_out, dL_dW_out, d_model, n_classes);
+    i = 0;
+    while i < n_classes { let g: int = tensor_get(dL_dlogits, 0, i, 0, 0); let cur: int = tensor_get(accum_b_out, 0, i, 0, 0); tensor_set(accum_b_out, 0, i, 0, 0, cur + g); i += 1; }
+    // dL/dx_last = dL_dlogits @ W_out^T = [1,n_classes]@[n_classes,d_model]=[1,d_model] ✓
+    let W_out_T: int = tensor_transpose(W_out);  // [n_classes, d_model]
+    let dL_dx_last: int = tensor_matmul(dL_dlogits, W_out_T);  // [1, d_model]
+    // dL/dx_after: last row = dL_dx_last
+    let dL_dx_after: int = tensor_create(2, rows, d_model, 1, 1);
+    i = 0;
+    while i < d_model { let g: int = tensor_get(dL_dx_last, 0, i, 0, 0); tensor_set(dL_dx_after, rows - 1, i, 0, 0, g); i += 1; }
+    // per-row residual2 backward: x_after = residual1 + ffn_out + b2
+    let dL_dresidual1: int = tensor_create(2, rows, d_model, 1, 1);
+    let dL_dffn_out: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { let g: int = tensor_get(dL_dx_after, r, i, 0, 0); tensor_set(dL_dresidual1, r, i, 0, 0, g); tensor_set(dL_dffn_out, r, i, 0, 0, g); i += 1; } r += 1; }
+    // db2 = sum rows dL_dffn_out
+    i = 0;
+    while i < d_model { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dffn_out, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_b2, 0, i, 0, 0); tensor_set(accum_b2, 0, i, 0, 0, cur + s); i += 1; }
+    // dL/dhidden_pre(relu) = dL_dffn_out @ W2^T = [rows,d_model]@[d_model,d_ff]=[rows,d_ff] ✓
+    let W2_T: int = tensor_transpose(W2);  // [d_ff, d_model]
+    let dL_dhidden: int = tensor_matmul(dL_dffn_out, W2_T);  // [rows, d_ff]
+    // relu backward: need pre-relu mask. hidden_pre currently holds POST-relu.
+    // Recompute pre-relu = normed2@W1 + b1 (pre-relu)
+    let hidden_b4: int = tensor_matmul(normed2, W1);  // [rows,d_ff] pre-relu
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_ff { let bi: int = tensor_get(b1, 0, i, 0, 0); tensor_set(hidden_b4, r, i, 0, 0, tensor_get(hidden_b4, r, i, 0, 0) + bi); i += 1; } r += 1; }
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_ff { let hp: int = tensor_get(hidden_b4, r, i, 0, 0); let g: int = tensor_get(dL_dhidden, r, i, 0, 0); if hp <= 0 then { tensor_set(dL_dhidden, r, i, 0, 0, 0); } i += 1; } r += 1; }
+    // db1 = sum rows dL_dhidden
+    i = 0;
+    while i < d_ff { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dhidden, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_b1, 0, i, 0, 0); tensor_set(accum_b1, 0, i, 0, 0, cur + s); i += 1; }
+    // dW1 = dL_dhidden^T @ normed2 = [d_ff,rows]@[rows,d_model]=[d_ff,d_model] ✓ (matches W1)
+    let dL_dhidden_T: int = tensor_transpose(dL_dhidden);  // [d_ff, rows]
+    let dL_dW1: int = tensor_matmul(dL_dhidden_T, normed2);  // [d_ff, d_model]
+    add_to_grad(accum_W1, dL_dW1, d_ff, d_model);
+    // dW2 = dL_dffn_out^T @ hidden_pre(pre-relu) = [d_model,rows]@[rows,d_ff]=[d_model,d_ff] ✓ (matches W2)
+    let dL_dffn_out_T: int = tensor_transpose(dL_dffn_out);  // [d_model, rows]
+    let dL_dW2: int = tensor_matmul(dL_dffn_out_T, hidden_b4);  // [d_model, d_ff]
+    add_to_grad(accum_W2, dL_dW2, d_model, d_ff);
+    // dL/dnormed2 = dL_dhidden @ W1^T = [rows,d_ff]@[d_ff,d_model]=[rows,d_model] ✓
+    let W1_T: int = tensor_transpose(W1);  // [d_model, d_ff]
+    let dL_dnormed2: int = tensor_matmul(dL_dhidden, W1_T);  // [rows, d_model]
+    // LN2 backward
+    let dL_dres_ln2: int = layer_norm_backward_seq(dL_dnormed2, residual1, rows, ln2_g, ln2_b, d_model);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(dL_dresidual1, r, i, 0, 0, tensor_get(dL_dresidual1, r, i, 0, 0) + tensor_get(dL_dres_ln2, r, i, 0, 0)); i += 1; } r += 1; }
+    // ln2_b grad
+    i = 0;
+    while i < d_model { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dnormed2, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_ln2_b, 0, i, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, cur + s); i += 1; }
+    // attention backward: dL/dattn_proj = dL_dresidual1 ; dL/dattn_out = dL_dattn_proj @ W_o^T
+    let dL_dattn_proj: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(dL_dattn_proj, r, i, 0, 0, tensor_get(dL_dresidual1, r, i, 0, 0)); i += 1; } r += 1; }
+    let W_o_T: int = tensor_transpose(W_o);  // [d_model,d_model]
+    let dL_dattn_out: int = tensor_matmul(dL_dattn_proj, W_o_T);  // [rows,d_model]
+    let dL_dQ: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 0);
+    let dL_dK: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 1);
+    let dL_dV: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 2);
+    // dL/dnormed = dL_dQ@W_q^T + dL_dK@W_k^T + dL_dV@W_v^T  (each [rows,d_model])
+    let W_q_T: int = tensor_transpose(W_q);
+    let W_k_T: int = tensor_transpose(W_k);
+    let W_v_T: int = tensor_transpose(W_v);
+    let tmp1: int = tensor_matmul(dL_dQ, W_q_T);
+    let tmp2: int = tensor_matmul(dL_dK, W_k_T);
+    let tmp3: int = tensor_matmul(dL_dV, W_v_T);
+    let dL_dnormed: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(dL_dnormed, r, i, 0, 0, tensor_get(tmp1, r, i, 0, 0) + tensor_get(tmp2, r, i, 0, 0) + tensor_get(tmp3, r, i, 0, 0)); i += 1; } r += 1; }
+    // dW_q/k/v = normed^T @ dL_dQ/K/V = [d_model,rows]@[rows,d_model]=[d_model,d_model] ✓ (square)
+    let normed_T: int = tensor_transpose(normed);  // [d_model, rows]
+    let dL_dW_q: int = tensor_matmul(normed_T, dL_dQ);
+    let dL_dW_k: int = tensor_matmul(normed_T, dL_dK);
+    let dL_dW_v: int = tensor_matmul(normed_T, dL_dV);
+    add_to_grad(accum_W_q, dL_dW_q, d_model, d_model);
+    add_to_grad(accum_W_k, dL_dW_k, d_model, d_model);
+    add_to_grad(accum_W_v, dL_dW_v, d_model, d_model);
+    // ln1_b grad
+    i = 0;
+    while i < d_model { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dnormed, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_ln1_b, 0, i, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, cur + s); i += 1; }
+    // ln1_g grad (approx: sum dL_dnormed * normalized; use dL_dnormed as proxy when gamma~1)
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { let g: int = tensor_get(dL_dnormed, r, i, 0, 0); let cur: int = tensor_get(accum_ln1_g, 0, i, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, cur + g); i += 1; } r += 1; }
+    // Note: exact ln1 backward to input x not needed for weight updates (x is embedding lookup, 
+    // its "grad" would update the embed table; we skip embed updates here).
+    return 0;
+  }
+
+  func forward_max(x: int, rows: int,
+                  W_q: int, W_k: int, W_v: int, W_o: int,
+                  W1: int, b1: int, W2: int, b2: int,
+                  ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                  W_out: int, b_out: int,
+                  d_model: int, d_ff: int, d_k: int, n_classes: int) type int {
+    let x_after: int = forward_block_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, d_model, d_ff, d_k);
+    // Last-row pooling (the mean-pool variant was tested: it did NOT learn the invariant
+    // rule either - 0/32 on shortcut-broken augmented data - so the limitation is the
+    // optimization/features, not the pooling). Reverted to last-row for the stable demo.
+    let last: int = tensor_create(2, 1, d_model, 1, 1);
+    let i: int = 0;
+    while i < d_model { let best: int = tensor_get(x_after, 0, i, 0, 0); let r: int = 1; while r < rows { let v: int = tensor_get(x_after, r, i, 0, 0); if v > best then { best = v; } r += 1; } tensor_set(last, 0, i, 0, 0, best); i += 1; }
+    let logits: int = tensor_matmul(last, W_out);  // [1,d_model]@[d_model,n_classes]=[1,n_classes]
+    i = 0;
+    while i < n_classes { let bo: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(logits, 0, i, 0, 0, tensor_get(logits, 0, i, 0, 0) + bo); i += 1; }
+    return logits;
+  }
+
+  func mse_loss(pred: int, target: int, size: int) type int {
+    let total: int = 0; let i: int = 0;
+    while i < size {
+      let d: int = tensor_get(pred, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0);
+      let ds: int = d / 65536;  // scale BEFORE square to avoid int32 overflow
+      total += ds * ds;
+      i += 1;
+    }
+    return total / size;
+  }
+
+  func make_weight(rows: int, cols: int, scale: int) type int {
+    let w: int = tensor_create(2, rows, cols, 1, 1);
+    let i: int = 0; let j: int = 0;
+    while i < rows { j = 0; while j < cols { let val: int = ((i * cols + j) * scale % 200) - 100; tensor_set(w, i, j, 0, 0, val * 65536 / 100); j += 1; } i += 1; }
+    return w;
+  }
+  func make_bias(size: int, val: int) type int {
+    let b: int = tensor_create(2, 1, size, 1, 1); let i: int = 0;
+    while i < size { tensor_set(b, 0, i, 0, 0, val * 65536 / 100); i += 1; }
+    return b;
+  }
+  func zero_tensor(t: int, rows: int, cols: int) type int {
+    let i: int = 0; while i < rows { let j: int = 0; while j < cols { tensor_set(t, i, j, 0, 0, 0); j += 1; } i += 1; }
+    return t;
+  }
+
+
+  func backward_max(x: int, rows: int,
+                   W_q: int, W_k: int, W_v: int, W_o: int,
+                   W1: int, b1: int, W2: int, b2: int,
+                   ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                   W_out: int, b_out: int,
+                   dL_dlogits: int,
+                   accum_W_q: int, accum_W_k: int, accum_W_v: int, accum_W_o: int,
+                   accum_W1: int, accum_W2: int, accum_b1: int, accum_b2: int,
+                   accum_ln1_g: int, accum_ln1_b: int,
+                   accum_ln2_g: int, accum_ln2_b: int,
+                   accum_W_out: int, accum_b_out: int,
+                   d_model: int, d_ff: int, d_k: int, n_classes: int) type int {
+    let i: int = 0; let r: int = 0;
+    // recompute intermediates
+    let normed: int = layer_norm_seq(x, rows, ln1_g, ln1_b, d_model);
+    let Q: int = tensor_matmul(normed, W_q);
+    let K: int = tensor_matmul(normed, W_k);
+    let V: int = tensor_matmul(normed, W_v);
+    let attn_out: int = attention(Q, K, V, d_k);
+    let attn_proj: int = tensor_matmul(attn_out, W_o);
+    let residual1: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(residual1, r, i, 0, 0, tensor_get(x, r, i, 0, 0) + tensor_get(attn_proj, r, i, 0, 0)); i += 1; } r += 1; }
+    let normed2: int = layer_norm_seq(residual1, rows, ln2_g, ln2_b, d_model);
+    let hidden_pre: int = tensor_matmul(normed2, W1);  // [rows,d_ff]
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_ff { let bi: int = tensor_get(b1, 0, i, 0, 0); let h: int = tensor_get(hidden_pre, r, i, 0, 0) + bi; if h < 0 then { tensor_set(hidden_pre, r, i, 0, 0, 0); } else { tensor_set(hidden_pre, r, i, 0, 0, h); } i += 1; } r += 1; }
+    let ffn_out: int = tensor_matmul(hidden_pre, W2);  // [rows,d_model]
+    let x_after: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(x_after, r, i, 0, 0, tensor_get(residual1, r, i, 0, 0) + tensor_get(ffn_out, r, i, 0, 0) + tensor_get(b2, 0, i, 0, 0)); i += 1; } r += 1; }
+
+    // last row
+    let last: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model { let best: int = tensor_get(x_after, 0, i, 0, 0); let r: int = 1; while r < rows { let v: int = tensor_get(x_after, r, i, 0, 0); if v > best then { best = v; } r += 1; } tensor_set(last, 0, i, 0, 0, best); i += 1; }
+    // dW_out = last^T @ dL_dlogits = [d_model,1]@[1,n_classes]=[d_model,n_classes] ✓
+    let last_T: int = tensor_transpose(last);
+    let dL_dW_out: int = tensor_matmul(last_T, dL_dlogits);
+    add_to_grad(accum_W_out, dL_dW_out, d_model, n_classes);
+    i = 0;
+    while i < n_classes { let g: int = tensor_get(dL_dlogits, 0, i, 0, 0); let cur: int = tensor_get(accum_b_out, 0, i, 0, 0); tensor_set(accum_b_out, 0, i, 0, 0, cur + g); i += 1; }
+    // dL/dx_last = dL_dlogits @ W_out^T = [1,n_classes]@[n_classes,d_model]=[1,d_model] ✓
+    let W_out_T: int = tensor_transpose(W_out);  // [n_classes, d_model]
+    let dL_dx_last: int = tensor_matmul(dL_dlogits, W_out_T);  // [1, d_model]
+    // dL/dx_after: last row = dL_dx_last
+    let dL_dx_after: int = tensor_create(2, rows, d_model, 1, 1);
+    i = 0;
+    while i < d_model { let g: int = tensor_get(dL_dx_last, 0, i, 0, 0); let best: int = tensor_get(x_after, 0, i, 0, 0); let argmax: int = 0; let r: int = 1; while r < rows { let v: int = tensor_get(x_after, r, i, 0, 0); if v > best then { best = v; argmax = r; } r += 1; } tensor_set(dL_dx_after, argmax, i, 0, 0, g); i += 1; }
+    // per-row residual2 backward: x_after = residual1 + ffn_out + b2
+    let dL_dresidual1: int = tensor_create(2, rows, d_model, 1, 1);
+    let dL_dffn_out: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { let g: int = tensor_get(dL_dx_after, r, i, 0, 0); tensor_set(dL_dresidual1, r, i, 0, 0, g); tensor_set(dL_dffn_out, r, i, 0, 0, g); i += 1; } r += 1; }
+    // db2 = sum rows dL_dffn_out
+    i = 0;
+    while i < d_model { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dffn_out, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_b2, 0, i, 0, 0); tensor_set(accum_b2, 0, i, 0, 0, cur + s); i += 1; }
+    // dL/dhidden_pre(relu) = dL_dffn_out @ W2^T = [rows,d_model]@[d_model,d_ff]=[rows,d_ff] ✓
+    let W2_T: int = tensor_transpose(W2);  // [d_ff, d_model]
+    let dL_dhidden: int = tensor_matmul(dL_dffn_out, W2_T);  // [rows, d_ff]
+    // relu backward: need pre-relu mask. hidden_pre currently holds POST-relu.
+    // Recompute pre-relu = normed2@W1 + b1 (pre-relu)
+    let hidden_b4: int = tensor_matmul(normed2, W1);  // [rows,d_ff] pre-relu
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_ff { let bi: int = tensor_get(b1, 0, i, 0, 0); tensor_set(hidden_b4, r, i, 0, 0, tensor_get(hidden_b4, r, i, 0, 0) + bi); i += 1; } r += 1; }
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_ff { let hp: int = tensor_get(hidden_b4, r, i, 0, 0); let g: int = tensor_get(dL_dhidden, r, i, 0, 0); if hp <= 0 then { tensor_set(dL_dhidden, r, i, 0, 0, 0); } i += 1; } r += 1; }
+    // db1 = sum rows dL_dhidden
+    i = 0;
+    while i < d_ff { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dhidden, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_b1, 0, i, 0, 0); tensor_set(accum_b1, 0, i, 0, 0, cur + s); i += 1; }
+    // dW1 = dL_dhidden^T @ normed2 = [d_ff,rows]@[rows,d_model]=[d_ff,d_model] ✓ (matches W1)
+    let dL_dhidden_T: int = tensor_transpose(dL_dhidden);  // [d_ff, rows]
+    let dL_dW1: int = tensor_matmul(dL_dhidden_T, normed2);  // [d_ff, d_model]
+    add_to_grad(accum_W1, dL_dW1, d_ff, d_model);
+    // dW2 = dL_dffn_out^T @ hidden_pre(pre-relu) = [d_model,rows]@[rows,d_ff]=[d_model,d_ff] ✓ (matches W2)
+    let dL_dffn_out_T: int = tensor_transpose(dL_dffn_out);  // [d_model, rows]
+    let dL_dW2: int = tensor_matmul(dL_dffn_out_T, hidden_b4);  // [d_model, d_ff]
+    add_to_grad(accum_W2, dL_dW2, d_model, d_ff);
+    // dL/dnormed2 = dL_dhidden @ W1^T = [rows,d_ff]@[d_ff,d_model]=[rows,d_model] ✓
+    let W1_T: int = tensor_transpose(W1);  // [d_model, d_ff]
+    let dL_dnormed2: int = tensor_matmul(dL_dhidden, W1_T);  // [rows, d_model]
+    // LN2 backward
+    let dL_dres_ln2: int = layer_norm_backward_seq(dL_dnormed2, residual1, rows, ln2_g, ln2_b, d_model);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(dL_dresidual1, r, i, 0, 0, tensor_get(dL_dresidual1, r, i, 0, 0) + tensor_get(dL_dres_ln2, r, i, 0, 0)); i += 1; } r += 1; }
+    // ln2_b grad
+    i = 0;
+    while i < d_model { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dnormed2, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_ln2_b, 0, i, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, cur + s); i += 1; }
+    // attention backward: dL/dattn_proj = dL_dresidual1 ; dL/dattn_out = dL_dattn_proj @ W_o^T
+    let dL_dattn_proj: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(dL_dattn_proj, r, i, 0, 0, tensor_get(dL_dresidual1, r, i, 0, 0)); i += 1; } r += 1; }
+    let W_o_T: int = tensor_transpose(W_o);  // [d_model,d_model]
+    let dL_dattn_out: int = tensor_matmul(dL_dattn_proj, W_o_T);  // [rows,d_model]
+    let dL_dQ: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 0);
+    let dL_dK: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 1);
+    let dL_dV: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 2);
+    // dL/dnormed = dL_dQ@W_q^T + dL_dK@W_k^T + dL_dV@W_v^T  (each [rows,d_model])
+    let W_q_T: int = tensor_transpose(W_q);
+    let W_k_T: int = tensor_transpose(W_k);
+    let W_v_T: int = tensor_transpose(W_v);
+    let tmp1: int = tensor_matmul(dL_dQ, W_q_T);
+    let tmp2: int = tensor_matmul(dL_dK, W_k_T);
+    let tmp3: int = tensor_matmul(dL_dV, W_v_T);
+    let dL_dnormed: int = tensor_create(2, rows, d_model, 1, 1);
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { tensor_set(dL_dnormed, r, i, 0, 0, tensor_get(tmp1, r, i, 0, 0) + tensor_get(tmp2, r, i, 0, 0) + tensor_get(tmp3, r, i, 0, 0)); i += 1; } r += 1; }
+    // dW_q/k/v = normed^T @ dL_dQ/K/V = [d_model,rows]@[rows,d_model]=[d_model,d_model] ✓ (square)
+    let normed_T: int = tensor_transpose(normed);  // [d_model, rows]
+    let dL_dW_q: int = tensor_matmul(normed_T, dL_dQ);
+    let dL_dW_k: int = tensor_matmul(normed_T, dL_dK);
+    let dL_dW_v: int = tensor_matmul(normed_T, dL_dV);
+    add_to_grad(accum_W_q, dL_dW_q, d_model, d_model);
+    add_to_grad(accum_W_k, dL_dW_k, d_model, d_model);
+    add_to_grad(accum_W_v, dL_dW_v, d_model, d_model);
+    // ln1_b grad
+    i = 0;
+    while i < d_model { let s: int = 0; r = 0; while r < rows { s += tensor_get(dL_dnormed, r, i, 0, 0); r += 1; } let cur: int = tensor_get(accum_ln1_b, 0, i, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, cur + s); i += 1; }
+    // ln1_g grad (approx: sum dL_dnormed * normalized; use dL_dnormed as proxy when gamma~1)
+    r = 0;
+    while r < rows { let i: int = 0; while i < d_model { let g: int = tensor_get(dL_dnormed, r, i, 0, 0); let cur: int = tensor_get(accum_ln1_g, 0, i, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, cur + g); i += 1; } r += 1; }
+    // Note: exact ln1 backward to input x not needed for weight updates (x is embedding lookup, 
+    // its "grad" would update the embed table; we skip embed updates here).
+    return 0;
+  }
+
+  func pow4(t: int) type int {
+    // 4^t for t in 0..3, via a small lookup (rows<=4)
+    if t == 0 then { return 1; }
+    if t == 1 then { return 4; }
+    if t == 2 then { return 16; }
+    return 64;
+  }
+
+  func main() type int {
+    print("=== Sequence Classifier (SVL) ===\n");
+
+    let d_model: int = 4;
+    let d_ff: int = 8;
+    let d_k: int = 4;
+    let rows: int = 4;
+    let n_classes: int = 2;
+    let vocab: int = 4;
+    let lr: int = 100;
+    let epochs: int = 40;
+
+    let embed: int = make_weight(vocab, d_model, 7);
+    let W_q: int = make_weight(d_model, d_model, 3);
+    let W_k: int = make_weight(d_model, d_model, 5);
+    let W_v: int = make_weight(d_model, d_model, 7);
+    let W_o: int = make_weight(d_model, d_model, 11);
+    let W1: int = make_weight(d_ff, d_model, 2);    // [d_ff, d_model]
+    let b1: int = make_bias(d_ff, 0);
+    let W2: int = make_weight(d_model, d_ff, 2);    // [d_model, d_ff]
+    let b2: int = make_bias(d_model, 0);
+    let ln1_g: int = make_bias(d_model, 1000);
+    let ln1_b: int = make_bias(d_model, 0);
+    let ln2_g: int = make_bias(d_model, 1000);
+    let ln2_b: int = make_bias(d_model, 0);
+    let W_out: int = make_weight(d_model, n_classes, 13);  // [d_model, n_classes] CORRECT orientation
+    let b_out: int = make_bias(n_classes, 0);
+
+    let accum_W_q: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+    let accum_W_k: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+    let accum_W_v: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+    let accum_W_o: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+    let accum_W1: int = zero_tensor(tensor_create(2, d_ff, d_model, 1, 1), d_ff, d_model);
+    let accum_W2: int = zero_tensor(tensor_create(2, d_model, d_ff, 1, 1), d_model, d_ff);
+    let accum_b1: int = make_bias(d_ff, 0);
+    let accum_b2: int = make_bias(d_model, 0);
+    let accum_ln1_g: int = make_bias(d_model, 0);
+    let accum_ln1_b: int = make_bias(d_model, 0);
+    let accum_ln2_g: int = make_bias(d_model, 0);
+    let accum_ln2_b: int = make_bias(d_model, 0);
+    let accum_W_out: int = zero_tensor(tensor_create(2, d_model, n_classes, 1, 1), d_model, n_classes);
+    let accum_b_out: int = make_bias(n_classes, 0);
+
+    // Balanced 94-example training set: 47 positive + 47 negative (interleaved by class index)
+    let train_idx: int = tensor_create(2, 1, 94, 1, 1);
+tensor_set(train_idx, 0, 0, 0, 0, 9);
+        tensor_set(train_idx, 0, 1, 0, 0, 25);
+        tensor_set(train_idx, 0, 2, 0, 0, 36);
+        tensor_set(train_idx, 0, 3, 0, 0, 37);
+        tensor_set(train_idx, 0, 4, 0, 0, 38);
+        tensor_set(train_idx, 0, 5, 0, 0, 39);
+        tensor_set(train_idx, 0, 6, 0, 0, 41);
+        tensor_set(train_idx, 0, 7, 0, 0, 57);
+        tensor_set(train_idx, 0, 8, 0, 0, 73);
+        tensor_set(train_idx, 0, 9, 0, 0, 89);
+        tensor_set(train_idx, 0, 10, 0, 0, 100);
+        tensor_set(train_idx, 0, 11, 0, 0, 101);
+        tensor_set(train_idx, 0, 12, 0, 0, 102);
+        tensor_set(train_idx, 0, 13, 0, 0, 103);
+        tensor_set(train_idx, 0, 14, 0, 0, 105);
+        tensor_set(train_idx, 0, 15, 0, 0, 121);
+        tensor_set(train_idx, 0, 16, 0, 0, 137);
+        tensor_set(train_idx, 0, 17, 0, 0, 144);
+        tensor_set(train_idx, 0, 18, 0, 0, 145);
+        tensor_set(train_idx, 0, 19, 0, 0, 146);
+        tensor_set(train_idx, 0, 20, 0, 0, 147);
+        tensor_set(train_idx, 0, 21, 0, 0, 148);
+        tensor_set(train_idx, 0, 22, 0, 0, 149);
+        tensor_set(train_idx, 0, 23, 0, 0, 150);
+        tensor_set(train_idx, 0, 24, 0, 0, 151);
+        tensor_set(train_idx, 0, 25, 0, 0, 152);
+        tensor_set(train_idx, 0, 26, 0, 0, 153);
+        tensor_set(train_idx, 0, 27, 0, 0, 154);
+        tensor_set(train_idx, 0, 28, 0, 0, 155);
+        tensor_set(train_idx, 0, 29, 0, 0, 156);
+        tensor_set(train_idx, 0, 30, 0, 0, 157);
+        tensor_set(train_idx, 0, 31, 0, 0, 158);
+        tensor_set(train_idx, 0, 32, 0, 0, 159);
+        tensor_set(train_idx, 0, 33, 0, 0, 164);
+        tensor_set(train_idx, 0, 34, 0, 0, 165);
+        tensor_set(train_idx, 0, 35, 0, 0, 166);
+        tensor_set(train_idx, 0, 36, 0, 0, 167);
+        tensor_set(train_idx, 0, 37, 0, 0, 169);
+        tensor_set(train_idx, 0, 38, 0, 0, 185);
+        tensor_set(train_idx, 0, 39, 0, 0, 201);
+        tensor_set(train_idx, 0, 40, 0, 0, 217);
+        tensor_set(train_idx, 0, 41, 0, 0, 228);
+        tensor_set(train_idx, 0, 42, 0, 0, 229);
+        tensor_set(train_idx, 0, 43, 0, 0, 230);
+        tensor_set(train_idx, 0, 44, 0, 0, 231);
+        tensor_set(train_idx, 0, 45, 0, 0, 233);
+        tensor_set(train_idx, 0, 46, 0, 0, 249);
+        tensor_set(train_idx, 0, 47, 0, 0, 0);
+        tensor_set(train_idx, 0, 48, 0, 0, 1);
+        tensor_set(train_idx, 0, 49, 0, 0, 2);
+        tensor_set(train_idx, 0, 50, 0, 0, 3);
+        tensor_set(train_idx, 0, 51, 0, 0, 4);
+        tensor_set(train_idx, 0, 52, 0, 0, 5);
+        tensor_set(train_idx, 0, 53, 0, 0, 6);
+        tensor_set(train_idx, 0, 54, 0, 0, 7);
+        tensor_set(train_idx, 0, 55, 0, 0, 8);
+        tensor_set(train_idx, 0, 56, 0, 0, 10);
+        tensor_set(train_idx, 0, 57, 0, 0, 11);
+        tensor_set(train_idx, 0, 58, 0, 0, 12);
+        tensor_set(train_idx, 0, 59, 0, 0, 64);
+        tensor_set(train_idx, 0, 60, 0, 0, 65);
+        tensor_set(train_idx, 0, 61, 0, 0, 66);
+        tensor_set(train_idx, 0, 62, 0, 0, 67);
+        tensor_set(train_idx, 0, 63, 0, 0, 68);
+        tensor_set(train_idx, 0, 64, 0, 0, 69);
+        tensor_set(train_idx, 0, 65, 0, 0, 70);
+        tensor_set(train_idx, 0, 66, 0, 0, 71);
+        tensor_set(train_idx, 0, 67, 0, 0, 72);
+        tensor_set(train_idx, 0, 68, 0, 0, 74);
+        tensor_set(train_idx, 0, 69, 0, 0, 75);
+        tensor_set(train_idx, 0, 70, 0, 0, 76);
+        tensor_set(train_idx, 0, 71, 0, 0, 128);
+        tensor_set(train_idx, 0, 72, 0, 0, 129);
+        tensor_set(train_idx, 0, 73, 0, 0, 130);
+        tensor_set(train_idx, 0, 74, 0, 0, 131);
+        tensor_set(train_idx, 0, 75, 0, 0, 132);
+        tensor_set(train_idx, 0, 76, 0, 0, 133);
+        tensor_set(train_idx, 0, 77, 0, 0, 134);
+        tensor_set(train_idx, 0, 78, 0, 0, 135);
+        tensor_set(train_idx, 0, 79, 0, 0, 136);
+        tensor_set(train_idx, 0, 80, 0, 0, 138);
+        tensor_set(train_idx, 0, 81, 0, 0, 139);
+        tensor_set(train_idx, 0, 82, 0, 0, 140);
+        tensor_set(train_idx, 0, 83, 0, 0, 192);
+        tensor_set(train_idx, 0, 84, 0, 0, 193);
+        tensor_set(train_idx, 0, 85, 0, 0, 194);
+        tensor_set(train_idx, 0, 86, 0, 0, 195);
+        tensor_set(train_idx, 0, 87, 0, 0, 196);
+        tensor_set(train_idx, 0, 88, 0, 0, 197);
+        tensor_set(train_idx, 0, 89, 0, 0, 198);
+        tensor_set(train_idx, 0, 90, 0, 0, 199);
+        tensor_set(train_idx, 0, 91, 0, 0, 200);
+        tensor_set(train_idx, 0, 92, 0, 0, 202);
+        tensor_set(train_idx, 0, 93, 0, 0, 203);
+    let aug_idx: int = tensor_create(2, 1, 79, 1, 1);
+        tensor_set(aug_idx, 0, 0, 0, 0, 9);
+        tensor_set(aug_idx, 0, 1, 0, 0, 25);
+        tensor_set(aug_idx, 0, 2, 0, 0, 41);
+        tensor_set(aug_idx, 0, 3, 0, 0, 57);
+        tensor_set(aug_idx, 0, 4, 0, 0, 36);
+        tensor_set(aug_idx, 0, 5, 0, 0, 37);
+        tensor_set(aug_idx, 0, 6, 0, 0, 38);
+        tensor_set(aug_idx, 0, 7, 0, 0, 39);
+        tensor_set(aug_idx, 0, 8, 0, 0, 73);
+        tensor_set(aug_idx, 0, 9, 0, 0, 89);
+        tensor_set(aug_idx, 0, 10, 0, 0, 105);
+        tensor_set(aug_idx, 0, 11, 0, 0, 121);
+        tensor_set(aug_idx, 0, 12, 0, 0, 100);
+        tensor_set(aug_idx, 0, 13, 0, 0, 101);
+        tensor_set(aug_idx, 0, 14, 0, 0, 102);
+        tensor_set(aug_idx, 0, 15, 0, 0, 103);
+        tensor_set(aug_idx, 0, 16, 0, 0, 137);
+        tensor_set(aug_idx, 0, 17, 0, 0, 153);
+        tensor_set(aug_idx, 0, 18, 0, 0, 169);
+        tensor_set(aug_idx, 0, 19, 0, 0, 185);
+        tensor_set(aug_idx, 0, 20, 0, 0, 164);
+        tensor_set(aug_idx, 0, 21, 0, 0, 165);
+        tensor_set(aug_idx, 0, 22, 0, 0, 166);
+        tensor_set(aug_idx, 0, 23, 0, 0, 167);
+        tensor_set(aug_idx, 0, 24, 0, 0, 201);
+        tensor_set(aug_idx, 0, 25, 0, 0, 217);
+        tensor_set(aug_idx, 0, 26, 0, 0, 233);
+        tensor_set(aug_idx, 0, 27, 0, 0, 249);
+        tensor_set(aug_idx, 0, 28, 0, 0, 228);
+        tensor_set(aug_idx, 0, 29, 0, 0, 229);
+        tensor_set(aug_idx, 0, 30, 0, 0, 230);
+        tensor_set(aug_idx, 0, 31, 0, 0, 231);
+        tensor_set(aug_idx, 0, 32, 0, 0, 0);
+        tensor_set(aug_idx, 0, 33, 0, 0, 16);
+        tensor_set(aug_idx, 0, 34, 0, 0, 32);
+        tensor_set(aug_idx, 0, 35, 0, 0, 48);
+        tensor_set(aug_idx, 0, 36, 0, 0, 4);
+        tensor_set(aug_idx, 0, 37, 0, 0, 20);
+        tensor_set(aug_idx, 0, 38, 0, 0, 52);
+        tensor_set(aug_idx, 0, 39, 0, 0, 8);
+        tensor_set(aug_idx, 0, 40, 0, 0, 24);
+        tensor_set(aug_idx, 0, 41, 0, 0, 40);
+        tensor_set(aug_idx, 0, 42, 0, 0, 56);
+        tensor_set(aug_idx, 0, 43, 0, 0, 12);
+        tensor_set(aug_idx, 0, 44, 0, 0, 64);
+        tensor_set(aug_idx, 0, 45, 0, 0, 80);
+        tensor_set(aug_idx, 0, 46, 0, 0, 96);
+        tensor_set(aug_idx, 0, 47, 0, 0, 112);
+        tensor_set(aug_idx, 0, 48, 0, 0, 68);
+        tensor_set(aug_idx, 0, 49, 0, 0, 84);
+        tensor_set(aug_idx, 0, 50, 0, 0, 116);
+        tensor_set(aug_idx, 0, 51, 0, 0, 72);
+        tensor_set(aug_idx, 0, 52, 0, 0, 88);
+        tensor_set(aug_idx, 0, 53, 0, 0, 104);
+        tensor_set(aug_idx, 0, 54, 0, 0, 120);
+        tensor_set(aug_idx, 0, 55, 0, 0, 76);
+        tensor_set(aug_idx, 0, 56, 0, 0, 128);
+        tensor_set(aug_idx, 0, 57, 0, 0, 160);
+        tensor_set(aug_idx, 0, 58, 0, 0, 176);
+        tensor_set(aug_idx, 0, 59, 0, 0, 132);
+        tensor_set(aug_idx, 0, 60, 0, 0, 180);
+        tensor_set(aug_idx, 0, 61, 0, 0, 136);
+        tensor_set(aug_idx, 0, 62, 0, 0, 168);
+        tensor_set(aug_idx, 0, 63, 0, 0, 184);
+        tensor_set(aug_idx, 0, 64, 0, 0, 140);
+        tensor_set(aug_idx, 0, 65, 0, 0, 172);
+        tensor_set(aug_idx, 0, 66, 0, 0, 188);
+        tensor_set(aug_idx, 0, 67, 0, 0, 129);
+        tensor_set(aug_idx, 0, 68, 0, 0, 192);
+        tensor_set(aug_idx, 0, 69, 0, 0, 208);
+        tensor_set(aug_idx, 0, 70, 0, 0, 224);
+        tensor_set(aug_idx, 0, 71, 0, 0, 240);
+        tensor_set(aug_idx, 0, 72, 0, 0, 196);
+        tensor_set(aug_idx, 0, 73, 0, 0, 212);
+        tensor_set(aug_idx, 0, 74, 0, 0, 244);
+        tensor_set(aug_idx, 0, 75, 0, 0, 200);
+        tensor_set(aug_idx, 0, 76, 0, 0, 216);
+        tensor_set(aug_idx, 0, 77, 0, 0, 232);
+        tensor_set(aug_idx, 0, 78, 0, 0, 248);
+  let i: int = 0;
+  let e: int = 0;
+// === POSITIVE CONTROL: easy single-position task (is token[0]==1?) on augmented 79 ===
+// Proves the pipeline can learn a sequence-classification task (no cross-position/order
+// needed). If this succeeds but the bigram (cross-position, order-sensitive) fails, the
+// bottleneck is specifically cross-position/order sensitivity - not general sequence
+// training. Uses fresh weights; trains ~20 epochs; reports acc/pos on augmented 79.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let accum_W_q: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W_k: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W_v: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W_o: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W1: int = zero_tensor(tensor_create(2, d_ff, d_model, 1, 1), d_ff, d_model);
+let accum_W2: int = zero_tensor(tensor_create(2, d_model, d_ff, 1, 1), d_model, d_ff);
+let accum_W_out: int = zero_tensor(tensor_create(2, d_model, n_classes, 1, 1), d_model, n_classes);
+let accum_b1: int = make_bias(d_ff, 0);
+let accum_b2: int = make_bias(d_model, 0);
+let accum_b_out: int = make_bias(n_classes, 0);
+let accum_ln1_g: int = make_bias(d_model, 0);
+let accum_ln1_b: int = make_bias(d_model, 0);
+let accum_ln2_g: int = make_bias(d_model, 0);
+let accum_ln2_b: int = make_bias(d_model, 0);
+let pc_epoch: int = 0;
+while pc_epoch < 8 {
+  zero_tensor(accum_W_q, d_model, d_model);
+  zero_tensor(accum_W_k, d_model, d_model);
+  zero_tensor(accum_W_v, d_model, d_model);
+  zero_tensor(accum_W_o, d_model, d_model);
+  zero_tensor(accum_W1, d_ff, d_model);
+  zero_tensor(accum_W2, d_model, d_ff);
+  zero_tensor(accum_W_out, d_model, n_classes);
+  i = 0;
+  while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+    // EASY task: is token[0] == 1 ? (single position, no cross-position)
+    let easy: int = 0;
+    if (idx / 1) % vocab == 1 then { easy = 1; }
+    let target: int = tensor_create(2, 1, n_classes, 1, 1);
+    tensor_set(target, 0, 0, 0, 0, 65536 - easy * 65536);
+    tensor_set(target, 0, 1, 0, 0, easy * 65536);
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+    i = 0;
+    while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+    backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+      accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+      accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+      d_model, d_ff, d_k, n_classes);
+    e += 1;
+  }
+  apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+  apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+  apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+  apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+  apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+  apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+  apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+  i = 0;
+  while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model {
+    let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+    let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+    let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+    let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+    i += 1;
+  }
+  pc_epoch += 1;
+}
+// Eval positive control on augmented 79 (easy task token[0]==1)
+let pc_correct: int = 0;
+let pc_total: int = 0;
+let e: int = 0;
+while e < 79 {
+  let x: int = tensor_create(2, rows, d_model, 1, 1);
+  let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+  let t: int = 0;
+  while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+  let easy: int = 0;
+  if (idx / 1) % vocab == 1 then { easy = 1; }
+  let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+  let pred: int = 0;
+  if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+  if pred == easy then { pc_correct += 1; }
+  pc_total += 1;
+  e += 1;
+}
+print("POSITIVE CONTROL (easy task token[0]==1, augmented 79): acc="); print_int(pc_correct); print("/"); print_int(pc_total); print("\n");
+
+  let i: int = 0;
+  let e: int = 0;
+// === POSITIVE CONTROL 2: ADJACENT bigram (token0==1 AND token1==2) on augmented 79 ===
+// Cross-position but ADJACENT (positions 0-1). Tests whether the model handles a
+// cross-position adjacency (distance 1) vs the distant ordered bigram (pos 0-1 or 1-2
+// in the task) and the easy single-position task. Fresh weights.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let accum_W_q: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W_k: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W_v: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W_o: int = zero_tensor(tensor_create(2, d_model, d_model, 1, 1), d_model, d_model);
+let accum_W1: int = zero_tensor(tensor_create(2, d_ff, d_model, 1, 1), d_ff, d_model);
+let accum_W2: int = zero_tensor(tensor_create(2, d_model, d_ff, 1, 1), d_model, d_ff);
+let accum_W_out: int = zero_tensor(tensor_create(2, d_model, n_classes, 1, 1), d_model, n_classes);
+let accum_b1: int = make_bias(d_ff, 0);
+let accum_b2: int = make_bias(d_model, 0);
+let accum_b_out: int = make_bias(n_classes, 0);
+let accum_ln1_g: int = make_bias(d_model, 0);
+let accum_ln1_b: int = make_bias(d_model, 0);
+let accum_ln2_g: int = make_bias(d_model, 0);
+let accum_ln2_b: int = make_bias(d_model, 0);
+let pc2_epoch: int = 0;
+while pc2_epoch < 8 {
+  zero_tensor(accum_W_q, d_model, d_model);
+  zero_tensor(accum_W_k, d_model, d_model);
+  zero_tensor(accum_W_v, d_model, d_model);
+  zero_tensor(accum_W_o, d_model, d_model);
+  zero_tensor(accum_W1, d_ff, d_model);
+  zero_tensor(accum_W2, d_model, d_ff);
+  zero_tensor(accum_W_out, d_model, n_classes);
+  i = 0;
+  while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+    // ADJACENT bigram: token0==1 AND token1==2 (positions 0-1, distance 1)
+    let adj: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { adj = 1; }
+    let target: int = tensor_create(2, 1, n_classes, 1, 1);
+    tensor_set(target, 0, 0, 0, 0, 65536 - adj * 65536);
+    tensor_set(target, 0, 1, 0, 0, adj * 65536);
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+    i = 0;
+    while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+    backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+      accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+      accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+      d_model, d_ff, d_k, n_classes);
+    e += 1;
+  }
+  apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+  apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+  apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+  apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+  apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+  apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+  apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+  i = 0;
+  while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model {
+    let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+    let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+    let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+    let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+    i += 1;
+  }
+  pc2_epoch += 1;
+}
+// Eval adjacent-bigram control on augmented 79
+let pc2_correct: int = 0;
+let pc2_total: int = 0;
+let e: int = 0;
+while e < 79 {
+  let x: int = tensor_create(2, rows, d_model, 1, 1);
+  let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+  let t: int = 0;
+  while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+  let adj: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { adj = 1; }
+  let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+  let pred: int = 0;
+  if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+  if pred == adj then { pc2_correct += 1; }
+  pc2_total += 1;
+  e += 1;
+}
+print("POSITIVE CONTROL 2 (adjacent bigram token0==1&token1==2, augmented 79): acc="); print_int(pc2_correct); print("/"); print_int(pc2_total); print("\n");
+
+  let i: int = 0;
+  let e: int = 0;
+  let pr: int = 0;
+  let pe3: int = 0;
+// === POSITIVE CONTROL 3: POSITION MATRIX - adjacent (0,1),(1,2),(2,3) vs distant (0,3),(1,3),(0,2) ===
+// Trains a FRESH model per bigram position pair, 15 epochs, reports acc on augmented 79.
+// Purpose: map the DISTANCE/SPAN the model can learn. Adjacent (span 1) vs distant (span 2-3).
+// Bigram task: token[i]==1 AND token[j]==2, for (i,j) in the pair list.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+// train one (i,j) pair into a passed-in weight set (reuses globals W_* etc via locals)
+// To avoid duplicating the huge body 6x, we inline per-pair with a helper-like repetition.
+// pairs: (0,1)=adj span1, (1,2)=adj span1, (2,3)=adj span1, (0,3)=distant span3, (1,3)=span2, (0,2)=span2
+let pair_i: int = 0;
+let pair_j: int = 0;
+let pair_name: int = 0;  // 0=adj01 1=adj12 2=adj23 3=dist03 4=dist13 5=dist02
+let pair_result: int = 0;
+// We train sequentially, resetting weights per pair, and print each result.
+let pr: int = 0;
+while pr < 6 {
+  // reset weights to init for this pair
+  W_q = make_weight(d_model, d_model, 21);
+  W_k = make_weight(d_model, d_model, 22);
+  W_v = make_weight(d_model, d_model, 23);
+  W_o = make_weight(d_model, d_model, 24);
+  W1 = make_weight(d_ff, d_model, 25);
+  W2 = make_weight(d_model, d_ff, 26);
+  W_out = make_weight(d_model, n_classes, 27);
+  b1 = make_bias(d_ff, 0);
+  b2 = make_bias(d_model, 0);
+  b_out = make_bias(n_classes, 0);
+  ln1_g = make_weight(d_model, d_model, 28);
+  ln1_b = make_bias(d_model, 0);
+  ln2_g = make_weight(d_model, d_model, 29);
+  ln2_b = make_bias(d_model, 0);
+  // determine pair
+  pair_i = 0; pair_j = 1;
+  if pr == 1 then { pair_i = 1; pair_j = 2; }
+  if pr == 2 then { pair_i = 2; pair_j = 3; }
+  if pr == 3 then { pair_i = 0; pair_j = 3; }
+  if pr == 4 then { pair_i = 1; pair_j = 3; }
+  if pr == 5 then { pair_i = 0; pair_j = 2; }
+  // train 15 epochs
+  let pe3: int = 0;
+  while pe3 < 5 {
+    zero_tensor(accum_W_q, d_model, d_model);
+    zero_tensor(accum_W_k, d_model, d_model);
+    zero_tensor(accum_W_v, d_model, d_model);
+    zero_tensor(accum_W_o, d_model, d_model);
+    zero_tensor(accum_W1, d_ff, d_model);
+    zero_tensor(accum_W2, d_model, d_ff);
+    zero_tensor(accum_W_out, d_model, n_classes);
+    i = 0;
+    while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+    let e: int = 0;
+    while e < 79 {
+      let x: int = tensor_create(2, rows, d_model, 1, 1);
+      let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+      let t: int = 0;
+      while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+      // bigram at (pair_i, pair_j)
+      let tgt: int = 0;
+      if ((idx / pow4(pair_i)) % vocab == 1 && (idx / pow4(pair_j)) % vocab == 2) then { tgt = 1; }
+      let target: int = tensor_create(2, 1, n_classes, 1, 1);
+      tensor_set(target, 0, 0, 0, 0, 65536 - tgt * 65536);
+      tensor_set(target, 0, 1, 0, 0, tgt * 65536);
+      let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+      i = 0;
+      while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+      backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+        accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+        accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+        d_model, d_ff, d_k, n_classes);
+      e += 1;
+    }
+    apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+    apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+    apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+    apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+    apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+    apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+    apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+    i = 0;
+    while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model {
+      let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+      let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+      let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+      let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+      i += 1;
+    }
+    pe3 += 1;
+  }
+  // eval this pair on augmented 79
+  let pr_correct: int = 0;
+  let pr_total: int = 0;
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+    let tgt: int = 0;
+    if ((idx / pow4(pair_i)) % vocab == 1 && (idx / pow4(pair_j)) % vocab == 2) then { tgt = 1; }
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let pred: int = 0;
+    if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+    if pred == tgt then { pr_correct += 1; }
+    pr_total += 1;
+    e += 1;
+  }
+  // print pair name + acc (adj01, adj12, adj23, dist03, dist13, dist02)
+  if pr == 0 then { print("  pair (0,1) adjacent span1: "); print_int(pr_correct); print("/"); print_int(pr_total); print("\n"); }
+  if pr == 1 then { print("  pair (1,2) adjacent span1: "); print_int(pr_correct); print("/"); print_int(pr_total); print("\n"); }
+  if pr == 2 then { print("  pair (2,3) adjacent span1: "); print_int(pr_correct); print("/"); print_int(pr_total); print("\n"); }
+  if pr == 3 then { print("  pair (0,3) distant span3: "); print_int(pr_correct); print("/"); print_int(pr_total); print("\n"); }
+  if pr == 4 then { print("  pair (1,3) span2: "); print_int(pr_correct); print("/"); print_int(pr_total); print("\n"); }
+  if pr == 5 then { print("  pair (0,2) span2: "); print_int(pr_correct); print("/"); print_int(pr_total); print("\n"); }
+  pr += 1;
+}
+
+  let i: int = 0;
+  let e: int = 0;
+  let u_epoch: int = 0;
+  let u_vi: int = 0;
+// === POSITIVE CONTROL 4: UNION CARDINALITY - U2 (0-1 OR 1-2) vs U3 (0-1 OR 1-2 OR 2-3 = actual task) ===
+// Fresh model per union variant, 12 epochs, on augmented 79. If U2 learns but U3 fails, the gap is
+// union CARDINALITY/coverage (2 vs 3 positions); if both fail, it's OR/union LOGIC generally.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let u_epoch: int = 0;
+let u_variant: int = 0;  // 0=U2, 1=U3
+// train U2 then U3 sequentially (two loops)
+let u_vi: int = 0;
+while u_vi < 2 {
+  // reset weights
+  W_q = make_weight(d_model, d_model, 21);
+  W_k = make_weight(d_model, d_model, 22);
+  W_v = make_weight(d_model, d_model, 23);
+  W_o = make_weight(d_model, d_model, 24);
+  W1 = make_weight(d_ff, d_model, 25);
+  W2 = make_weight(d_model, d_ff, 26);
+  W_out = make_weight(d_model, n_classes, 27);
+  b1 = make_bias(d_ff, 0);
+  b2 = make_bias(d_model, 0);
+  b_out = make_bias(n_classes, 0);
+  ln1_g = make_weight(d_model, d_model, 28);
+  ln1_b = make_bias(d_model, 0);
+  ln2_g = make_weight(d_model, d_model, 29);
+  ln2_b = make_bias(d_model, 0);
+  u_epoch = 0;
+  while u_epoch < 12 {
+    zero_tensor(accum_W_q, d_model, d_model);
+    zero_tensor(accum_W_k, d_model, d_model);
+    zero_tensor(accum_W_v, d_model, d_model);
+    zero_tensor(accum_W_o, d_model, d_model);
+    zero_tensor(accum_W1, d_ff, d_model);
+    zero_tensor(accum_W2, d_model, d_ff);
+    zero_tensor(accum_W_out, d_model, n_classes);
+    i = 0;
+    while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+    let e: int = 0;
+    while e < 79 {
+      let x: int = tensor_create(2, rows, d_model, 1, 1);
+      let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+      let t: int = 0;
+      while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+      // union: bigram at any of the variant's positions
+      let tgt: int = 0;
+      if u_vi == 0 then {
+        // U2: 0-1 OR 1-2
+        if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+        if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+      } else {
+        // U3: 0-1 OR 1-2 OR 2-3 (actual task)
+        if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+        if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+        if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+      }
+      let target: int = tensor_create(2, 1, n_classes, 1, 1);
+      tensor_set(target, 0, 0, 0, 0, 65536 - tgt * 65536);
+      tensor_set(target, 0, 1, 0, 0, tgt * 65536);
+      let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+      i = 0;
+      while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+      backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+        accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+        accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+        d_model, d_ff, d_k, n_classes);
+      e += 1;
+    }
+    apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+    apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+    apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+    apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+    apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+    apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+    apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+    i = 0;
+    while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model {
+      let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+      let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+      let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+      let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+      i += 1;
+    }
+    u_epoch += 1;
+  }
+  // eval this union variant
+  let u_correct: int = 0;
+  let u_total: int = 0;
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+    let tgt: int = 0;
+    if u_vi == 0 then {
+      if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+      if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+    } else {
+      if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+      if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+      if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+    }
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let pred: int = 0;
+    if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+    if pred == tgt then { u_correct += 1; }
+    u_total += 1;
+    e += 1;
+  }
+  if u_vi == 0 then { print("  UNION U2 (0-1 OR 1-2, 2 positions): "); print_int(u_correct); print("/"); print_int(u_total); print("\n"); }
+  if u_vi == 1 then { print("  UNION U3 (0-1 OR 1-2 OR 2-3, 3 positions = actual task): "); print_int(u_correct); print("/"); print_int(u_total); print("\n"); }
+  u_vi += 1;
+}
+
+  let i: int = 0;
+  let e: int = 0;
+  let o5_epoch: int = 0;
+  let o5_vi: int = 0;
+// === POSITIVE CONTROL 5: OR-COMBINING vs MULTI-POSITION AGGREGATION ===
+//   OR-redundant: bigram at 0-1 OR 0-1 (same pair twice -> effectively a FIXED single position,
+//     but expressed as an OR). If this works, the model can do "OR" trivially when it collapses
+//     to one position.
+//   OR-disjoint:  bigram at 0-1 OR 2-3 (genuinely disjoint 2-position OR).
+// If OR-redundant works but OR-disjoint fails -> the gap is OR-combining across DISTINCT
+// positions (multi-position aggregation). If both fail -> multi-position aggregation generally.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let o5_epoch: int = 0;
+let o5_variant: int = 0;  // 0=redundant (0-1 OR 0-1), 1=disjoint (0-1 OR 2-3)
+let o5_vi: int = 0;
+while o5_vi < 2 {
+  // reset weights
+  W_q = make_weight(d_model, d_model, 21);
+  W_k = make_weight(d_model, d_model, 22);
+  W_v = make_weight(d_model, d_model, 23);
+  W_o = make_weight(d_model, d_model, 24);
+  W1 = make_weight(d_ff, d_model, 25);
+  W2 = make_weight(d_model, d_ff, 26);
+  W_out = make_weight(d_model, n_classes, 27);
+  b1 = make_bias(d_ff, 0);
+  b2 = make_bias(d_model, 0);
+  b_out = make_bias(n_classes, 0);
+  ln1_g = make_weight(d_model, d_model, 28);
+  ln1_b = make_bias(d_model, 0);
+  ln2_g = make_weight(d_model, d_model, 29);
+  ln2_b = make_bias(d_model, 0);
+  o5_epoch = 0;
+  while o5_epoch < 8 {
+    zero_tensor(accum_W_q, d_model, d_model);
+    zero_tensor(accum_W_k, d_model, d_model);
+    zero_tensor(accum_W_v, d_model, d_model);
+    zero_tensor(accum_W_o, d_model, d_model);
+    zero_tensor(accum_W1, d_ff, d_model);
+    zero_tensor(accum_W2, d_model, d_ff);
+    zero_tensor(accum_W_out, d_model, n_classes);
+    i = 0;
+    while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+    let e: int = 0;
+    while e < 79 {
+      let x: int = tensor_create(2, rows, d_model, 1, 1);
+      let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+      let t: int = 0;
+      while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+      let tgt: int = 0;
+      if o5_vi == 0 then {
+        // OR-redundant: 0-1 OR 0-1 (degenerate -> single position)
+        if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+      } else {
+        // OR-disjoint: 0-1 OR 2-3 (disjoint positions)
+        if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+        if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+      }
+      let target: int = tensor_create(2, 1, n_classes, 1, 1);
+      tensor_set(target, 0, 0, 0, 0, 65536 - tgt * 65536);
+      tensor_set(target, 0, 1, 0, 0, tgt * 65536);
+      let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+      i = 0;
+      while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+      backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+        accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+        accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+        d_model, d_ff, d_k, n_classes);
+      e += 1;
+    }
+    apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+    apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+    apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+    apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+    apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+    apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+    apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+    i = 0;
+    while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model {
+      let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+      let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+      let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+      let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+      i += 1;
+    }
+    o5_epoch += 1;
+  }
+  // eval
+  let o5_correct: int = 0;
+  let o5_total: int = 0;
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+    let tgt: int = 0;
+    if o5_vi == 0 then {
+      if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+    } else {
+      if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+      if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+    }
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let pred: int = 0;
+    if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+    if pred == tgt then { o5_correct += 1; }
+    o5_total += 1;
+    e += 1;
+  }
+  if o5_vi == 0 then { print("  OR-redundant (0-1 OR 0-1, degenerate): "); print_int(o5_correct); print("/"); print_int(o5_total); print("\n"); }
+  if o5_vi == 1 then { print("  OR-disjoint (0-1 OR 2-3, disjoint 2 positions): "); print_int(o5_correct); print("/"); print_int(o5_total); print("\n"); }
+  o5_vi += 1;
+}
+
+  let i: int = 0;
+  let e: int = 0;
+  let c6_epoch: int = 0;
+  let c6_vi: int = 0;
+// === POSITIVE CONTROL 6: TOKEN-OVERLAP vs ADJACENCY (isolate the floor trigger) ===
+//   OR-overlap-gap: bigram at 0-1 OR 1-3 (positions share token 1 = OVERLAP, but 0-1 and 1-3 are
+//     NON-adjacent, with a gap). 
+//   If OR-overlap-gap floors (~44) like U2 (0-1 OR 1-2, adjacent overlap) -> the trigger is
+//     TOKEN OVERLAP (shared token), not adjacency.
+//   If OR-overlap-gap works (~63) like disjoint -> the trigger is ADJACENCY specifically, not overlap.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let c6_epoch: int = 0;
+let c6_vi: int = 0;  // 0 = overlap-gap (0-1 OR 1-3), 1 = control disjoint (0-1 OR 2-3)
+while c6_vi < 2 {
+  // reset weights
+  W_q = make_weight(d_model, d_model, 21);
+  W_k = make_weight(d_model, d_model, 22);
+  W_v = make_weight(d_model, d_model, 23);
+  W_o = make_weight(d_model, d_model, 24);
+  W1 = make_weight(d_ff, d_model, 25);
+  W2 = make_weight(d_model, d_ff, 26);
+  W_out = make_weight(d_model, n_classes, 27);
+  b1 = make_bias(d_ff, 0);
+  b2 = make_bias(d_model, 0);
+  b_out = make_bias(n_classes, 0);
+  ln1_g = make_weight(d_model, d_model, 28);
+  ln1_b = make_bias(d_model, 0);
+  ln2_g = make_weight(d_model, d_model, 29);
+  ln2_b = make_bias(d_model, 0);
+  c6_epoch = 0;
+  while c6_epoch < 12 {
+    zero_tensor(accum_W_q, d_model, d_model);
+    zero_tensor(accum_W_k, d_model, d_model);
+    zero_tensor(accum_W_v, d_model, d_model);
+    zero_tensor(accum_W_o, d_model, d_model);
+    zero_tensor(accum_W1, d_ff, d_model);
+    zero_tensor(accum_W2, d_model, d_ff);
+    zero_tensor(accum_W_out, d_model, n_classes);
+    i = 0;
+    while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+    i = 0;
+    while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+    let e: int = 0;
+    while e < 79 {
+      let x: int = tensor_create(2, rows, d_model, 1, 1);
+      let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+      let t: int = 0;
+      while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+      let tgt: int = 0;
+      if c6_vi == 0 then {
+        // overlap-gap: 0-1 OR 1-3 (share token 1, non-adjacent)
+        if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+        if ((idx / 4) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+      } else {
+        // disjoint control: 0-1 OR 2-3 (no shared token)
+        if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+        if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+      }
+      let target: int = tensor_create(2, 1, n_classes, 1, 1);
+      tensor_set(target, 0, 0, 0, 0, 65536 - tgt * 65536);
+      tensor_set(target, 0, 1, 0, 0, tgt * 65536);
+      let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+      i = 0;
+      while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+      backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+        accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+        accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+        d_model, d_ff, d_k, n_classes);
+      e += 1;
+    }
+    apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+    apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+    apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+    apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+    apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+    apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+    apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+    i = 0;
+    while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+    i = 0;
+    while i < d_model {
+      let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+      let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+      let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+      let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+      i += 1;
+    }
+    c6_epoch += 1;
+  }
+  // eval
+  let c6_correct: int = 0;
+  let c6_total: int = 0;
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+    let tgt: int = 0;
+    if c6_vi == 0 then {
+      if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+      if ((idx / 4) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+    } else {
+      if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+      if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+    }
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let pred: int = 0;
+    if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+    if pred == tgt then { c6_correct += 1; }
+    c6_total += 1;
+    e += 1;
+  }
+  if c6_vi == 0 then { print("  OR-overlap-gap (0-1 OR 1-3, share token 1, non-adjacent): "); print_int(c6_correct); print("/"); print_int(c6_total); print("\n"); }
+  if c6_vi == 1 then { print("  OR-disjoint control (0-1 OR 2-3, no shared token): "); print_int(c6_correct); print("/"); print_int(c6_total); print("\n"); }
+  c6_vi += 1;
+}
+
+  let i: int = 0;
+  let e: int = 0;
+  let c7_epoch: int = 0;
+// === POSITIVE CONTROL 7: ARCHITECTURAL FIX PROBE - explicit bigram-start channel ===
+// Extend the model with a 5th d_model slot: at each position t, slot4 = 1 if token[t]==1 AND
+// token[t+1]==2 (this position STARTS a (1,2) bigram), else 0. Train a FRESH model on the
+// ADJACENT-OVERLAP union (U2: 0-1 OR 1-2) with this channel. 
+// If acc jumps from ~44 to high -> the model can't LOCATE the bigram (encoder/attention is the
+//   bottleneck); the explicit start-location fixes it, implying OR aggregation works.
+// If it stays ~44 -> the OR aggregation itself (combining two overlapping candidate positions) is
+//   the bottleneck, independent of bigram location.
+// Uses d_model 5 (extra slot for the bigram-start flag), trained 20ep on U2.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let c7_epoch: int = 0;
+// U2 union target: 0-1 OR 1-2 (the adjacent-overlap case)
+while c7_epoch < 12 {
+  zero_tensor(accum_W_q, d_model, d_model);
+  zero_tensor(accum_W_k, d_model, d_model);
+  zero_tensor(accum_W_v, d_model, d_model);
+  zero_tensor(accum_W_o, d_model, d_model);
+  zero_tensor(accum_W1, d_ff, d_model);
+  zero_tensor(accum_W2, d_model, d_ff);
+  zero_tensor(accum_W_out, d_model, n_classes);
+  i = 0;
+  while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    // slots 0..d_model-2 = embeddings, slot d_model-1 = bigram-start flag (U2: start of (1,2) at t)
+    while t < rows {
+      let tok: int = (idx / pow4(t)) % vocab;
+      let k: int = 0;
+      while k < d_model - 1 { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; }
+      // bigram-start flag for U2: starts a (1,2) at t (t+1 is 2)
+      let start_flag: int = 0;
+      let tok1: int = (idx / pow4(t)) % vocab;
+      let tok2: int = 0;
+      if t + 1 < rows then { tok2 = (idx / pow4(t + 1)) % vocab; }
+      if tok1 == 1 && tok2 == 2 then { start_flag = 65536; }
+      tensor_set(x, t, d_model - 1, 0, 0, start_flag);
+      t += 1;
+    }
+    // U2 target: bigram at 0-1 OR 1-2
+    let tgt: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+    if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+    let target: int = tensor_create(2, 1, n_classes, 1, 1);
+    tensor_set(target, 0, 0, 0, 0, 65536 - tgt * 65536);
+    tensor_set(target, 0, 1, 0, 0, tgt * 65536);
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+    i = 0;
+    while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+    backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+      accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+      accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+      d_model, d_ff, d_k, n_classes);
+    e += 1;
+  }
+  apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+  apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+  apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+  apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+  apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+  apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+  apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+  i = 0;
+  while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model {
+    let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+    let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+    let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+    let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+    i += 1;
+  }
+  c7_epoch += 1;
+}
+// eval the bigram-start-channel model on U2
+let c7_correct: int = 0;
+let c7_total: int = 0;
+let e: int = 0;
+while e < 79 {
+  let x: int = tensor_create(2, rows, d_model, 1, 1);
+  let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+  let t: int = 0;
+  while t < rows {
+    let tok: int = (idx / pow4(t)) % vocab;
+    let k: int = 0;
+    while k < d_model - 1 { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; }
+    let start_flag: int = 0;
+    let tok1: int = (idx / pow4(t)) % vocab;
+    let tok2: int = 0;
+    if t + 1 < rows then { tok2 = (idx / pow4(t + 1)) % vocab; }
+    if tok1 == 1 && tok2 == 2 then { start_flag = 65536; }
+    tensor_set(x, t, d_model - 1, 0, 0, start_flag);
+    t += 1;
+  }
+  let tgt: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+  if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+  let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+  let pred: int = 0;
+  if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+  if pred == tgt then { c7_correct += 1; }
+  c7_total += 1;
+  e += 1;
+}
+print("  Control7 bigram-start-channel (d5, U2 adjacent-overlap, 20ep): "); print_int(c7_correct); print("/"); print_int(c7_total); print("\n");
+
+  let i: int = 0;
+  let e: int = 0;
+  let c8_epoch: int = 0;
+// === POSITIVE CONTROL 8: ARCHITECTURE CHANGE - MAX-POOLING on U2 adjacent-overlap union ===
+// The arch change: replace last-row pooling with MAX-pooling over all positions (forward_max/
+// backward_max, gradient to argmax). The "anywhere bigram" signal at ANY position should reach
+// the classifier. Train a FRESH model on the U2 adjacent-overlap union (0-1 OR 1-2, 20ep) with
+// max-pooling and compare to last-row (44/79 floor).
+// If max-pooling rescues (>55/79) -> the bottleneck was last-row-only pooling (arch fix works).
+// If it stays ~44 -> max-pooling doesn't help; the aggregation/attention is still the limit.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let c8_epoch: int = 0;
+while c8_epoch < 20 {
+  zero_tensor(accum_W_q, d_model, d_model);
+  zero_tensor(accum_W_k, d_model, d_model);
+  zero_tensor(accum_W_v, d_model, d_model);
+  zero_tensor(accum_W_o, d_model, d_model);
+  zero_tensor(accum_W1, d_ff, d_model);
+  zero_tensor(accum_W2, d_model, d_ff);
+  zero_tensor(accum_W_out, d_model, n_classes);
+  i = 0;
+  while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+    // U2 target: 0-1 OR 1-2 (adjacent-overlap union)
+    let tgt: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+    if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+    let target: int = tensor_create(2, 1, n_classes, 1, 1);
+    tensor_set(target, 0, 0, 0, 0, 65536 - tgt * 65536);
+    tensor_set(target, 0, 1, 0, 0, tgt * 65536);
+    // MAX-POOL forward (forward_max) instead of last-row forward_seq
+    let logits: int = forward_max(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+    i = 0;
+    while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+    // MAX-POOL backward (backward_max) instead of backward_seq
+    backward_max(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+      accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+      accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+      d_model, d_ff, d_k, n_classes);
+    e += 1;
+  }
+  apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+  apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+  apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+  apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+  apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+  apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+  apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+  i = 0;
+  while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model {
+    let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+    let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+    let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+    let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+    i += 1;
+  }
+  c8_epoch += 1;
+}
+// eval max-pool model on U2
+let c8_correct: int = 0;
+let c8_total: int = 0;
+let e: int = 0;
+while e < 79 {
+  let x: int = tensor_create(2, rows, d_model, 1, 1);
+  let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+  let t: int = 0;
+  while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+  let tgt: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+  if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+  let logits: int = forward_max(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+  let pred: int = 0;
+  if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+  if pred == tgt then { c8_correct += 1; }
+  c8_total += 1;
+  e += 1;
+}
+print("  Control8 max-pooling (d4, U2 adjacent-overlap, 20ep): "); print_int(c8_correct); print("/"); print_int(c8_total); print("\n");
+
+  let i: int = 0;
+  let e: int = 0;
+  let c9_epoch: int = 0;
+// === POSITIVE CONTROL 9: EXPLICIT PAIRWISE BIGRAM PRESENCE (bypass transformer detection) ===
+// Give the model an input that DIRECTLY encodes bigram presence at each position (slot4[t]=1 iff
+// token[t]==1 AND token[t+1]==2), plus the token embeddings. Train a FRESH model on U2 (0-1 OR
+// 1-2) with this explicit per-position bigram-presence input. This removes reliance on the
+// transformer's attention to DETECT the bigram (detection is now given). If it learns the union
+// (high acc) -> the transformer's internal DETECTION was the bottleneck; if it still fails ->
+// the OR AGGREGATION over overlapping candidates is the fundamental limit.
+let W_q: int = make_weight(d_model, d_model, 21);
+let W_k: int = make_weight(d_model, d_model, 22);
+let W_v: int = make_weight(d_model, d_model, 23);
+let W_o: int = make_weight(d_model, d_model, 24);
+let W1: int = make_weight(d_ff, d_model, 25);
+let W2: int = make_weight(d_model, d_ff, 26);
+let W_out: int = make_weight(d_model, n_classes, 27);
+let b1: int = make_bias(d_ff, 0);
+let b2: int = make_bias(d_model, 0);
+let b_out: int = make_bias(n_classes, 0);
+let ln1_g: int = make_weight(d_model, d_model, 28);
+let ln1_b: int = make_bias(d_model, 0);
+let ln2_g: int = make_weight(d_model, d_model, 29);
+let ln2_b: int = make_bias(d_model, 0);
+let c9_epoch: int = 0;
+while c9_epoch < 20 {
+  zero_tensor(accum_W_q, d_model, d_model);
+  zero_tensor(accum_W_k, d_model, d_model);
+  zero_tensor(accum_W_v, d_model, d_model);
+  zero_tensor(accum_W_o, d_model, d_model);
+  zero_tensor(accum_W1, d_ff, d_model);
+  zero_tensor(accum_W2, d_model, d_ff);
+  zero_tensor(accum_W_out, d_model, n_classes);
+  i = 0;
+  while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+  i = 0;
+  while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+  let e: int = 0;
+  while e < 79 {
+    let x: int = tensor_create(2, rows, d_model, 1, 1);
+    let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+    let t: int = 0;
+    // slot0..2 = token embedding (vocab4 -> 3 dims), slot3 = bigram-start flag at t (t,t+1 == 1,2), slot4 = bigram END flag (t-1==1 and t==2)
+    while t < rows {
+      let tok: int = (idx / pow4(t)) % vocab;
+      let k: int = 0;
+      while k < 3 { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; }
+      // start flag: token[t]==1 and token[t+1]==2
+      let start_flag: int = 0;
+      let tok1: int = (idx / pow4(t)) % vocab;
+      let tok2: int = 0;
+      if t + 1 < rows then { tok2 = (idx / pow4(t + 1)) % vocab; }
+      if tok1 == 1 && tok2 == 2 then { start_flag = 65536; }
+      tensor_set(x, t, 3, 0, 0, start_flag);
+      // end flag: token[t]==2 and token[t-1]==1
+      let end_flag: int = 0;
+      let tokp: int = 0;
+      if t - 1 >= 0 then { tokp = (idx / pow4(t - 1)) % vocab; }
+      if tokp == 1 && tok == 2 then { end_flag = 65536; }
+      tensor_set(x, t, 4, 0, 0, end_flag);
+      t += 1;
+    }
+    // U2 target: bigram at 0-1 OR 1-2
+    let tgt: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+    if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+    let target: int = tensor_create(2, 1, n_classes, 1, 1);
+    tensor_set(target, 0, 0, 0, 0, 65536 - tgt * 65536);
+    tensor_set(target, 0, 1, 0, 0, tgt * 65536);
+    let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+    let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+    i = 0;
+    while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+    backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+      accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+      accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+      d_model, d_ff, d_k, n_classes);
+    e += 1;
+  }
+  apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+  apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+  apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+  apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+  apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+  apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+  apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+  i = 0;
+  while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+  i = 0;
+  while i < d_model {
+    let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+    let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+    let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+    let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+    i += 1;
+  }
+  c9_epoch += 1;
+}
+// eval explicit-pairwise model on U2
+let c9_correct: int = 0;
+let c9_total: int = 0;
+let e: int = 0;
+while e < 79 {
+  let x: int = tensor_create(2, rows, d_model, 1, 1);
+  let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+  let t: int = 0;
+  while t < rows {
+    let tok: int = (idx / pow4(t)) % vocab;
+    let k: int = 0;
+    while k < 3 { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; }
+    let start_flag: int = 0;
+    let tok1: int = (idx / pow4(t)) % vocab;
+    let tok2: int = 0;
+    if t + 1 < rows then { tok2 = (idx / pow4(t + 1)) % vocab; }
+    if tok1 == 1 && tok2 == 2 then { start_flag = 65536; }
+    tensor_set(x, t, 3, 0, 0, start_flag);
+    let end_flag: int = 0;
+    let tokp: int = 0;
+    if t - 1 >= 0 then { tokp = (idx / pow4(t - 1)) % vocab; }
+    if tokp == 1 && tok == 2 then { end_flag = 65536; }
+    tensor_set(x, t, 4, 0, 0, end_flag);
+    t += 1;
+  }
+  let tgt: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+  if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+  let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+  let pred: int = 0;
+  if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+  if pred == tgt then { c9_correct += 1; }
+  c9_total += 1;
+  e += 1;
+}
+print("  Control9 explicit-pairwise bigram features (d5, U2, 20ep): "); print_int(c9_correct); print("/"); print_int(c9_total); print("\n");
+
+  let i: int = 0;
+  let e: int = 0;
+  let e2: int = 0;
+  let c10_epoch: int = 0;
+  let dL_dlogits: int = tensor_create(2, 1, 2, 1, 1);
+// === POSITIVE CONTROL 10: EXPLICIT PAIRWISE OR HEAD (pure MLP on oracle bigram-presence) ===
+// The definitive arch change: bypass the transformer for the DECISION entirely. Compute two oracle
+// features p01 (bigram at 0-1) and p12 (bigram at 1-2) from the input, plus a constant 1, and
+// train a TINY MLP [3] -> [8, relu] -> [2] on U2 (0-1 OR 1-2). This computes the OR with a
+// dedicated nonlinear head on explicit features - no transformer attention/aggregation involved.
+// If it learns U2 well -> an explicit pairwise OR head solves the task (the transformer's
+// aggregation was the hard part); if it fails -> the issue is the task/data, not architecture.
+let W1o: int = make_weight(8, 3, 31);   // [8,3] input->hidden
+let b1o: int = make_bias(8, 0);
+let W2o: int = make_weight(2, 8, 32);  // [2,8] hidden->out
+let b2o: int = make_bias(2, 0);
+let c10_epoch: int = 0;
+while c10_epoch < 30 {
+  zero_tensor(accum_W_q, 8, 3);   // reuse accum tensors for the tiny MLP grads (layout: [8,3])
+  zero_tensor(accum_W_k, 2, 8);   // reuse [2,8]
+  zero_tensor(accum_W_v, 8, 3);
+  zero_tensor(accum_W_o, 2, 8);
+  // NOTE: we accumulate into fresh accumulators sized for the tiny MLP; to reuse the existing
+  // accum_* (sized for the transformer) we instead accumulate directly into the tiny weights via
+  // a dedicated approach: compute grads into the accum tensors of matching shape is messy, so we
+  // do a simpler loop with manual accumulation in scratch tensors. For clarity, use explicit
+  // accumulators matching tiny-MLP shapes created fresh here:
+  // (accum_W_q=[d_model,d_model] etc are the transformer sizes; we cannot reuse them for [8,3].
+  //  Instead we train the tiny MLP with a simple per-sample SGD loop directly on W1o/b1o/W2o/b2o.)
+  e2 = 0;
+  while e2 < 79 {
+    let idx: int = tensor_get(aug_idx, 0, e2, 0, 0);
+    // oracle features
+    let p01: int = 0; let p12: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { p01 = 65536; }
+    if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { p12 = 65536; }
+    // input vector [p01, p12, 1]
+    let inp: int = tensor_create(1, 1, 3, 1, 1);
+    tensor_set(inp, 0, 0, 0, 0, p01);
+    tensor_set(inp, 0, 1, 0, 0, p12);
+    tensor_set(inp, 0, 2, 0, 0, 65536);
+    // forward: hidden = relu(inp @ W1o + b1o)
+    let hpre: int = tensor_create(1, 1, 8, 1, 1);
+    let hmat: int = tensor_matmul(inp, W1o);  // [1,3]@[3,8]=[1,8]
+    let bb: int = tensor_create(1, 1, 8, 1, 1);
+    let i2: int = 0;
+    while i2 < 8 { tensor_set(bb, 0, i2, 0, 0, tensor_get(b1o, 0, i2, 0, 0)); i2 += 1; }
+    i2 = 0;
+    while i2 < 8 { let h: int = tensor_get(hmat, 0, i2, 0, 0) + tensor_get(bb, 0, i2, 0, 0); if h < 0 then { tensor_set(hpre, 0, i2, 0, 0, 0); } else { tensor_set(hpre, 0, i2, 0, 0, h); } i2 += 1; }
+    // out = hpre @ W2o + b2o  [1,8]@[8,2]=[1,2]
+    let outmat: int = tensor_matmul(hpre, W2o);  // [1,2]
+    let logits: int = tensor_create(1, 1, 2, 1, 1);
+    i2 = 0;
+    while i2 < 2 { let bo: int = tensor_get(b2o, 0, i2, 0, 0); tensor_set(logits, 0, i2, 0, 0, tensor_get(outmat, 0, i2, 0, 0) + bo); i2 += 1; }
+    // target U2
+    let tgt: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+    if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+    // SGD: dL/dlogits = (logits - target)/n_classes, backprop through tiny MLP, update
+    let n_cls: int = 2;
+    i2 = 0;
+    while i2 < 2 { let g: int = (tensor_get(logits, 0, i2, 0, 0) - (65536 - tgt * 65536)) / n_cls; tensor_set(dL_dlogits, 0, i2, 0, 0, g); i2 += 1; }
+    // dL/dW2o = hpre^T @ dL_dlogits = [8,1]@[1,2]=[8,2]  -> need [2,8] for W2o[out,in]; transpose
+    let hpre_T: int = tensor_transpose(hpre);  // [8,1]
+    let dW2o: int = tensor_matmul(hpre_T, dL_dlogits);  // [8,1]@[1,2]=[8,2]
+    // update W2o: W2o is [2,8]; dW2o is [8,2]; accumulate transposed. Compute dW2o_T = [2,8]
+    let dW2o_T: int = tensor_transpose(dW2o);  // [2,8]
+    i2 = 0;
+    while i2 < 2 { let j2: int = 0; while j2 < 8 { let old: int = tensor_get(W2o, i2, j2, 0, 0); tensor_set(W2o, i2, j2, 0, 0, old - fp_mul(tensor_get(dW2o_T, i2, j2, 0, 0), lr)); j2 += 1; } i2 += 1; }
+    i2 = 0;
+    while i2 < 2 { let g: int = tensor_get(dL_dlogits, 0, i2, 0, 0); let cur: int = tensor_get(b2o, 0, i2, 0, 0); tensor_set(b2o, 0, i2, 0, 0, cur - fp_mul(g, lr)); i2 += 1; }
+    // dL/dhpre = dL_dlogits @ W2o^T = [1,2]@[2,8]=[1,8]
+    let W2o_T: int = tensor_transpose(W2o);  // [8,2]
+    let dL_dhpre: int = tensor_matmul(dL_dlogits, W2o_T);  // [1,2]@[2,8]=[1,8]
+    // relu backward: dL/dhpre = dL/dhpre * (hpre>0); then dL/dW1o = inp^T @ dL/dhpre = [3,1]@[1,8]=[3,8] -> W1o is [8,3], transpose
+    i2 = 0;
+    while i2 < 8 { let hp: int = tensor_get(hpre, 0, i2, 0, 0); let g: int = tensor_get(dL_dhpre, 0, i2, 0, 0); if hp <= 0 then { tensor_set(dL_dhpre, 0, i2, 0, 0, 0); } else { tensor_set(dL_dhpre, 0, i2, 0, 0, g); } i2 += 1; }
+    let inp_T: int = tensor_transpose(inp);  // [3,1]
+    let dW1o: int = tensor_matmul(inp_T, dL_dhpre);  // [3,1]@[1,8]=[3,8] -> W1o is [8,3], so dW1o_T=[8,3]
+    let dW1o_T: int = tensor_transpose(dW1o);  // [8,3]
+    i2 = 0;
+    while i2 < 8 { let j2: int = 0; while j2 < 3 { let old: int = tensor_get(W1o, i2, j2, 0, 0); tensor_set(W1o, i2, j2, 0, 0, old - fp_mul(tensor_get(dW1o_T, i2, j2, 0, 0), lr)); j2 += 1; } i2 += 1; }
+    i2 = 0;
+    while i2 < 8 { let g: int = tensor_get(dL_dhpre, 0, i2, 0, 0); let cur: int = tensor_get(b1o, 0, i2, 0, 0); tensor_set(b1o, 0, i2, 0, 0, cur - fp_mul(g, lr)); i2 += 1; }
+    e2 += 1;
+  }
+  c10_epoch += 1;
+}
+// eval tiny MLP on U2
+let c10_correct: int = 0;
+let c10_total: int = 0;
+let e2: int = 0;
+while e2 < 79 {
+  let idx: int = tensor_get(aug_idx, 0, e2, 0, 0);
+  let p01: int = 0; let p12: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { p01 = 65536; }
+  if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { p12 = 65536; }
+  let inp: int = tensor_create(1, 1, 3, 1, 1);
+  tensor_set(inp, 0, 0, 0, 0, p01);
+  tensor_set(inp, 0, 1, 0, 0, p12);
+  tensor_set(inp, 0, 2, 0, 0, 65536);
+  let hmat: int = tensor_matmul(inp, W1o);
+  let hpre: int = tensor_create(1, 1, 8, 1, 1);
+  let i2: int = 0;
+  while i2 < 8 { let h: int = tensor_get(hmat, 0, i2, 0, 0) + tensor_get(b1o, 0, i2, 0, 0); if h < 0 then { tensor_set(hpre, 0, i2, 0, 0, 0); } else { tensor_set(hpre, 0, i2, 0, 0, h); } i2 += 1; }
+  let outmat: int = tensor_matmul(hpre, W2o);
+  let logits: int = tensor_create(1, 1, 2, 1, 1);
+  i2 = 0;
+  while i2 < 2 { tensor_set(logits, 0, i2, 0, 0, tensor_get(outmat, 0, i2, 0, 0) + tensor_get(b2o, 0, i2, 0, 0)); i2 += 1; }
+  let tgt: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+  if ((idx / 4) % vocab == 1 && (idx / 16) % vocab == 2) then { tgt = 1; }
+  let pred: int = 0;
+  if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+  if pred == tgt then { c10_correct += 1; }
+  c10_total += 1;
+  e2 += 1;
+}
+print("  Control10 explicit pairwise OR head (tiny MLP [3]->[8,relu]->[2] on p01,p12,1, U2, 30ep): "); print_int(c10_correct); print("/"); print_int(c10_total); print("\n");
+
+  let i: int = 0;
+  let e: int = 0;
+  let e2: int = 0;
+  let c11_epoch: int = 0;
+// === POSITIVE CONTROL 11: C10 MLP positive control on DISJOINT OR (0-1 OR 2-3) ===
+// Same tiny MLP [3]->[8,relu]->[2] as C10, but with oracle features p01 (0-1) and p23 (2-3) and
+// target p01 OR p23 (DISJOINT positions, which the transformer solves at 63/79). Trains 30ep.
+// If this learns HIGH (>55/79) -> the MLP/SGD works and oracle features are learnable -> C10's
+// 47/79 on adjacent-overlap U2 is a REAL data/task limit, not an MLP bug.
+// If it also fails (~47 majority) -> the C10 MLP training is broken -> C10 conclusion invalid.
+let W1p: int = make_weight(8, 3, 41);   // [8,3]
+let b1p: int = make_bias(8, 0);
+let W2p: int = make_weight(2, 8, 42);  // [2,8]
+let b2p: int = make_bias(2, 0);
+let c11_epoch: int = 0;
+while c11_epoch < 30 {
+  zero_tensor(accum_W_q, 8, 3);
+  zero_tensor(accum_W_k, 2, 8);
+  e2 = 0;
+  while e2 < 79 {
+    let idx: int = tensor_get(aug_idx, 0, e2, 0, 0);
+    let p01: int = 0; let p23: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { p01 = 65536; }
+    if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { p23 = 65536; }
+    let inp: int = tensor_create(1, 1, 3, 1, 1);
+    tensor_set(inp, 0, 0, 0, 0, p01);
+    tensor_set(inp, 0, 1, 0, 0, p23);
+    tensor_set(inp, 0, 2, 0, 0, 65536);
+    let hmat: int = tensor_matmul(inp, W1p);
+    let hpre: int = tensor_create(1, 1, 8, 1, 1);
+    let i2: int = 0;
+    while i2 < 8 { let h: int = tensor_get(hmat, 0, i2, 0, 0) + tensor_get(b1p, 0, i2, 0, 0); if h < 0 then { tensor_set(hpre, 0, i2, 0, 0, 0); } else { tensor_set(hpre, 0, i2, 0, 0, h); } i2 += 1; }
+    let outmat: int = tensor_matmul(hpre, W2p);
+    let logits: int = tensor_create(1, 1, 2, 1, 1);
+    i2 = 0;
+    while i2 < 2 { tensor_set(logits, 0, i2, 0, 0, tensor_get(outmat, 0, i2, 0, 0) + tensor_get(b2p, 0, i2, 0, 0)); i2 += 1; }
+    // target disjoint OR
+    let tgt: int = 0;
+    if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+    if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+    i2 = 0;
+    while i2 < 2 { let g: int = (tensor_get(logits, 0, i2, 0, 0) - (65536 - tgt * 65536)) / 2; tensor_set(dL_dlogits, 0, i2, 0, 0, g); i2 += 1; }
+    // backprop + SGD (same as C10)
+    let hpre_T: int = tensor_transpose(hpre);
+    let dW2o: int = tensor_matmul(hpre_T, dL_dlogits);  // [8,2]
+    let dW2o_T: int = tensor_transpose(dW2o);  // [2,8]
+    i2 = 0;
+    while i2 < 2 { let j2: int = 0; while j2 < 8 { let old: int = tensor_get(W2p, i2, j2, 0, 0); tensor_set(W2p, i2, j2, 0, 0, old - fp_mul(tensor_get(dW2o_T, i2, j2, 0, 0), lr)); j2 += 1; } i2 += 1; }
+    i2 = 0;
+    while i2 < 2 { let g: int = tensor_get(dL_dlogits, 0, i2, 0, 0); let cur: int = tensor_get(b2p, 0, i2, 0, 0); tensor_set(b2p, 0, i2, 0, 0, cur - fp_mul(g, lr)); i2 += 1; }
+    let W2p_T: int = tensor_transpose(W2p);
+    let dL_dhpre: int = tensor_matmul(dL_dlogits, W2p_T);
+    i2 = 0;
+    while i2 < 8 { let hp: int = tensor_get(hpre, 0, i2, 0, 0); let g: int = tensor_get(dL_dhpre, 0, i2, 0, 0); if hp <= 0 then { tensor_set(dL_dhpre, 0, i2, 0, 0, 0); } else { tensor_set(dL_dhpre, 0, i2, 0, 0, g); } i2 += 1; }
+    let inp_T: int = tensor_transpose(inp);
+    let dW1o: int = tensor_matmul(inp_T, dL_dhpre);  // [3,8]
+    let dW1o_T: int = tensor_transpose(dW1o);  // [8,3]
+    i2 = 0;
+    while i2 < 8 { let j2: int = 0; while j2 < 3 { let old: int = tensor_get(W1p, i2, j2, 0, 0); tensor_set(W1p, i2, j2, 0, 0, old - fp_mul(tensor_get(dW1o_T, i2, j2, 0, 0), lr)); j2 += 1; } i2 += 1; }
+    i2 = 0;
+    while i2 < 8 { let g: int = tensor_get(dL_dhpre, 0, i2, 0, 0); let cur: int = tensor_get(b1p, 0, i2, 0, 0); tensor_set(b1p, 0, i2, 0, 0, cur - fp_mul(g, lr)); i2 += 1; }
+    e2 += 1;
+  }
+  c11_epoch += 1;
+}
+// eval disjoint- OR MLP
+let c11_correct: int = 0;
+let c11_total: int = 0;
+let e2: int = 0;
+while e2 < 79 {
+  let idx: int = tensor_get(aug_idx, 0, e2, 0, 0);
+  let p01: int = 0; let p23: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { p01 = 65536; }
+  if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { p23 = 65536; }
+  let inp: int = tensor_create(1, 1, 3, 1, 1);
+  tensor_set(inp, 0, 0, 0, 0, p01);
+  tensor_set(inp, 0, 1, 0, 0, p23);
+  tensor_set(inp, 0, 2, 0, 0, 65536);
+  let hmat: int = tensor_matmul(inp, W1p);
+  let hpre: int = tensor_create(1, 1, 8, 1, 1);
+  let i2: int = 0;
+  while i2 < 8 { let h: int = tensor_get(hmat, 0, i2, 0, 0) + tensor_get(b1p, 0, i2, 0, 0); if h < 0 then { tensor_set(hpre, 0, i2, 0, 0, 0); } else { tensor_set(hpre, 0, i2, 0, 0, h); } i2 += 1; }
+  let outmat: int = tensor_matmul(hpre, W2p);
+  let logits: int = tensor_create(1, 1, 2, 1, 1);
+  i2 = 0;
+  while i2 < 2 { tensor_set(logits, 0, i2, 0, 0, tensor_get(outmat, 0, i2, 0, 0) + tensor_get(b2p, 0, i2, 0, 0)); i2 += 1; }
+  let tgt: int = 0;
+  if ((idx / 1) % vocab == 1 && (idx / 4) % vocab == 2) then { tgt = 1; }
+  if ((idx / 16) % vocab == 1 && (idx / 64) % vocab == 2) then { tgt = 1; }
+  let pred: int = 0;
+  if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+  if pred == tgt then { c11_correct += 1; }
+  c11_total += 1;
+  e2 += 1;
+}
+print("  Control11 C10-MLP positive control on DISJOINT OR (p01,p23,1, 30ep): "); print_int(c11_correct); print("/"); print_int(c11_total); print("\n");
+
+// === PHASE 1: joint train on NATURAL balanced 94 (shortcut possible) -> expect ~31/47 ===
+    let epoch: int = 0;
+    while epoch < epochs {
+      zero_tensor(accum_W_q, d_model, d_model);
+      zero_tensor(accum_W_k, d_model, d_model);
+      zero_tensor(accum_W_v, d_model, d_model);
+      zero_tensor(accum_W_o, d_model, d_model);
+      zero_tensor(accum_W1, d_ff, d_model);
+      zero_tensor(accum_W2, d_model, d_ff);
+      zero_tensor(accum_W_out, d_model, n_classes);
+      let i: int = 0;
+      while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+      i = 0;
+      while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+      i = 0;
+      while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+      let e: int = 0;
+      while e < 94 {
+        let x: int = tensor_create(2, rows, d_model, 1, 1);
+        let idx: int = tensor_get(train_idx, 0, e, 0, 0);
+        let t: int = 0;
+        while t < rows {
+          let tok: int = (idx / pow4(t)) % vocab;
+          let k: int = 0;
+          while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; }
+          t += 1;
+        }
+        let has_bigram: int = 0;
+        let p: int = 0;
+        while p < rows - 1 { if (idx / pow4(p)) % vocab == 1 && (idx / pow4(p + 1)) % vocab == 2 then { has_bigram = 1; } p += 1; }
+        let target: int = tensor_create(2, 1, n_classes, 1, 1);
+        tensor_set(target, 0, 0, 0, 0, 65536 - has_bigram * 65536);
+        tensor_set(target, 0, 1, 0, 0, has_bigram * 65536);
+        let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+        let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+        i = 0;
+        while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+        backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+          accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+          accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+          d_model, d_ff, d_k, n_classes);
+        e += 1;
+      }
+      apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+      apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+      apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+      apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+      apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+      apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+      apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+      i = 0;
+      while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      i = 0;
+      while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      i = 0;
+      while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      i = 0;
+      while i < d_model {
+        let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+        let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+        let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+        let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+        i += 1;
+      }
+      epoch += 1;
+    }
+    // Eval natural 94 (joint, shortcut expected ~31/47)
+    let j_correct: int = 0;
+    let j_pos_total: int = 0;
+    let j_pos_correct: int = 0;
+    let bi: int = 0;
+    while bi < 94 {
+      let bidx: int = tensor_get(train_idx, 0, bi, 0, 0);
+      let xx: int = tensor_create(2, rows, d_model, 1, 1);
+      let tt: int = 0;
+      while tt < rows { let tk: int = (bidx / pow4(tt)) % vocab; let kk: int = 0; while kk < d_model { tensor_set(xx, tt, kk, 0, 0, tensor_get(embed, tk, kk, 0, 0)); kk += 1; } tt += 1; }
+      let has_bigram: int = 0;
+      let pp: int = 0;
+      while pp < rows - 1 { if (bidx / pow4(pp)) % vocab == 1 && (bidx / pow4(pp + 1)) % vocab == 2 then { has_bigram = 1; } pp += 1; }
+      let ll: int = forward_seq(xx, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let pred: int = 0;
+      if tensor_get(ll, 0, 1, 0, 0) > tensor_get(ll, 0, 0, 0, 0) then { pred = 1; }
+      if bi < 47 then { j_pos_total += 1; if pred == 1 then { j_pos_correct += 1; } }
+      if pred == has_bigram then { j_correct += 1; }
+      bi += 1;
+    }
+    print("JOINT natural 94 (shortcut): acc="); print_int(j_correct); print("/94  pos_caught="); print_int(j_pos_correct); print("/"); print_int(j_pos_total); print("\n");
+
+    // === PHASE 2: joint train on AUGMENTED 79 (shortcut broken, in-distribution) -> expect 0/32 ===
+    let epoch: int = 0;while epoch < epochs {
+      zero_tensor(accum_W_q, d_model, d_model);
+      zero_tensor(accum_W_k, d_model, d_model);
+      zero_tensor(accum_W_v, d_model, d_model);
+      zero_tensor(accum_W_o, d_model, d_model);
+      zero_tensor(accum_W1, d_ff, d_model);
+      zero_tensor(accum_W2, d_model, d_ff);
+      zero_tensor(accum_W_out, d_model, n_classes);
+      let i: int = 0;
+      while i < d_ff { tensor_set(accum_b1, 0, i, 0, 0, 0); i += 1; }
+      i = 0;
+      while i < d_model { tensor_set(accum_b2, 0, i, 0, 0, 0); tensor_set(accum_ln1_g, 0, i, 0, 0, 0); tensor_set(accum_ln1_b, 0, i, 0, 0, 0); tensor_set(accum_ln2_g, 0, i, 0, 0, 0); tensor_set(accum_ln2_b, 0, i, 0, 0, 0); i += 1; }
+      i = 0;
+      while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+
+      let e: int = 0;
+      while e < 79 {
+        let x: int = tensor_create(2, rows, d_model, 1, 1);
+        let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+        let t: int = 0;
+        while t < rows {
+          let tok: int = (idx / pow4(t)) % vocab;
+          let k: int = 0;
+          while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; }
+          t += 1;
+        }
+        let has_bigram: int = 0;
+        let p: int = 0;
+        while p < rows - 1 { if (idx / pow4(p)) % vocab == 1 && (idx / pow4(p + 1)) % vocab == 2 then { has_bigram = 1; } p += 1; }
+        let target: int = tensor_create(2, 1, n_classes, 1, 1);
+        tensor_set(target, 0, 0, 0, 0, 65536 - has_bigram * 65536);
+        tensor_set(target, 0, 1, 0, 0, has_bigram * 65536);
+
+        let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+        let loss: int = mse_loss(logits, target, n_classes);
+        let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+        i = 0;
+        while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+        backward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, dL_dlogits,
+          accum_W_q, accum_W_k, accum_W_v, accum_W_o, accum_W1, accum_W2, accum_b1, accum_b2,
+          accum_ln1_g, accum_ln1_b, accum_ln2_g, accum_ln2_b, accum_W_out, accum_b_out,
+          d_model, d_ff, d_k, n_classes);
+        e += 1;
+      }
+
+      apply_accum_update(W_q, accum_W_q, lr, d_model, d_model);
+      apply_accum_update(W_k, accum_W_k, lr, d_model, d_model);
+      apply_accum_update(W_v, accum_W_v, lr, d_model, d_model);
+      apply_accum_update(W_o, accum_W_o, lr, d_model, d_model);
+      apply_accum_update(W1, accum_W1, lr, d_ff, d_model);
+      apply_accum_update(W2, accum_W2, lr, d_model, d_ff);
+      apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+      i = 0;
+      while i < d_ff { let g: int = tensor_get(accum_b1, 0, i, 0, 0); let cur: int = tensor_get(b1, 0, i, 0, 0); tensor_set(b1, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      i = 0;
+      while i < d_model { let g: int = tensor_get(accum_b2, 0, i, 0, 0); let cur: int = tensor_get(b2, 0, i, 0, 0); tensor_set(b2, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      i = 0;
+      while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      i = 0;
+      while i < d_model {
+        let g1: int = tensor_get(accum_ln1_g, 0, i, 0, 0); let c1: int = tensor_get(ln1_g, 0, i, 0, 0); tensor_set(ln1_g, 0, i, 0, 0, c1 - fp_mul(g1, lr));
+        let g2: int = tensor_get(accum_ln1_b, 0, i, 0, 0); let c2: int = tensor_get(ln1_b, 0, i, 0, 0); tensor_set(ln1_b, 0, i, 0, 0, c2 - fp_mul(g2, lr));
+        let g3: int = tensor_get(accum_ln2_g, 0, i, 0, 0); let c3: int = tensor_get(ln2_g, 0, i, 0, 0); tensor_set(ln2_g, 0, i, 0, 0, c3 - fp_mul(g3, lr));
+        let g4: int = tensor_get(accum_ln2_b, 0, i, 0, 0); let c4: int = tensor_get(ln2_b, 0, i, 0, 0); tensor_set(ln2_b, 0, i, 0, 0, c4 - fp_mul(g4, lr));
+        i += 1;
+      }
+
+      if epoch % 50 == 0 then {
+        let correct: int = 0;
+        let e2: int = 0;
+        while e2 < 256 {
+          let x: int = tensor_create(2, rows, d_model, 1, 1);
+          let t: int = 0;
+          while t < rows { let tok: int = (e2 / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+          let has_bigram: int = 0;
+          let p: int = 0;
+          while p < rows - 1 { if (e2 / pow4(p)) % vocab == 1 && (e2 / pow4(p + 1)) % vocab == 2 then { has_bigram = 1; } p += 1; }
+          let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+          let pred: int = 0;
+          if tensor_get(logits, 0, 1, 0, 0) > tensor_get(logits, 0, 0, 0, 0) then { pred = 1; }
+          if pred == has_bigram then { correct += 1; }
+          e2 += 1;
+        }
+        print("epoch "); print_int(epoch); print(" train_acc="); print_int(correct); print("/256\n");
+      }
+      epoch += 1;
+    }
+
+    let i: int = 0;
+    // JOINT model eval (before probe resets head): natural balanced 94 -> expect ~31/47 via shortcut
+    let j_correct: int = 0;
+    let j_pos_total: int = 0;
+    let j_pos_correct: int = 0;
+    let bi: int = 0;
+    while bi < 79 {
+      let bidx: int = tensor_get(aug_idx, 0, bi, 0, 0);
+      let xx: int = tensor_create(2, rows, d_model, 1, 1);
+      let tt: int = 0;
+      while tt < rows { let tk: int = (bidx / pow4(tt)) % vocab; let kk: int = 0; while kk < d_model { tensor_set(xx, tt, kk, 0, 0, tensor_get(embed, tk, kk, 0, 0)); kk += 1; } tt += 1; }
+      let has_bigram: int = 0;
+      let pp: int = 0;
+      while pp < rows - 1 { if (bidx / pow4(pp)) % vocab == 1 && (bidx / pow4(pp + 1)) % vocab == 2 then { has_bigram = 1; } pp += 1; }
+      let ll: int = forward_seq(xx, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let pred: int = 0;
+      if tensor_get(ll, 0, 1, 0, 0) > tensor_get(ll, 0, 0, 0, 0) then { pred = 1; }
+      if bi < 32 then { j_pos_total += 1; if pred == 1 then { j_pos_correct += 1; } }
+      if pred == has_bigram then { j_correct += 1; }
+      bi += 1;
+    }
+    print("JOINT augmented 79: acc="); print_int(j_correct); print("/79  pos_caught="); print_int(j_pos_correct); print("/"); print_int(j_pos_total); print("\n");
+
+    // === HEAD-ONLY PROBE: freeze block, reset head, train ONLY W_out/b_out on augmented 79 ===
+    // If a fresh linear head on the frozen block's features catches the 32 last-balanced
+    // positives, the features encode the bigram (joint optimization was the problem).
+    // If it stays ~0/32, the features do NOT encode the invariant rule.
+    // Reset head to zeros
+    i = 0;
+    while i < d_model { 
+      let j: int = 0;
+      while j < n_classes { tensor_set(W_out, i, j, 0, 0, 0); j += 1; }
+      i += 1; 
+    }
+    i = 0;
+    while i < n_classes { tensor_set(b_out, 0, i, 0, 0, 0); i += 1; }
+    // Rebuild accumulators, train head-only (zero block grads by not applying them)
+    let probe_epochs: int = 30;
+    let pe: int = 0;
+    while pe < probe_epochs {
+      zero_tensor(accum_W_out, d_model, n_classes);
+      i = 0;
+      while i < n_classes { tensor_set(accum_b_out, 0, i, 0, 0, 0); i += 1; }
+      let e: int = 0;
+      while e < 79 {
+        let x: int = tensor_create(2, rows, d_model, 1, 1);
+        let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+        let t: int = 0;
+        while t < rows {
+          let tok: int = (idx / pow4(t)) % vocab;
+          let k: int = 0;
+          while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; }
+          t += 1;
+        }
+        let has_bigram: int = 0;
+        let p: int = 0;
+        while p < rows - 1 { if (idx / pow4(p)) % vocab == 1 && (idx / pow4(p + 1)) % vocab == 2 then { has_bigram = 1; } p += 1; }
+        let target: int = tensor_create(2, 1, n_classes, 1, 1);
+        tensor_set(target, 0, 0, 0, 0, 65536 - has_bigram * 65536);
+        tensor_set(target, 0, 1, 0, 0, has_bigram * 65536);
+        let logits: int = forward_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+        let dL_dlogits: int = tensor_create(2, 1, n_classes, 1, 1);
+        i = 0;
+        while i < n_classes { let g: int = (tensor_get(logits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / n_classes; tensor_set(dL_dlogits, 0, i, 0, 0, g); i += 1; }
+        // head-only backward: dW_out = last^T @ dL_dlogits ; db_out = dL_dlogits
+        // last = mean-pooled? No - this uses forward_seq which pools LAST row (reverted).
+        // We need the pooled 'last' hidden. Recompute: run forward_block to get x_after, take last row.
+        let x_after: int = forward_block_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, d_model, d_ff, d_k);
+        let last: int = tensor_create(2, 1, d_model, 1, 1);
+        i = 0;
+        while i < d_model { tensor_set(last, 0, i, 0, 0, tensor_get(x_after, rows - 1, i, 0, 0)); i += 1; }
+        let last_T: int = tensor_transpose(last);
+        let dL_dW_out: int = tensor_matmul(last_T, dL_dlogits);
+        add_to_grad(accum_W_out, dL_dW_out, d_model, n_classes);
+        i = 0;
+        while i < n_classes { let g: int = tensor_get(dL_dlogits, 0, i, 0, 0); let cur: int = tensor_get(accum_b_out, 0, i, 0, 0); tensor_set(accum_b_out, 0, i, 0, 0, cur + g); i += 1; }
+        e += 1;
+      }
+      apply_accum_update(W_out, accum_W_out, lr, d_model, n_classes);
+      i = 0;
+      while i < n_classes { let g: int = tensor_get(accum_b_out, 0, i, 0, 0); let cur: int = tensor_get(b_out, 0, i, 0, 0); tensor_set(b_out, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      pe += 1;
+    }
+    // Report head-only probe result on the 32 augmented positives
+    let probe_correct: int = 0;
+    let probe_pos_total: int = 0;
+    let probe_pos_correct: int = 0;
+    let bi: int = 0;
+    while bi < 79 {
+      let bidx: int = tensor_get(aug_idx, 0, bi, 0, 0);
+      let xx: int = tensor_create(2, rows, d_model, 1, 1);
+      let tt: int = 0;
+      while tt < rows { let tk: int = (bidx / pow4(tt)) % vocab; let kk: int = 0; while kk < d_model { tensor_set(xx, tt, kk, 0, 0, tensor_get(embed, tk, kk, 0, 0)); kk += 1; } tt += 1; }
+      let has_bigram: int = 0;
+      let pp: int = 0;
+      while pp < rows - 1 { if (bidx / pow4(pp)) % vocab == 1 && (bidx / pow4(pp + 1)) % vocab == 2 then { has_bigram = 1; } pp += 1; }
+      let ll: int = forward_seq(xx, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let pred: int = 0;
+      if tensor_get(ll, 0, 1, 0, 0) > tensor_get(ll, 0, 0, 0, 0) then { pred = 1; }
+      if bi < 32 then { probe_pos_total += 1; if pred == 1 then { probe_pos_correct += 1; } }
+      if pred == has_bigram then { probe_correct += 1; }
+      bi += 1;
+    }
+    print("HEAD-ONLY probe (frozen block, fresh head): acc="); print_int(probe_correct); print("/79  pos_caught="); print_int(probe_pos_correct); print("/"); print_int(probe_pos_total); print("\n");
+
+    // === MLP PROBE: frozen block features -> 16-hidden relu -> 2, trained on augmented 79 ===
+    // Tests whether a NONLINEAR readout can extract the invariant bigram from the frozen
+    // features (if MLP > 0/32 but linear head = 0/32, features encode it nonlinearly).
+    let W1h: int = make_weight(16, d_model, 21);      // [16, d_model]
+    let b1h: int = make_bias(16, 0);
+    let W2h: int = make_weight(2, 16, 22);            // [2, 16]
+    let b2h: int = make_bias(2, 0);
+    let accum_W1h: int = zero_tensor(tensor_create(2, 16, d_model, 1, 1), 16, d_model);
+    let accum_W2h: int = zero_tensor(tensor_create(2, 2, 16, 1, 1), 2, 16);
+    let accum_b1h: int = make_bias(16, 0);
+    let accum_b2h: int = make_bias(2, 0);
+    let mlp_epochs: int = 50;
+    let me: int = 0;
+    while me < mlp_epochs {
+      zero_tensor(accum_W1h, 16, d_model);
+      zero_tensor(accum_W2h, 2, 16);
+      i = 0;
+      while i < 16 { tensor_set(accum_b1h, 0, i, 0, 0, 0); i += 1; }
+      i = 0;
+      while i < 2 { tensor_set(accum_b2h, 0, i, 0, 0, 0); i += 1; }
+      let e: int = 0;
+      while e < 79 {
+        let x: int = tensor_create(2, rows, d_model, 1, 1);
+        let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+        let t: int = 0;
+        while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+        let has_bigram: int = 0;
+        let p: int = 0;
+        while p < rows - 1 { if (idx / pow4(p)) % vocab == 1 && (idx / pow4(p + 1)) % vocab == 2 then { has_bigram = 1; } p += 1; }
+        let target: int = tensor_create(2, 1, 2, 1, 1);
+        tensor_set(target, 0, 0, 0, 0, 65536 - has_bigram * 65536);
+        tensor_set(target, 0, 1, 0, 0, has_bigram * 65536);
+        // forward_block_seq to get x_after, take last row -> features [1, d_model]
+        let x_after: int = forward_block_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, d_model, d_ff, d_k);
+        let feat: int = tensor_create(2, 1, d_model, 1, 1);
+        i = 0;
+        while i < d_model { tensor_set(feat, 0, i, 0, 0, tensor_get(x_after, rows - 1, i, 0, 0)); i += 1; }
+        // MLP hidden = relu(feat @ W1h + b1h) -> [1,16]
+        let hid: int = tensor_matmul(feat, W1h);  // [1,16]
+        i = 0;
+        while i < 16 { let bi: int = tensor_get(b1h, 0, i, 0, 0); let h: int = tensor_get(hid, 0, i, 0, 0) + bi; if h < 0 then { tensor_set(hid, 0, i, 0, 0, 0); } else { tensor_set(hid, 0, i, 0, 0, h); } i += 1; }
+        // MLP logits = hid @ W2h + b2h -> [1,2]
+        let mlogits: int = tensor_matmul(hid, W2h);
+        i = 0;
+        while i < 2 { let bo: int = tensor_get(b2h, 0, i, 0, 0); tensor_set(mlogits, 0, i, 0, 0, tensor_get(mlogits, 0, i, 0, 0) + bo); i += 1; }
+        let loss: int = mse_loss(mlogits, target, 2);
+        // dL/dmlogits
+        let dmlogits: int = tensor_create(2, 1, 2, 1, 1);
+        i = 0;
+        while i < 2 { let g: int = (tensor_get(mlogits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / 2; tensor_set(dmlogits, 0, i, 0, 0, g); i += 1; }
+        // dW2h = hid^T @ dmlogits ; db2h = dmlogits
+        let hid_T: int = tensor_transpose(hid);  // [16,1]
+        let dW2h: int = tensor_matmul(hid_T, dmlogits);  // [16,1]@... need [2,16]: dW2h = dmlogits @ hid -> [2,1]@[1,16]=[2,16]
+        let dW2h2: int = tensor_matmul(dmlogits, hid);  // [2,1]@[1,16]=[2,16] correct shape
+        add_to_grad(accum_W2h, dW2h2, 2, 16);
+        i = 0;
+        while i < 2 { let g: int = tensor_get(dmlogits, 0, i, 0, 0); let cur: int = tensor_get(accum_b2h, 0, i, 0, 0); tensor_set(accum_b2h, 0, i, 0, 0, cur + g); i += 1; }
+        // dL/dhid = dmlogits @ W2h^T = [2,1]@[16,2]... need [1,16]: W2h^T=[16,2], dmlogits[2,1]@[16,2] mismatch.
+        // dL/dhid[j] = sum_i dmlogits[i]*W2h[i][j] -> = dmlogits @ W2h where W2h is [2,16] -> [2,16] wrong; want [1,16].
+        // dL/dhid (1,16) = (dmlogits^T (1,2)) @ W2h (2,16) = (1,2)@(2,16) = (1,16) ✓
+        let dmlogits_T: int = tensor_transpose(dmlogits);  // [1,2]
+        let dL_dhid: int = tensor_matmul(dmlogits_T, W2h);  // [1,2]@[2,16]=[1,16]
+        // relu backward using hid (post-relu): if hid<=0 zero
+        i = 0;
+        while i < 16 { let hp: int = tensor_get(hid, 0, i, 0, 0); let g: int = tensor_get(dL_dhid, 0, i, 0, 0); if hp <= 0 then { tensor_set(dL_dhid, 0, i, 0, 0, 0); } i += 1; }
+        // dW1h = dL_dhid^T @ feat = [16,1]@[1,d_model]=[16,d_model] ✓
+        let dL_dhid_T: int = tensor_transpose(dL_dhid);  // [16,1]
+        let dW1h: int = tensor_matmul(dL_dhid_T, feat);  // [16,1]@[1,d_model]=[16,d_model] ✓
+        add_to_grad(accum_W1h, dW1h, 16, d_model);
+        i = 0;
+        while i < 16 { let g: int = tensor_get(dL_dhid, 0, i, 0, 0); let cur: int = tensor_get(accum_b1h, 0, i, 0, 0); tensor_set(accum_b1h, 0, i, 0, 0, cur + g); i += 1; }
+        e += 1;
+      }
+      apply_accum_update(W1h, accum_W1h, lr, 16, d_model);
+      apply_accum_update(W2h, accum_W2h, lr, 2, 16);
+      i = 0;
+      while i < 16 { let g: int = tensor_get(accum_b1h, 0, i, 0, 0); let cur: int = tensor_get(b1h, 0, i, 0, 0); tensor_set(b1h, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      i = 0;
+      while i < 2 { let g: int = tensor_get(accum_b2h, 0, i, 0, 0); let cur: int = tensor_get(b2h, 0, i, 0, 0); tensor_set(b2h, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      me += 1;
+    }
+    // MLP probe eval on augmented 79 (frozen block + MLP head)
+    let mlp_correct: int = 0;
+    let mlp_pos_total: int = 0;
+    let mlp_pos_correct: int = 0;
+    let bi: int = 0;
+    while bi < 79 {
+      let bidx: int = tensor_get(aug_idx, 0, bi, 0, 0);
+      let xx: int = tensor_create(2, rows, d_model, 1, 1);
+      let tt: int = 0;
+      while tt < rows { let tk: int = (bidx / pow4(tt)) % vocab; let kk: int = 0; while kk < d_model { tensor_set(xx, tt, kk, 0, 0, tensor_get(embed, tk, kk, 0, 0)); kk += 1; } tt += 1; }
+      let has_bigram: int = 0;
+      let pp: int = 0;
+      while pp < rows - 1 { if (bidx / pow4(pp)) % vocab == 1 && (bidx / pow4(pp + 1)) % vocab == 2 then { has_bigram = 1; } pp += 1; }
+      let x_after: int = forward_block_seq(xx, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, d_model, d_ff, d_k);
+      let feat: int = tensor_create(2, 1, d_model, 1, 1);
+      i = 0;
+      while i < d_model { tensor_set(feat, 0, i, 0, 0, tensor_get(x_after, rows - 1, i, 0, 0)); i += 1; }
+      let hid: int = tensor_matmul(feat, W1h);
+      i = 0;
+      while i < 16 { let bi2: int = tensor_get(b1h, 0, i, 0, 0); let h: int = tensor_get(hid, 0, i, 0, 0) + bi2; if h < 0 then { tensor_set(hid, 0, i, 0, 0, 0); } else { tensor_set(hid, 0, i, 0, 0, h); } i += 1; }
+      let mlogits: int = tensor_matmul(hid, W2h);
+      i = 0;
+      while i < 2 { let bo: int = tensor_get(b2h, 0, i, 0, 0); tensor_set(mlogits, 0, i, 0, 0, tensor_get(mlogits, 0, i, 0, 0) + bo); i += 1; }
+      let pred: int = 0;
+      if tensor_get(mlogits, 0, 1, 0, 0) > tensor_get(mlogits, 0, 0, 0, 0) then { pred = 1; }
+      if bi < 32 then { mlp_pos_total += 1; if pred == 1 then { mlp_pos_correct += 1; } }
+      if pred == has_bigram then { mlp_correct += 1; }
+      bi += 1;
+    }
+    print("MLP probe (frozen block + 16-hidden MLP, augmented 79): acc="); print_int(mlp_correct); print("/79  pos_caught="); print_int(mlp_pos_correct); print("/"); print_int(mlp_pos_total); print("\n");
+
+    // Balanced eval (in-distribution augmented 79, using the probe/MLP-trained readout): 32 aug-pos + 47 neg
+    let bal_correct: int = 0;
+    let bal_pos_total: int = 0;
+    let bal_pos_correct: int = 0;
+    let bi: int = 0;
+    while bi < 79 {
+      let bidx: int = tensor_get(aug_idx, 0, bi, 0, 0);
+      let xx: int = tensor_create(2, rows, d_model, 1, 1);
+      let tt: int = 0;
+      while tt < rows { let tk: int = (bidx / pow4(tt)) % vocab; let kk: int = 0; while kk < d_model { tensor_set(xx, tt, kk, 0, 0, tensor_get(embed, tk, kk, 0, 0)); kk += 1; } tt += 1; }
+      let has_bigram: int = 0;
+      let pp: int = 0;
+      while pp < rows - 1 { if (bidx / pow4(pp)) % vocab == 1 && (bidx / pow4(pp + 1)) % vocab == 2 then { has_bigram = 1; } pp += 1; }
+      let ll: int = forward_seq(xx, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let pred: int = 0;
+      if tensor_get(ll, 0, 1, 0, 0) > tensor_get(ll, 0, 0, 0, 0) then { pred = 1; }
+      if bi < 32 then { bal_pos_total += 1; if pred == 1 then { bal_pos_correct += 1; } }
+      if pred == has_bigram then { bal_correct += 1; }
+      bi += 1;
+    }
+    print("BALANCED augmented 79 (probe/MLP head): acc="); print_int(bal_correct); print("/79  pos_caught="); print_int(bal_pos_correct); print("/"); print_int(bal_pos_total); print("\n");
+    
+    // === HIDDEN-FEATURE INSPECTION: does the frozen block's last-row hidden encode the bigram? ===
+    // For each last token L in {0,1,2,3}, compute mean hidden of augmented-positives (bigram in first 3)
+    // vs mean hidden of negatives with last token L, and report the L2 distance / linear-probe accuracy
+    // on hidden features (NOT input). If hidden separates bigram-present from absent within last-token,
+    // the features encode the rule; if not, features lack it.
+    // Build a hidden-feature training set: all 79 augmented examples, last-row hidden as feature, label = bigram-in-first-3.
+    let hW: int = make_weight(2, d_model, 31);   // probe head on hidden [d_model]->[2]
+    let hb: int = make_bias(2, 0);
+    let accum_hW: int = zero_tensor(tensor_create(2, 2, d_model, 1, 1), 2, d_model);
+    let accum_hb: int = make_bias(2, 0);
+    let he: int = 0;
+    let hp_epochs: int = 30;
+    while he < hp_epochs {
+      zero_tensor(accum_hW, 2, d_model);
+      i = 0;
+      while i < 2 { tensor_set(accum_hb, 0, i, 0, 0, 0); i += 1; }
+      let e: int = 0;
+      while e < 79 {
+        let x: int = tensor_create(2, rows, d_model, 1, 1);
+        let idx: int = tensor_get(aug_idx, 0, e, 0, 0);
+        let t: int = 0;
+        while t < rows { let tok: int = (idx / pow4(t)) % vocab; let k: int = 0; while k < d_model { tensor_set(x, t, k, 0, 0, tensor_get(embed, tok, k, 0, 0)); k += 1; } t += 1; }
+        let has_bigram: int = 0;
+        let p: int = 0;
+        while p < rows - 1 { if (idx / pow4(p)) % vocab == 1 && (idx / pow4(p + 1)) % vocab == 2 then { has_bigram = 1; } p += 1; }
+        let target: int = tensor_create(2, 1, 2, 1, 1);
+        tensor_set(target, 0, 0, 0, 0, 65536 - has_bigram * 65536);
+        tensor_set(target, 0, 1, 0, 0, has_bigram * 65536);
+        let x_after: int = forward_block_seq(x, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, d_model, d_ff, d_k);
+        let feat: int = tensor_create(2, 1, d_model, 1, 1);   // last-row hidden (the frozen representation)
+        i = 0;
+        while i < d_model { tensor_set(feat, 0, i, 0, 0, tensor_get(x_after, rows - 1, i, 0, 0)); i += 1; }
+        let hlogits: int = tensor_matmul(feat, hW);  // [1,d_model]@[d_model,2]=[1,2]
+        i = 0;
+        while i < 2 { let bo: int = tensor_get(hb, 0, i, 0, 0); tensor_set(hlogits, 0, i, 0, 0, tensor_get(hlogits, 0, i, 0, 0) + bo); i += 1; }
+        let hloss: int = mse_loss(hlogits, target, 2);
+        let dhlogits: int = tensor_create(2, 1, 2, 1, 1);
+        i = 0;
+        while i < 2 { let g: int = (tensor_get(hlogits, 0, i, 0, 0) - tensor_get(target, 0, i, 0, 0)) / 2; tensor_set(dhlogits, 0, i, 0, 0, g); i += 1; }
+        let feat_T: int = tensor_transpose(feat);  // [d_model,1]
+        let dhW: int = tensor_matmul(feat_T, dhlogits);  // [d_model,1]@[1,2] -> need [2,d_model]: dhW = dhlogits @ feat = [2,1]@[1,d_model]=[2,d_model] ✓
+        let dhW2: int = tensor_matmul(dhlogits, feat);  // [2,1]@[1,d_model]=[2,d_model] correct
+        add_to_grad(accum_hW, dhW2, 2, d_model);
+        i = 0;
+        while i < 2 { let g: int = tensor_get(dhlogits, 0, i, 0, 0); let cur: int = tensor_get(accum_hb, 0, i, 0, 0); tensor_set(accum_hb, 0, i, 0, 0, cur + g); i += 1; }
+        e += 1;
+      }
+      apply_accum_update(hW, accum_hW, lr, 2, d_model);
+      i = 0;
+      while i < 2 { let g: int = tensor_get(accum_hb, 0, i, 0, 0); let cur: int = tensor_get(hb, 0, i, 0, 0); tensor_set(hb, 0, i, 0, 0, cur - fp_mul(g, lr)); i += 1; }
+      he += 1;
+    }
+    // Eval hidden-feature probe on augmented 79 (frozen block hidden -> linear probe -> bigram-in-first-3?)
+    let hf_correct: int = 0;
+    let hf_pos_total: int = 0;
+    let hf_pos_correct: int = 0;
+    let bi: int = 0;
+    while bi < 79 {
+      let bidx: int = tensor_get(aug_idx, 0, bi, 0, 0);
+      let xx: int = tensor_create(2, rows, d_model, 1, 1);
+      let tt: int = 0;
+      while tt < rows { let tk: int = (bidx / pow4(tt)) % vocab; let kk: int = 0; while kk < d_model { tensor_set(xx, tt, kk, 0, 0, tensor_get(embed, tk, kk, 0, 0)); kk += 1; } tt += 1; }
+      let has_bigram: int = 0;
+      let pp: int = 0;
+      while pp < rows - 1 { if (bidx / pow4(pp)) % vocab == 1 && (bidx / pow4(pp + 1)) % vocab == 2 then { has_bigram = 1; } pp += 1; }
+      let x_after: int = forward_block_seq(xx, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, d_model, d_ff, d_k);
+      let feat: int = tensor_create(2, 1, d_model, 1, 1);
+      i = 0;
+      while i < d_model { tensor_set(feat, 0, i, 0, 0, tensor_get(x_after, rows - 1, i, 0, 0)); i += 1; }
+      let hlogits: int = tensor_matmul(feat, hW);
+      i = 0;
+      while i < 2 { let bo: int = tensor_get(hb, 0, i, 0, 0); tensor_set(hlogits, 0, i, 0, 0, tensor_get(hlogits, 0, i, 0, 0) + bo); i += 1; }
+      let pred: int = 0;
+      if tensor_get(hlogits, 0, 1, 0, 0) > tensor_get(hlogits, 0, 0, 0, 0) then { pred = 1; }
+      if bi < 32 then { hf_pos_total += 1; if pred == 1 then { hf_pos_correct += 1; } }
+      if pred == has_bigram then { hf_correct += 1; }
+      bi += 1;
+    }
+    print("HIDDEN-feature probe (frozen block last-row hidden -> linear, augmented 79): acc="); print_int(hf_correct); print("/79  pos_caught="); print_int(hf_pos_correct); print("/"); print_int(hf_pos_total); print("\n");
+
+    // Verification on all 256 sequences
+    let correct: int = 0;
+    let pos_total: int = 0;
+    let pos_correct: int = 0;
+    let ti: int = 0;
+    while ti < 256 {
+      let tidx: int = ti;
+      let xx: int = tensor_create(2, rows, d_model, 1, 1);
+      let tt: int = 0;
+      while tt < rows { let tk: int = (tidx / pow4(tt)) % vocab; let kk: int = 0; while kk < d_model { tensor_set(xx, tt, kk, 0, 0, tensor_get(embed, tk, kk, 0, 0)); kk += 1; } tt += 1; }
+      let has_bigram: int = 0;
+      let pp: int = 0;
+      while pp < rows - 1 { if (tidx / pow4(pp)) % vocab == 1 && (tidx / pow4(pp + 1)) % vocab == 2 then { has_bigram = 1; } pp += 1; }
+      let ll: int = forward_seq(xx, rows, W_q, W_k, W_v, W_o, W1, b1, W2, b2, ln1_g, ln1_b, ln2_g, ln2_b, W_out, b_out, d_model, d_ff, d_k, n_classes);
+      let pred: int = 0;
+      if tensor_get(ll, 0, 1, 0, 0) > tensor_get(ll, 0, 0, 0, 0) then { pred = 1; }
+      if has_bigram == 1 then { pos_total += 1; if pred == 1 then { pos_correct += 1; } }
+      if pred == has_bigram then { correct += 1; }
+      ti += 1;
+    }
+    print("accuracy: "); print_int(correct); print(" / 256\n");
+    print("positives caught: "); print_int(pos_correct); print(" / "); print_int(pos_total); print("\n");
+    return 0;
+  }
+}

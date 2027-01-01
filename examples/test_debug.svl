@@ -1,0 +1,13 @@
+// Debug: print state after srand
+module test_debug {
+  func main() type int {
+    srand(42);
+    let s: int = rand();
+    print_int(s);
+    print("\n");
+    let s2: int = rand();
+    print_int(s2);
+    print("\n");
+    return 0;
+  }
+}

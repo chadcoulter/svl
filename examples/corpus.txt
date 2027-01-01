@@ -1,0 +1,24 @@
+hello world
+hello svl
+hello transformer
+hello attention
+svl is a language
+attention is all you need
+transformer learns from data
+world of svl
+the model learns
+a small neural net
+data through layers
+training the model
+loss goes down
+a language model
+the attention head
+one more line here
+learn many words
+a tiny model
+data and words
+the model sees
+train the net
+hello again
+more data here
+words from the model

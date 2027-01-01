@@ -1,0 +1,203 @@
+// n-Dimensional Menger Sponge — SVL Specification
+// Fractal generation on Q-Minsky 37x73 lattice
+
+module menger_sponge {
+extern "c" func qminsky_init(nx: u32, ny: u32) type u64
+extern "c" func qminsky_set_field(h: u64, field: vec<f64, 2701>) type void
+extern "c" func qminsky_step(h: u64, dt: f64, learning_rate: f64) type void
+extern "c" func qminsky_cinc(h: u64, alpha: f64) type void
+extern "c" func qminsky_measure(h: u64) type vec<f64, 5>
+extern "c" func qminsky_get_field(h: u64) type vec<f64, 2701>
+extern "c" func zero_sponge_state() type SpongeState
+extern "c" func zero_field() type vec<f64, 2701>
+extern "c" func menger_populate(config: MengerConfig) type SpongeState
+extern "c" func menger_project_to_lattice(state: SpongeState, h: u64) type void
+extern "c" func pow_f64(base: f64, exp: f64) type f64
+extern "c" func log_f64(x: f64) type f64
+
+// ─── Configuration ───
+const MAX_DIMENSIONS: u32 = 8
+const MAX_ITERATIONS: u32 = 4
+const LATTICE_NX: u32 = 37
+const LATTICE_NY: u32 = 73
+const LATTICE_SITES: u32 = 2701
+
+// ─── Types ───
+
+struct MengerConfig {
+    dimension: u32
+    iterations: u32
+    lattice_scale: f64
+}
+
+struct SpongePoint {
+    coords_0: i32
+    coords_1: i32
+    coords_2: i32
+    coords_3: i32
+    coords_4: i32
+    coords_5: i32
+    coords_6: i32
+    coords_7: i32
+    active: bool
+}
+
+struct SpongeState {
+    config: MengerConfig
+    point_count: u32
+    lattice_field: vec<f64, 2701>
+}
+
+// ─── Extern: Q-Minsky lattice operations ───
+
+
+
+
+
+
+
+// ─── Extern: Menger sponge operations ───
+
+
+
+
+
+// ─── Menger Sponge Core Logic ───
+
+// Count middle coordinates (value == 1)
+func count_middle(c0: i32, c1: i32, c2: i32, c3: i32, c4: i32, c5: i32, c6: i32, c7: i32, dim: u32) type u32 {
+    let m0 = if dim > 0 && c0 == 1 then 1 else 0
+    let m1 = if dim > 1 && c1 == 1 then 1 else 0
+    let m2 = if dim > 2 && c2 == 1 then 1 else 0
+    let m3 = if dim > 3 && c3 == 1 then 1 else 0
+    let m4 = if dim > 4 && c4 == 1 then 1 else 0
+    let m5 = if dim > 5 && c5 == 1 then 1 else 0
+    let m6 = if dim > 6 && c6 == 1 then 1 else 0
+    let m7 = if dim > 7 && c7 == 1 then 1 else 0
+    return m0 + m1 + m2 + m3 + m4 + m5 + m6 + m7
+}
+
+// Check if coordinate survives Menger sponge cut
+// 1D: remove middle third (coord == 1)
+// nD (n>=2): remove if count of coordinates == 1 is >= 2
+func menger_survives(c0: i32, c1: i32, c2: i32, c3: i32, c4: i32, c5: i32, c6: i32, c7: i32, dim: u32) type bool {
+    let middle = count_middle(c0, c1, c2, c3, c4, c5, c6, c7, dim)
+    if dim == 1 then {
+        return middle == 0
+    } else {
+        return middle < 2
+    }
+}
+
+// ─── Q-Minsky Integration ───
+
+func menger_init_lattice(config: MengerConfig) type u64 {
+    let h = qminsky_init(LATTICE_NX, LATTICE_NY)
+    let state = menger_populate(config)
+    menger_project_to_lattice(state, h)
+    return h
+}
+
+func menger_to_lattice_field(state: SpongeState, h: u64) type void {
+    menger_project_to_lattice(state, h)
+}
+
+func menger_verify_photonic(state: SpongeState, h: u64) type vec<f64, 5> {
+    qminsky_step(h, 1.0/60.0, 0.0166667)
+    qminsky_cinc(h, 1.0)
+    return qminsky_measure(h)
+}
+
+// ─── Fractal Dimension Calculation ───
+
+func menger_fractal_dimension(dim: u32) type f64 {
+    if dim == 1 then {
+        // Cantor set: log(2)/log(3)
+        let two = 2.0 as f64
+        let three = 3.0 as f64
+        return log_f64(two) / log_f64(three)
+    } else {
+        let d = dim as f64
+        let kept = menger_kept_per_cell(d)
+        let total = menger_total_per_cell(d)
+        return log_f64(kept) / log_f64(3.0)
+    }
+}
+
+func menger_kept_per_cell(dim: f64) type f64 {
+    // n-D Menger sponge (n>=2): 2^n + n*2^(n-1)
+    let two_pow_n = pow_f64(2.0, dim)
+    let n_two_pow_n_minus_1 = dim * pow_f64(2.0, dim - 1.0)
+    return two_pow_n + n_two_pow_n_minus_1
+}
+
+func menger_total_per_cell(dim: f64) type f64 {
+    return pow_f64(3.0, dim)
+}
+
+
+
+// ─── Main Entry Point ───
+
+func main() type i32 {
+    // Test configurations for dimensions 1-8
+    let config_1 = MengerConfig { dimension: 1, iterations: 3, lattice_scale: 0.5 }
+    let config_2 = MengerConfig { dimension: 2, iterations: 3, lattice_scale: 0.5 }
+    let config_3 = MengerConfig { dimension: 3, iterations: 3, lattice_scale: 0.5 }
+    let config_4 = MengerConfig { dimension: 4, iterations: 2, lattice_scale: 0.5 }
+    let config_5 = MengerConfig { dimension: 5, iterations: 2, lattice_scale: 0.5 }
+    let config_6 = MengerConfig { dimension: 6, iterations: 1, lattice_scale: 0.5 }
+    let config_7 = MengerConfig { dimension: 7, iterations: 1, lattice_scale: 0.5 }
+    let config_8 = MengerConfig { dimension: 8, iterations: 1, lattice_scale: 0.5 }
+    
+    let h1 = menger_init_lattice(config_1)
+    let h2 = menger_init_lattice(config_2)
+    let h3 = menger_init_lattice(config_3)
+    let h4 = menger_init_lattice(config_4)
+    let h5 = menger_init_lattice(config_5)
+    let h6 = menger_init_lattice(config_6)
+    let h7 = menger_init_lattice(config_7)
+    let h8 = menger_init_lattice(config_8)
+    
+    // Verify each with photonic gates
+    let state1 = menger_populate(config_1)
+    let obs1 = menger_verify_photonic(state1, h1)
+    let dim1 = menger_fractal_dimension(config_1.dimension)
+    
+    let state2 = menger_populate(config_2)
+    let obs2 = menger_verify_photonic(state2, h2)
+    let dim2 = menger_fractal_dimension(config_2.dimension)
+    
+    let state3 = menger_populate(config_3)
+    let obs3 = menger_verify_photonic(state3, h3)
+    let dim3 = menger_fractal_dimension(config_3.dimension)
+    
+    return 0
+}
+
+// ─── Assertions for Verification ───
+
+// 1D Cantor set: remove middle third
+assert menger_survives(0, 0, 0, 0, 0, 0, 0, 0, 1) == true
+assert menger_survives(1, 0, 0, 0, 0, 0, 0, 0, 1) == false
+assert menger_survives(2, 0, 0, 0, 0, 0, 0, 0, 1) == true
+
+// 2D Sierpinski carpet: remove center (1,1)
+assert menger_survives(0, 0, 0, 0, 0, 0, 0, 0, 2) == true
+assert menger_survives(1, 1, 0, 0, 0, 0, 0, 0, 2) == false
+assert menger_survives(1, 0, 0, 0, 0, 0, 0, 0, 2) == true
+
+// 3D Menger sponge: remove center + face centers
+assert menger_survives(0, 0, 0, 0, 0, 0, 0, 0, 3) == true
+assert menger_survives(1, 1, 1, 0, 0, 0, 0, 0, 3) == false
+assert menger_survives(1, 1, 0, 0, 0, 0, 0, 0, 3) == false
+assert menger_survives(1, 0, 0, 0, 0, 0, 0, 0, 3) == true
+assert menger_survives(2, 2, 2, 0, 0, 0, 0, 0, 3) == true
+
+// 4D: remove if >=2 coordinates are middle
+assert menger_survives(0, 0, 0, 0, 0, 0, 0, 0, 4) == true
+assert menger_survives(1, 0, 0, 0, 0, 0, 0, 0, 4) == true
+assert menger_survives(1, 1, 0, 0, 0, 0, 0, 0, 4) == false
+assert menger_survives(1, 1, 1, 0, 0, 0, 0, 0, 4) == false
+
+} // module menger_sponge

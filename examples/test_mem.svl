@@ -1,0 +1,14 @@
+// Test memory store/load at offset 1024
+module test_mem {
+  func main() type int {
+    let x: int = 42;
+    let p: int = 1024;
+    // Can't directly do pointer store in SVL, but we can test via rand
+    srand(x);
+    print_int(rand());
+    print("\n");
+    print_int(rand());
+    print("\n");
+    return 0;
+  }
+}
