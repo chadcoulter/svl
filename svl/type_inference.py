@@ -49,11 +49,79 @@ BUILTIN_SIGNATURES = {
     'zeros':     (['int'], 'int'),   # allocates a length-n array, returns its pointer
     'len':       (['handle'], 'int'),  # length word of an array or string pointer
     'free':      (['handle'], 'void'), # return an allocation to the free list
-    # String builtins (string = pointer to [byte_len, utf8...]); see compiler_wasm.HOST_IMPORT_SIGS
-    'str_len':     (['string'], 'int'),      # codepoint count
-    'str_at':      (['string', 'int'], 'int'),  # codepoint at codepoint-index
-    'str_concat':  (['string', 'string'], 'string'),  # in-wasm, $alloc
-    'str_int':     (['int'], 'string'),      # in-wasm, $alloc, ASCII digits
+    # --- floating-point math (compile to native WASM f64 ops) ---
+    'sin':   (['float'], 'float'),
+    'cos':   (['float'], 'float'),
+    'tan':   (['float'], 'float'),
+    'exp':   (['float'], 'float'),
+    'log':   (['float'], 'float'),
+    'pow':   (['float', 'float'], 'float'),
+    'sqrt':  (['float'], 'float'),
+    # --- PRNG (LCG in linear memory) ---
+    'srand': (['int'], 'void'),
+    'rand':  ([], 'int'),
+    # --- 2D arrays ---
+    'zeros2': (['int', 'int'], 'int'),
+    'mat_get': (['int', 'int', 'int', 'int'], 'int'),
+    'mat_set': (['int', 'int', 'int', 'int', 'int'], 'void'),
+    # --- File I/O ---
+    'fopen': (['handle', 'handle'], 'int'),
+    'fread': (['int', 'int', 'int'], 'int'),
+    'fwrite': (['int', 'int', 'int'], 'int'),
+    'fclose': (['int'], 'int'),
+    'fgetc': (['int'], 'int'),
+    'fputc': (['int', 'int'], 'int'),
+    # --- Tensor / ML primitives ---
+    'tensor_create': (['int', 'int', 'int', 'int', 'int'], 'int'),
+    'tensor_get': (['int', 'int', 'int', 'int', 'int'], 'int'),
+    'tensor_set': (['int', 'int', 'int', 'int', 'int', 'int'], 'void'),
+    'tensor_matmul': (['int', 'int'], 'int'),
+    # --- Quantized dequant ---
+    'dequant_q4_0': (['int', 'int'], 'int'),
+    'dequant_q5_1': (['int', 'int'], 'int'),
+    'dequant_q8_0': (['int', 'int'], 'int'),
+    # --- GGUF header parsing ---
+    'gguf_read_magic': (['int'], 'int'),
+    'gguf_read_version': (['int'], 'int'),
+    'gguf_read_tensor_count': (['int'], 'int'),
+    'gguf_read_tensor_info': (['int', 'int', 'int'], 'int'),
+    # --- Attention ---
+    'attention': (['int', 'int', 'int', 'int'], 'int'),
+    # --- KV cache ---
+    'kvcache_create': (['int', 'int'], 'int'),
+    'kvcache_store': (['int', 'int', 'int', 'int'], 'void'),
+    'kvcache_load': (['int', 'int', 'int'], 'int'),
+    # --- Sampling ---
+    'sample_topk': (['int', 'int'], 'int'),
+    'sample_topp': (['int', 'int'], 'int'),
+    'sample_softmax': (['int', 'int', 'int'], 'int'),
+    'sample_temp': (['int', 'int'], 'int'),
+    # --- String ops ---
+    'string_substr': (['int', 'int', 'int'], 'int'),
+    'string_concat': (['int', 'int'], 'int'),
+    'string_char_at': (['int', 'int'], 'int'),
+    'string_len': (['int'], 'int'),
+    # --- Tensor ops ---
+    'tensor_transpose': (['int'], 'int'),
+    'tensor_elem_mul': (['int', 'int'], 'int'),
+    'tensor_row_sum': (['int'], 'int'),
+    # --- String from char ---
+    'string_from_char': (['int'], 'int'),
+    # --- Empty string ---
+    'string_empty': ([], 'int'),
+    # --- Attention backward ---
+    'attention_backward': (['int', 'int', 'int', 'int', 'int', 'int'], 'int'),
+    # --- Bias / layer norm backward ---
+    'tensor_bias_grad': (['int'], 'int'),
+    'layer_norm_backward': (['int', 'int', 'int', 'int'], 'int'),
+    'layer_norm_backward_all': (['int', 'int', 'int', 'int'], 'int'),
+    'get_tensor_values': (['int', 'int'], 'int'),
+    'read_ln_grads': ([], 'int'),
+    # Gradient accumulation
+    'add_to_grad': (['int', 'int', 'int', 'int'], 'int'),
+    'clamp_grad': (['int', 'int', 'int', 'int'], 'int'),
+    'scale_grad': (['int', 'int', 'int', 'int'], 'int'),
+    'apply_accum_update': (['int', 'int', 'int', 'int', 'int'], 'int'),
 }
 
 # `extern "c" func name(...)` declarations are host imports, not user functions; they are
@@ -372,14 +440,6 @@ class TypeInferencer:
     
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
-        _NUMERIC_ALIASES = {'f64': 'float', 'f32': 'float', 'i64': 'int', 'u64': 'int', 'i32': 'int', 'u32': 'int'}
-        _ann_val = getattr(ann, 'value', None)
-        if isinstance(_ann_val, str) and _ann_val in _NUMERIC_ALIASES:
-            # f64/f32/i64/u64/i32/u32 were being classified as struct kind, so they
-            # could never unify with the int/float literal kinds (false "Kind mismatch"
-            # on every qminsky-style f64/u64 annotation). Map them onto the backend's
-            # real primitives: float -> f64, int -> i32.
-            return Type.prim(_NUMERIC_ALIASES[_ann_val])
         if ann.kind == 'prim':
             return Type.prim(ann.value)
         elif ann.kind == 'struct':
@@ -482,6 +542,12 @@ class TypeInferencer:
                 return self._synth_struct_lit(expr, env)
             elif node_type == NodeType.ARRAY_LIT:
                 return self._synth_array_lit(expr, env)
+            elif node_type == NodeType.CAST_EXPR:
+                # `expr as T` — the type of the cast is the target type T
+                target = getattr(expr, 'target_type', None)
+                if target:
+                    return self._type_ann_to_type(target, env)
+                return Type.prim('int')  # default fallback
         
         # Fallback
         return Type.prim('void')
@@ -582,6 +648,11 @@ class TypeInferencer:
     def _synth_call(self, expr: Any, env: TypeEnv) -> Type:
         # Callee is a function name (string), look up in environment
         callee_name = expr.callee
+
+        # fopen with 4 explicit args: fopen(ptr_path, len_path, ptr_mode, len_mode) -> int
+        if callee_name == 'fopen' and len(expr.arguments) == 4:
+            return Type.prim('int')
+
         scheme = env.lookup(callee_name)
         if scheme:
             func_type = scheme.instantiate()
@@ -649,7 +720,11 @@ class TypeInferencer:
                 elem_type = self.synthesize(expr.arguments[0], env)
                 return Type.generic('List', [elem_type])
             return Type.generic('List', [Type.var()])
-        
+
+        # fopen with 4 explicit args: fopen(ptr_path, len_path, ptr_mode, len_mode) -> int
+        if callee_name == 'fopen' and len(expr.arguments) == 4:
+            return Type.prim('int')
+
         # Unknown function
         if self.strict:
             raise UnknownIdentifierError(f"unknown function '{callee_name}'")
@@ -1242,14 +1317,6 @@ class TypeChecker:
     
     def _type_ann_to_type(self, ann: Any, env: Optional[TypeEnv] = None) -> Type:
         """Convert type annotation AST to internal Type."""
-        _NUMERIC_ALIASES = {'f64': 'float', 'f32': 'float', 'i64': 'int', 'u64': 'int', 'i32': 'int', 'u32': 'int'}
-        _ann_val = getattr(ann, 'value', None)
-        if isinstance(_ann_val, str) and _ann_val in _NUMERIC_ALIASES:
-            # f64/f32/i64/u64/i32/u32 were being classified as struct kind, so they
-            # could never unify with the int/float literal kinds (false "Kind mismatch"
-            # on every qminsky-style f64/u64 annotation). Map them onto the backend's
-            # real primitives: float -> f64, int -> i32.
-            return Type.prim(_NUMERIC_ALIASES[_ann_val])
         if ann.kind == 'prim':
             return Type.prim(ann.value)
         elif ann.kind == 'struct':

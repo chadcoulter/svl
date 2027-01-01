@@ -1,0 +1,659 @@
+// ============================================================================
+// Batch LM Training with Gradient Accumulation in SVL
+// ============================================================================
+// Trains a small transformer on BATCHES of examples using TRUE gradient
+// accumulation: gradients from all examples in a batch are summed, then
+// applied as ONE SGD update per batch (not per-example).
+//
+// Uses new host primitives:
+//   add_to_grad(accum, grad, rows, cols)      -- accum += grad
+//   scale_grad(grad, scale, rows, cols)       -- grad *= scale (Q16.16)
+//   apply_accum_update(param, accum, scale, rows, cols) -- param -= accum*scale
+//
+// The backward pass writes gradients to temporary tensors, which are then
+// accumulated. After the batch, accumulators are scaled by 1/batch_size
+// and applied via apply_accum_update.
+//
+// Task: predict next char given 4 chars of context
+// ============================================================================
+
+module batch_lm_accum {
+
+  // ----------------------------------------------------------------
+  // Fixed-point arithmetic (Q16.16)
+  // ----------------------------------------------------------------
+  func fp_mul(a: int, b: int) type int {
+    return (a * b) / 65536;
+  }
+
+  // ----------------------------------------------------------------
+  // Layer Normalization (forward)
+  // ----------------------------------------------------------------
+  func layer_norm(x: int, gamma: int, beta: int, d_model: int) type int {
+    let out: int = tensor_create(2, 1, d_model, 1, 1);
+    let sum: int = 0;
+    let i: int = 0;
+    while i < d_model {
+      sum += tensor_get(x, 0, i, 0, 0);
+      i += 1;
+    }
+    let mean: int = sum / d_model;
+    let var_sum: int = 0;
+    i = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, 0, i, 0, 0);
+      let diff: int = xi - mean;
+      var_sum += diff * diff;
+      i += 1;
+    }
+    // var_sum is Q32.32 (diff*diff). Scale to Q16.16 variance: /65536/d_model
+    let variance: int = var_sum / 65536 / d_model;
+    // std = sqrt(variance) where variance is Q16.16, so std is Q16.16
+    let std: int = 0;
+    while (std + 1) * (std + 1) <= variance * 65536 {
+      std += 1;
+    }
+    if std < 65536 then { std = 65536; }
+    i = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, 0, i, 0, 0);
+      let g: int = tensor_get(gamma, 0, i, 0, 0);
+      let b: int = tensor_get(beta, 0, i, 0, 0);
+      let centered: int = xi - mean;
+      let normalized: int = (centered * 65536) / std;
+      let y: int = fp_mul(normalized, g) + b;
+      tensor_set(out, 0, i, 0, 0, y);
+      i += 1;
+    }
+    return out;
+  }
+
+  // ----------------------------------------------------------------
+  // Forward block: computes transformer block, returns x_after
+  // Intermediates are computed and returned via convention:
+  // the caller recomputes them (needed since SVL functions return one value).
+  // For batch training we recompute intermediates per example (cheap for small models).
+  // ----------------------------------------------------------------
+  func forward_block(x: int,
+                     W_q: int, W_k: int, W_v: int, W_o: int,
+                     W1: int, b1: int, W2: int, b2: int,
+                     ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                     d_model: int, d_ff: int, d_k: int) type int {
+    let normed: int = layer_norm(x, ln1_g, ln1_b, d_model);
+    let Q: int = tensor_matmul(normed, W_q);
+    let K: int = tensor_matmul(normed, W_k);
+    let V: int = tensor_matmul(normed, W_v);
+    let attn_out: int = attention(Q, K, V, d_k);
+    let attn_proj: int = tensor_matmul(attn_out, W_o);
+
+    let residual1: int = tensor_create(2, 1, d_model, 1, 1);
+    let i: int = 0;
+    while i < d_model {
+      let xi: int = tensor_get(x, 0, i, 0, 0);
+      let ai: int = tensor_get(attn_proj, 0, i, 0, 0);
+      tensor_set(residual1, 0, i, 0, 0, xi + ai);
+      i += 1;
+    }
+
+    let normed2: int = layer_norm(residual1, ln2_g, ln2_b, d_model);
+    let hidden: int = tensor_matmul(normed2, W1);
+    i = 0;
+    while i < d_ff {
+      let bi: int = tensor_get(b1, 0, i, 0, 0);
+      let hi: int = tensor_get(hidden, 0, i, 0, 0);
+      let h: int = hi + bi;
+      if h < 0 then { h = 0; }
+      tensor_set(hidden, 0, i, 0, 0, h);
+      i += 1;
+    }
+    let ffn_out: int = tensor_matmul(hidden, W2);
+    i = 0;
+    while i < d_model {
+      let bi: int = tensor_get(b2, 0, i, 0, 0);
+      let oi: int = tensor_get(ffn_out, 0, i, 0, 0);
+      tensor_set(ffn_out, 0, i, 0, 0, oi + bi);
+      i += 1;
+    }
+    let x_after: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model {
+      let ri: int = tensor_get(residual1, 0, i, 0, 0);
+      let fi: int = tensor_get(ffn_out, 0, i, 0, 0);
+      tensor_set(x_after, 0, i, 0, 0, ri + fi);
+      i += 1;
+    }
+    return x_after;
+  }
+
+  // ----------------------------------------------------------------
+  // Full forward with output projection
+  // ----------------------------------------------------------------
+  func forward_full(x: int,
+                    W_q: int, W_k: int, W_v: int, W_o: int,
+                    W1: int, b1: int, W2: int, b2: int,
+                    ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                    W_out: int, b_out: int,
+                    d_model: int, d_ff: int, d_k: int,
+                    vocab_size: int) type int {
+    let x_after: int = forward_block(x, W_q, W_k, W_v, W_o,
+                                     W1, b1, W2, b2,
+                                     ln1_g, ln1_b, ln2_g, ln2_b,
+                                     d_model, d_ff, d_k);
+    let logits: int = tensor_matmul(x_after, W_out);
+    let i: int = 0;
+    while i < vocab_size {
+      let bo: int = tensor_get(b_out, 0, i, 0, 0);
+      let lo: int = tensor_get(logits, 0, i, 0, 0);
+      tensor_set(logits, 0, i, 0, 0, lo + bo);
+      i += 1;
+    }
+    return logits;
+  }
+
+  // ----------------------------------------------------------------
+  // Weight initialization
+  // ----------------------------------------------------------------
+  func make_weight(rows: int, cols: int, scale: int) type int {
+    let w: int = tensor_create(2, rows, cols, 1, 1);
+    let i: int = 0;
+    let j: int = 0;
+    let val: int = 0;
+    while i < rows {
+      j = 0;
+      while j < cols {
+        val = ((i * cols + j) * scale % 200) - 100;
+        tensor_set(w, i, j, 0, 0, val * 65536 / 100);
+        j += 1;
+      }
+      i += 1;
+    }
+    return w;
+  }
+
+  func make_bias(size: int, val: int) type int {
+    let b: int = tensor_create(2, 1, size, 1, 1);
+    let i: int = 0;
+    while i < size {
+      tensor_set(b, 0, i, 0, 0, val * 65536 / 100);
+      i += 1;
+    }
+    return b;
+  }
+
+  // ----------------------------------------------------------------
+  // Zero a 2D tensor
+  // ----------------------------------------------------------------
+  func zero_tensor(t: int, rows: int, cols: int) type int {
+    let i: int = 0;
+    while i < rows {
+      let j: int = 0;
+      while j < cols {
+        tensor_set(t, i, j, 0, 0, 0);
+        j += 1;
+      }
+      i += 1;
+    }
+    return t;
+  }
+
+  // ----------------------------------------------------------------
+  // Zero a 1D bias tensor
+  // ----------------------------------------------------------------
+  func zero_bias(b: int, size: int) type int {
+    let i: int = 0;
+    while i < size {
+      tensor_set(b, 0, i, 0, 0, 0);
+      i += 1;
+    }
+    return b;
+  }
+
+  // ----------------------------------------------------------------
+  // MSE Loss (overflow-safe fixed-point)
+  // ----------------------------------------------------------------
+  func mse_loss(pred: int, target: int, size: int) type int {
+    let sum: int = 0;
+    let i: int = 0;
+    while i < size {
+      let p: int = tensor_get(pred, 0, i, 0, 0);
+      let t: int = tensor_get(target, 0, i, 0, 0);
+      let diff: int = p - t;
+      let diff_scaled: int = diff / 256;
+      sum += diff_scaled * diff_scaled;
+      i += 1;
+    }
+    return sum / size;
+  }
+
+  // ----------------------------------------------------------------
+  // Backward pass that writes gradients to ACCUMULATOR tensors
+  // (instead of updating params directly)
+  // Computes gradients for all parameters and adds them to accumulators.
+  // Uses the same math as backward_pass but writes to accum, not params.
+  // ----------------------------------------------------------------
+  func backward_accumulate(x: int,
+                          normed: int, Q: int, K: int, V: int, attn_out: int,
+                          residual1: int, normed2: int, hidden: int,
+                          W_q: int, W_k: int, W_v: int, W_o: int,
+                          W1: int, b1: int, W2: int, b2: int,
+                          ln1_g: int, ln1_b: int, ln2_g: int, ln2_b: int,
+                          W_out: int, b_out: int,
+                          dL_dlogits: int,
+                          accum_W_q: int, accum_W_k: int, accum_W_v: int,
+                          accum_W_o: int, accum_W1: int, accum_W2: int,
+                          accum_b1: int, accum_b2: int,
+                          accum_ln1_g: int, accum_ln1_b: int,
+                          accum_ln2_g: int, accum_ln2_b: int,
+                          accum_W_out: int, accum_b_out: int,
+                          d_model: int, d_ff: int, d_k: int,
+                          vocab_size: int) type int {
+    let i: int = 0;
+
+    // ===== Output projection backward =====
+    let W_out_T: int = tensor_transpose(W_out);
+    let dL_dx_after: int = tensor_matmul(dL_dlogits, W_out_T);
+
+    // Reconstruct x_after for W_out gradient
+    let ffn_out: int = tensor_matmul(hidden, W2);
+    i = 0;
+    while i < d_model {
+      let bi: int = tensor_get(b2, 0, i, 0, 0);
+      let oi: int = tensor_get(ffn_out, 0, i, 0, 0);
+      tensor_set(ffn_out, 0, i, 0, 0, oi + bi);
+      i += 1;
+    }
+    let x_after2: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model {
+      let ri: int = tensor_get(residual1, 0, i, 0, 0);
+      let fi: int = tensor_get(ffn_out, 0, i, 0, 0);
+      tensor_set(x_after2, 0, i, 0, 0, ri + fi);
+      i += 1;
+    }
+
+    // dL/dW_out = x_after^T @ dL/dlogits
+    let x_after_T: int = tensor_transpose(x_after2);
+    let dL_dW_out: int = tensor_matmul(x_after_T, dL_dlogits);
+    add_to_grad(accum_W_out, dL_dW_out, d_model, vocab_size);
+
+    // dL/db_out = dL_dlogits (bias grad, sum over batch=1)
+    add_to_grad(accum_b_out, dL_dlogits, 1, vocab_size);
+
+    // ===== FFN backward =====
+    let dL_dffn_out: int = dL_dx_after;
+
+    let hidden_T: int = tensor_transpose(hidden);
+    let dL_dW2: int = tensor_matmul(hidden_T, dL_dffn_out);
+    add_to_grad(accum_W2, dL_dW2, d_ff, d_model);
+
+    let dL_db2: int = tensor_bias_grad(dL_dffn_out);
+    add_to_grad(accum_b2, dL_db2, 1, d_model);
+
+    let W2_T: int = tensor_transpose(W2);
+    let dL_dhidden: int = tensor_matmul(dL_dffn_out, W2_T);
+
+    let dL_dhidden_pre: int = tensor_create(2, 1, d_ff, 1, 1);
+    i = 0;
+    while i < d_ff {
+      let hi: int = tensor_get(hidden, 0, i, 0, 0);
+      let gi: int = tensor_get(dL_dhidden, 0, i, 0, 0);
+      tensor_set(dL_dhidden_pre, 0, i, 0, 0, gi * (hi > 0 ? 1 : 0));
+      i += 1;
+    }
+
+    let normed2_T: int = tensor_transpose(normed2);
+    let dL_dW1: int = tensor_matmul(normed2_T, dL_dhidden_pre);
+    add_to_grad(accum_W1, dL_dW1, d_model, d_ff);
+
+    let dL_db1: int = tensor_bias_grad(dL_dhidden_pre);
+    add_to_grad(accum_b1, dL_db1, 1, d_ff);
+
+    let W1_T: int = tensor_transpose(W1);
+    let dL_dnormed2: int = tensor_matmul(dL_dhidden_pre, W1_T);
+
+    // ===== Layer Norm 2 backward =====
+    let dL_dresidual1: int = layer_norm_backward_all(dL_dnormed2, residual1, ln2_g, d_model);
+    let dL_dln2_g: int = read_ln_grads();
+    let dL_dln2_b: int = tensor_bias_grad(dL_dnormed2);
+    add_to_grad(accum_ln2_g, dL_dln2_g, 1, d_model);
+    add_to_grad(accum_ln2_b, dL_dln2_b, 1, d_model);
+
+    // ===== Residual 1 + attention projection backward =====
+    let dL_dattn_proj: int = dL_dresidual1;
+    let W_o_T: int = tensor_transpose(W_o);
+    let dL_dattn_out: int = tensor_matmul(dL_dattn_proj, W_o_T);
+
+    let attn_out_T: int = tensor_transpose(attn_out);
+    let dL_dW_o: int = tensor_matmul(attn_out_T, dL_dattn_out);
+    add_to_grad(accum_W_o, dL_dW_o, d_model, d_model);
+
+    // ===== Attention backward =====
+    let dL_dQ: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 0);
+    let dL_dK: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 1);
+    let dL_dV: int = attention_backward(dL_dattn_out, Q, K, V, d_k, 2);
+
+    // ===== Attention projections backward =====
+    let normed_T: int = tensor_transpose(normed);
+    let dL_dW_q: int = tensor_matmul(normed_T, dL_dQ);
+    let dL_dW_k: int = tensor_matmul(normed_T, dL_dK);
+    let dL_dW_v: int = tensor_matmul(normed_T, dL_dV);
+    add_to_grad(accum_W_q, dL_dW_q, d_model, d_model);
+    add_to_grad(accum_W_k, dL_dW_k, d_model, d_model);
+    add_to_grad(accum_W_v, dL_dW_v, d_model, d_model);
+
+    let W_q_T: int = tensor_transpose(W_q);
+    let W_k_T: int = tensor_transpose(W_k);
+    let W_v_T: int = tensor_transpose(W_v);
+    let dL_dnormed_q: int = tensor_matmul(dL_dQ, W_q_T);
+    let dL_dnormed_k: int = tensor_matmul(dL_dK, W_k_T);
+    let dL_dnormed_v: int = tensor_matmul(dL_dV, W_v_T);
+    let dL_dnormed: int = tensor_create(2, 1, d_model, 1, 1);
+    i = 0;
+    while i < d_model {
+      let v1: int = tensor_get(dL_dnormed_q, 0, i, 0, 0);
+      let v2: int = tensor_get(dL_dnormed_k, 0, i, 0, 0);
+      let v3: int = tensor_get(dL_dnormed_v, 0, i, 0, 0);
+      tensor_set(dL_dnormed, 0, i, 0, 0, v1 + v2 + v3);
+      i += 1;
+    }
+
+    // ===== Layer Norm 1 backward =====
+    let dL_dx: int = layer_norm_backward_all(dL_dnormed, x, ln1_g, d_model);
+    let dL_dln1_g: int = read_ln_grads();
+    let dL_dln1_b: int = tensor_bias_grad(dL_dnormed);
+    add_to_grad(accum_ln1_g, dL_dln1_g, 1, d_model);
+    add_to_grad(accum_ln1_b, dL_dln1_b, 1, d_model);
+
+    return 0;
+  }
+
+  // ----------------------------------------------------------------
+  // Main: batch LM training with gradient accumulation
+  // ----------------------------------------------------------------
+  func main() type int {
+    print("=== Batch LM Training with Gradient Accumulation ===\n");
+
+    let d_model: int = 4;
+    let d_ff: int = 8;
+    let d_k: int = 4;
+    let vocab_size: int = 4;
+    let epochs: int = 100;
+    let lr: int = 1;
+    let batch_size: int = 2;
+
+    // Build corpus: "hello world hello svl hello transformer "
+    let corpus: int = string_from_char(104)  // 'h'
+    corpus = string_concat(corpus, string_from_char(101))  // 'e'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(111))  // 'o'
+    corpus = string_concat(corpus, string_from_char(32))   // ' '
+    corpus = string_concat(corpus, string_from_char(119))  // 'w'
+    corpus = string_concat(corpus, string_from_char(111))  // 'o'
+    corpus = string_concat(corpus, string_from_char(114))  // 'r'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(100))  // 'd'
+    corpus = string_concat(corpus, string_from_char(32))   // ' '
+    corpus = string_concat(corpus, string_from_char(104))  // 'h'
+    corpus = string_concat(corpus, string_from_char(101))  // 'e'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(111))  // 'o'
+    corpus = string_concat(corpus, string_from_char(32))   // ' '
+    corpus = string_concat(corpus, string_from_char(115))  // 's'
+    corpus = string_concat(corpus, string_from_char(118))  // 'v'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(32))   // ' '
+    corpus = string_concat(corpus, string_from_char(104))  // 'h'
+    corpus = string_concat(corpus, string_from_char(101))  // 'e'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(108))  // 'l'
+    corpus = string_concat(corpus, string_from_char(111))  // 'o'
+    corpus = string_concat(corpus, string_from_char(32))   // ' '
+    corpus = string_concat(corpus, string_from_char(116))  // 't'
+    corpus = string_concat(corpus, string_from_char(114))  // 'r'
+    corpus = string_concat(corpus, string_from_char(101))  // 'e'
+    corpus = string_concat(corpus, string_from_char(110))  // 'n'
+    corpus = string_concat(corpus, string_from_char(115))  // 's'
+    corpus = string_concat(corpus, string_from_char(102))  // 'f'
+    corpus = string_concat(corpus, string_from_char(111))  // 'o'
+    corpus = string_concat(corpus, string_from_char(114))  // 'r'
+
+    let corpus_len: int = string_len(corpus);
+    print("Corpus length: ");
+    print_int(corpus_len);
+    print(" chars\n");
+
+    // Initialize weights
+    let W_q: int = make_weight(d_model, d_model, 3);
+    let W_k: int = make_weight(d_model, d_model, 5);
+    let W_v: int = make_weight(d_model, d_model, 7);
+    let W_o: int = make_weight(d_model, d_model, 11);
+    let W1: int = make_weight(d_model, d_ff, 2);
+    let b1: int = make_bias(d_ff, 0);
+    let W2: int = make_weight(d_ff, d_model, 2);
+    let b2: int = make_bias(d_model, 0);
+    let ln1_g: int = make_bias(d_model, 1000);
+    let ln1_b: int = make_bias(d_model, 0);
+    let ln2_g: int = make_bias(d_model, 1000);
+    let ln2_b: int = make_bias(d_model, 0);
+    let W_out: int = make_weight(d_model, vocab_size, 13);
+    let b_out: int = make_bias(vocab_size, 0);
+
+    // Gradient accumulators (zeroed)
+    let accum_W_q: int = tensor_create(2, d_model, d_model, 1, 1);
+    let accum_W_k: int = tensor_create(2, d_model, d_model, 1, 1);
+    let accum_W_v: int = tensor_create(2, d_model, d_model, 1, 1);
+    let accum_W_o: int = tensor_create(2, d_model, d_model, 1, 1);
+    let accum_W1: int = tensor_create(2, d_model, d_ff, 1, 1);
+    let accum_W2: int = tensor_create(2, d_ff, d_model, 1, 1);
+    let accum_b1: int = tensor_create(2, 1, d_ff, 1, 1);
+    let accum_b2: int = tensor_create(2, 1, d_model, 1, 1);
+    let accum_ln1_g: int = tensor_create(2, 1, d_model, 1, 1);
+    let accum_ln1_b: int = tensor_create(2, 1, d_model, 1, 1);
+    let accum_ln2_g: int = tensor_create(2, 1, d_model, 1, 1);
+    let accum_ln2_b: int = tensor_create(2, 1, d_model, 1, 1);
+    let accum_W_out: int = tensor_create(2, d_model, vocab_size, 1, 1);
+    let accum_b_out: int = tensor_create(2, 1, vocab_size, 1, 1);
+
+    zero_tensor(accum_W_q, d_model, d_model);
+    zero_tensor(accum_W_k, d_model, d_model);
+    zero_tensor(accum_W_v, d_model, d_model);
+    zero_tensor(accum_W_o, d_model, d_model);
+    zero_tensor(accum_W1, d_model, d_ff);
+    zero_tensor(accum_W2, d_ff, d_model);
+    zero_bias(accum_b1, d_ff);
+    zero_bias(accum_b2, d_model);
+    zero_bias(accum_ln1_g, d_model);
+    zero_bias(accum_ln1_b, d_model);
+    zero_bias(accum_ln2_g, d_model);
+    zero_bias(accum_ln2_b, d_model);
+    zero_tensor(accum_W_out, d_model, vocab_size);
+    zero_bias(accum_b_out, vocab_size);
+
+    // Scale for accumulation: 1/batch_size (in Q16.16)
+    let inv_batch: int = 65536 / batch_size;
+
+    // Training loop
+    let epoch: int = 0;
+    let loss: int = 0;
+    while epoch < epochs {
+      // Zero accumulators for this batch
+      zero_tensor(accum_W_q, d_model, d_model);
+      zero_tensor(accum_W_k, d_model, d_model);
+      zero_tensor(accum_W_v, d_model, d_model);
+      zero_tensor(accum_W_o, d_model, d_model);
+      zero_tensor(accum_W1, d_model, d_ff);
+      zero_tensor(accum_W2, d_ff, d_model);
+      zero_bias(accum_b1, d_ff);
+      zero_bias(accum_b2, d_model);
+      zero_bias(accum_ln1_g, d_model);
+      zero_bias(accum_ln1_b, d_model);
+      zero_bias(accum_ln2_g, d_model);
+      zero_bias(accum_ln2_b, d_model);
+      zero_tensor(accum_W_out, d_model, vocab_size);
+      zero_bias(accum_b_out, vocab_size);
+
+      // Accumulate gradients over the batch
+      let ex: int = 0;
+      // Accumulate gradients over the batch
+      while ex < batch_size {
+        // Input: 4 chars, starting at position ex * 4 (with wrap)
+        let x: int = tensor_create(2, 1, d_model, 1, 1);
+        let i: int = 0;
+        while i < d_model {
+          let pos: int = (ex * d_model + i) % (corpus_len - 1);
+          let ch: int = string_char_at(corpus, pos);
+          tensor_set(x, 0, i, 0, 0, ch * 65536 / 256);
+          i += 1;
+        }
+
+        // Target: next char
+        let target: int = tensor_create(2, 1, vocab_size, 1, 1);
+        let t_pos: int = (ex * d_model + d_model) % corpus_len;
+        let t_next: int = string_char_at(corpus, t_pos) % vocab_size;
+        tensor_set(target, 0, t_next, 0, 0, 65536);
+
+        // Forward pass (compute intermediates)
+        let normed: int = layer_norm(x, ln1_g, ln1_b, d_model);
+        let Q: int = tensor_matmul(normed, W_q);
+        let K: int = tensor_matmul(normed, W_k);
+        let V: int = tensor_matmul(normed, W_v);
+        let attn_out: int = attention(Q, K, V, d_k);
+        let attn_proj: int = tensor_matmul(attn_out, W_o);
+
+        let residual1: int = tensor_create(2, 1, d_model, 1, 1);
+        i = 0;
+        while i < d_model {
+          let xi: int = tensor_get(x, 0, i, 0, 0);
+          let ai: int = tensor_get(attn_proj, 0, i, 0, 0);
+          tensor_set(residual1, 0, i, 0, 0, xi + ai);
+          i += 1;
+        }
+
+        let normed2: int = layer_norm(residual1, ln2_g, ln2_b, d_model);
+        let hidden: int = tensor_matmul(normed2, W1);
+        i = 0;
+        while i < d_ff {
+          let bi: int = tensor_get(b1, 0, i, 0, 0);
+          let hi: int = tensor_get(hidden, 0, i, 0, 0);
+          let h: int = hi + bi;
+          if h < 0 then { h = 0; }
+          tensor_set(hidden, 0, i, 0, 0, h);
+          i += 1;
+        }
+        let ffn_out: int = tensor_matmul(hidden, W2);
+        i = 0;
+        while i < d_model {
+          let bi: int = tensor_get(b2, 0, i, 0, 0);
+          let oi: int = tensor_get(ffn_out, 0, i, 0, 0);
+          tensor_set(ffn_out, 0, i, 0, 0, oi + bi);
+          i += 1;
+        }
+        let x_after: int = tensor_create(2, 1, d_model, 1, 1);
+        i = 0;
+        while i < d_model {
+          let ri: int = tensor_get(residual1, 0, i, 0, 0);
+          let fi: int = tensor_get(ffn_out, 0, i, 0, 0);
+          tensor_set(x_after, 0, i, 0, 0, ri + fi);
+          i += 1;
+        }
+
+        let logits: int = tensor_matmul(x_after, W_out);
+        i = 0;
+        while i < vocab_size {
+          let bo: int = tensor_get(b_out, 0, i, 0, 0);
+          let lo: int = tensor_get(logits, 0, i, 0, 0);
+          tensor_set(logits, 0, i, 0, 0, lo + bo);
+          i += 1;
+        }
+
+        // Compute loss (last example's loss for reporting)
+        loss = mse_loss(logits, target, vocab_size);
+
+        // Compute dL/dlogits (scaled by 1/batch_size for accumulation)
+        let dL_dlogits: int = tensor_create(2, 1, vocab_size, 1, 1);
+        let li: int = 0;
+        while li < vocab_size {
+          let p: int = tensor_get(logits, 0, li, 0, 0);
+          let t: int = tensor_get(target, 0, li, 0, 0);
+          let diff: int = p - t;
+          let g: int = diff * 2 / vocab_size / batch_size;
+          tensor_set(dL_dlogits, 0, li, 0, 0, g);
+          li += 1;
+        }
+
+        // Backward pass: accumulate gradients into accumulators
+        backward_accumulate(x,
+                           normed, Q, K, V, attn_out,
+                           residual1, normed2, hidden,
+                           W_q, W_k, W_v, W_o,
+                           W1, b1, W2, b2,
+                           ln1_g, ln1_b, ln2_g, ln2_b,
+                           W_out, b_out,
+                           dL_dlogits,
+                           accum_W_q, accum_W_k, accum_W_v,
+                           accum_W_o, accum_W1, accum_W2,
+                           accum_b1, accum_b2,
+                           accum_ln1_g, accum_ln1_b,
+                           accum_ln2_g, accum_ln2_b,
+                           accum_W_out, accum_b_out,
+                           d_model, d_ff, d_k,
+                           vocab_size);
+
+        ex += 1;
+      }
+
+      // Apply accumulated update: params -= accum * lr (integer math)
+      // apply_accum_update does: param -= (accum * scale) / 65536
+      // We want: param -= accum * lr
+      // Since accum is already averaged (divided by batch_size in dL_dlogits),
+      // we pass scale = lr * 65536 so that (accum * lr * 65536) / 65536 = accum * lr
+      let update_scale: int = lr * 65536;
+
+      // Apply updates via apply_accum_update (integer math: param -= accum*scale/65536)
+      apply_accum_update(W_out, accum_W_out, update_scale, d_model, vocab_size);
+      apply_accum_update(b_out, accum_b_out, update_scale, 1, vocab_size);
+
+      apply_accum_update(W_o, accum_W_o, update_scale, d_model, d_model);
+      apply_accum_update(W_q, accum_W_q, update_scale, d_model, d_model);
+      apply_accum_update(W_k, accum_W_k, update_scale, d_model, d_model);
+      apply_accum_update(W_v, accum_W_v, update_scale, d_model, d_model);
+
+      apply_accum_update(W1, accum_W1, update_scale, d_model, d_ff);
+      apply_accum_update(W2, accum_W2, update_scale, d_ff, d_model);
+      apply_accum_update(b1, accum_b1, update_scale, 1, d_ff);
+      apply_accum_update(b2, accum_b2, update_scale, 1, d_model);
+
+      apply_accum_update(ln1_g, accum_ln1_g, update_scale, 1, d_model);
+      apply_accum_update(ln1_b, accum_ln1_b, update_scale, 1, d_model);
+      apply_accum_update(ln2_g, accum_ln2_g, update_scale, 1, d_model);
+      apply_accum_update(ln2_b, accum_ln2_b, update_scale, 1, d_model);
+
+      // Print progress
+      let show: int = epoch % 20;
+      if show == 0 then {
+        print("Epoch ");
+        print_int(epoch);
+        print(": loss=");
+        print_int(loss);
+        print("\n");
+      }
+      let is_last: bool = false;
+      if epoch == epochs - 1 then { is_last = true; }
+      if is_last then {
+        print("Epoch ");
+        print_int(epoch);
+        print(": loss=");
+        print_int(loss);
+        print("\n");
+      }
+
+      epoch += 1;
+    }
+
+    print("Training complete!\n");
+    print("=== Batch LM Training with Accumulation Complete ===\n");
+    return 0;
+  }
+}
