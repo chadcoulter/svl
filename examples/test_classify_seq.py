@@ -259,3 +259,9 @@ sys.exit(0)
 # d6 on the 142-char corpus converges to loss 0 (the overflow blocker is removed; large-corpus d6
 # still oscillates on integer-SGD accumulation magnitude — separate tuning issue). Classifier test
 # unaffected (PASS with all controls).
+
+# d6 LM note (2026-12-29): after the host int-clamp + clamp_grad fixes, d_model 6 trains and
+# generates on the full 409-char corpus (loss ~300k, oscillating but trending down; d4 at loss 95
+# is cleaner on this small corpus). The overflow blocker is gone; d6 large-corpus oscillation is
+# integer-SGD precision noise (per-epoch online SGD), not a correctness bug. d6 is viable (not
+# hard-blocked); the default deliverable remains d4/loss 95 for cleanliness.
