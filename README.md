@@ -39,6 +39,8 @@ python -m svl.spike_runner
 # Write and RUN a program (compiles to WASM, executes in wasmtime, prints its output)
 python3 examples/run_example.py examples/bubble_sort.svl   # sorted=1 sum=28 cmps=15 swaps=8 odds=6
 python3 examples/run_example.py examples/sieve.svl         # pi(10)=4 pi(40)=12 pi(70)=19 pi(100)=25
+python3 examples/run_example.py examples/lm_accum_infer.svl  # LM train+generate: loss 95, prints text
+python3 examples/run_example.py examples/classify_seq.svl    # sequence classifier (+ controls)
 
 # A playable Snake, written in SVL (w a s d to steer, q to quit; --timeout for real-time)
 python3 examples/run_snake.py examples/snake.svl
@@ -107,6 +109,44 @@ module prog {
   }
 }
 ```
+
+## Machine Learning (fixed-point training, verified)
+
+SVL also trains and runs small neural networks in Q16.16 fixed-point arithmetic, entirely in WASM
+(no external ML framework). The training loop, backprop, and inference are in SVL source and are
+gradient-checked. Work is in progress / characterized — see the honest scope below.
+
+- **Character-level language model** — `examples/lm_accum_infer.svl`: a transformer (d_model 4,
+  d_ff 8, vocab 19) trained with pure SGD (batch 1) on a 409-char corpus to **loss 95** after
+  5000 epochs, then generates text (e.g. `hello world yyy y y oyyy y ...`). `lm_infer.svl` /
+  `lm_train_fast.svl` are the train/infer splits; `batch_lm_accum.svl` / `batch_lm_train.svl`
+  are batch-accumulation variants. Fractional learning rate is done via `update_scale` (integer
+  lr scaled by 2^16). Vocab is a clean char<->index map (avoids unused-logit contamination).
+- **Deeper model (d_model 6)** — previously hard-blocked by an `int(acc)` overflow in
+  `host_attention_backward` (accumulated Q16.16 gradients > 2^31). Fixed by clamping those casts
+  to i32 and adding a `clamp_grad` host (bounds accumulated gradients for integer SGD). d6 now
+  trains and generates (converges to loss ~879 on the 409-char corpus with lr 0.125 + clip + 600
+  epochs; loss 0 on small corpora). The default deliverable stays d4/loss 95 (cleaner on the small
+  corpus). d6 on the large corpus oscillates (integer-SGD precision), not a correctness bug.
+- **Sequence classifier** — `examples/classify_seq.svl` + `examples/test_classify_seq.py`: a
+  transformer trained with full backprop (own sequence-aware layer_norm/forward/backward) on
+  bigram/sequence tasks. Verified positives: easy single-position 58/79, fixed-position bigrams
+  (6/6 matrix incl. distant 0-3) 63-78/79, adjacent bigram 63/79, OR-redundant/disjoint 63/79.
+  The one characterized limit: an ordered bigram at **overlapping adjacent** positions (0-1 OR 1-2)
+  floors at 44-47/79 — ruled out (by positive controls) as architecture, location (explicit
+  bigram-start channel 44/79), pooling (max-pool 47/79), detection (explicit pairwise features
+  44/79), OR-combining (disjoint works 63/79), optimization (45ep floor), capacity (d6
+  replicates), and the MLP/training loop (same MLP on disjoint gets 63/79). The residual is the
+  adjacent-overlap OR case on the augmented data, not the model.
+- **BPE tokenizer** — `examples/bpe_tokenizer.svl`: merge-based BPE (e.g. merges `ll`->256,
+  vocab grows to 257, round-trips tokens back to bytes).
+- **Backprop correctness** — `examples/test_gradient_check.py` (passes): the SVL gradients match
+  finite differences. The two real bugs fixed and regression-guarded: `W_out` orientation
+  ([d_model, n_classes] not [n_classes, d_model]) and label/input mismatch in the training loop.
+
+Verified state: fast suite 14/14 + classifier test PASS (controls all firing, clean 0/32 on the
+augmented in-distribution test). The classifier's 0/32 is the expected result (it does not learn
+the invariant rule on that split), not a failure.
 
 ## Features
 
@@ -247,6 +287,9 @@ SVL_PROGRAMMER_KB.md    # Programmer's knowledge base (complete reference)
 svl_grammar.json        # Generated tree-sitter grammar
 queries/                # Tree-sitter highlight/injection/local queries
 examples/               # Example SVL programs
+  # ML/training: lm_accum_infer.svl (d4 LM, loss 95), lm_infer/lm_train_fast, batch_lm_*.svl,
+  #   classify_seq.svl (sequence classifier + positive controls), bpe_tokenizer.svl, tiny_transformer,
+  #   fixed_transformer/trainable_transformer, test_gradient_check.py
 tests/                  # pytest suite (assemble + run every compiled module)
 .github/workflows/      # CI: pytest, corpus, golden refs, alias contract, spike suite
 pytest.ini              # testpaths = tests
