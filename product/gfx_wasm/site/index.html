@@ -87,14 +87,11 @@
   canvas { display: block; width: 100%; height: auto; max-width: none; image-rendering: auto;
             touch-action: none; cursor: crosshair; }
     .scanlines { position: absolute; inset: 0; z-index: 1; pointer-events: none;
-      background:
-        radial-gradient(ellipse at center, transparent 52%, rgba(0,0,0,.50) 100%),
-        repeating-linear-gradient(0deg, rgba(255,255,255,.018) 0 1px, transparent 1px 3px); }
+      background: repeating-linear-gradient(0deg, rgba(255,255,255,.012) 0 1px, transparent 1px 3px); }
   .hud { position: absolute; font-size: 10px; letter-spacing: .14em; text-transform: uppercase;
          color: #cfe0ff; pointer-events: none; text-shadow: 0 1px 8px #000; z-index: 2; }
   .hud-tl { top: 12px; left: 14px; display: flex; align-items: center; gap: 8px; }
   .hud-tr { top: 12px; right: 14px; text-align: right; line-height: 1.6; }
-  .hud-bl { bottom: 12px; left: 14px; color: #8fa2c0; }
   .live-dot { width: 6px; height: 6px; border-radius: 50%; background: #5ef0a0;
               box-shadow: 0 0 10px #5ef0a0; animation: pulse 1.6s ease-in-out infinite; }
   #hudFps { color: #9fe8ff; }
@@ -118,6 +115,10 @@
   #result.fail { background: #2a0d0d; color: #ff9b9b; border-color: #5c1d1d; }
   #result.live { background: #0d1b2a; color: #9cc9ff; border-color: #1d3b5c; }
   .hintline { color: #8b96ad; font-size: 12px; margin: 8px 2px 0; min-height: 1.2em; }
+  .scale { display: inline-flex; align-items: center; gap: 6px; color: #8b96ad;
+           font-size: 12px; white-space: nowrap; }
+  .scale select { background: #0e1420; color: #cfe8ff; border: 1px solid #2a3650;
+                  border-radius: 6px; padding: 4px 6px; font: inherit; }
   .side-col { display: grid; gap: 12px; }
   .card { border: 1px solid var(--line); border-radius: 12px;
           background: linear-gradient(180deg, rgba(16,24,44,.94), rgba(9,13,24,.92));
@@ -126,10 +127,12 @@
                 color: #7f8db0; margin-bottom: 8px; }
   #hudBig { font-size: 30px; font-weight: 700; color: #eaf3ff; line-height: 1; }
   #hudBig small { font-size: 12px; color: #8fa2c0; font-weight: 400; }
-  #hudRows { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; margin-top: 11px;
+  #hudRows { display: flex; flex-direction: column; gap: 5px; margin-top: 11px;
              font-size: 12px; color: #a9b6cf; }
-  #hudRows .k { color: #7f8db0; }
-  #hudRows b { color: #dbe6f8; font-weight: 500; text-align: right; }
+  #hudRows > div { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+  #hudRows .k { color: #7f8db0; min-width: 82px; }
+  #hudRows .sep { color: #5b6880; }
+  #hudRows b { color: #dbe6f8; font-weight: 500; text-align: right; flex: 1; }
   .how p { margin: 0 0 8px; color: #a9b6cf; font-size: 12px; }
   .how p:last-child { margin-bottom: 0; }
   .how code { color: #bfe4ff; }
@@ -158,11 +161,12 @@
     <div>
       <div class="brand"><span class="dot"></span> SVL Graphics <span class="tag">wasm / live</span></div>
       <h1>Integer rasterizer <em>in real time</em></h1>
-      <p class="sub">A depth-buffered 2D rasterizer compiled to wasm — rect / circle / triangle / line,
-        source-over alpha, and a live PS5-style showcase: a glowing hero on a glossy reflective floor
-        with volumetric light shafts, bloom and a 16:9 frame at 1280×720, smoothly upscaled. The checked
-        demo renders <code>scene.json</code> and compares every pixel (SHA-256 + FNV-1a) against an
-        independent Python oracle. Draw mode paints with the same compiled engine.</p>
+      <p class="sub">A depth-buffered rasterizer compiled to wasm: 2D rect / circle / triangle / line
+        with source-over alpha, and a live 3D FPS corridor with volumetric light, bloom and a
+        first-person gun. The checked Demo renders <code>scene.json</code> at 1280×720 and compares every pixel
+        (pixel SHA-256 + FNV-1a) against an independent Python oracle; the live FPS renders at
+        up to 1280×720 internally, with a render-scale selector. Draw mode paints with the
+        same compiled engine.</p>
     </div>
   </header>
 
@@ -172,6 +176,11 @@
     <button id="modeDemo" class="mode">Demo (checked)</button>
     <button id="modeDraw" class="mode">Draw</button>
     <button id="fire">✦ Fire</button>
+    <label class="scale">Render <select id="scaleSel" aria-label="render scale">
+      <option value="1" selected>1.0× 1280×720</option>
+      <option value="0.75">0.75× 960×540</option>
+      <option value="0.5">0.5× 640×360</option>
+    </select></label>
     <span class="sep"></span>
     <button class="shape" data-shape="line" data-draw-only>Line</button>
     <button class="shape" data-shape="rect" data-draw-only>Rect</button>
@@ -189,12 +198,11 @@
       <div id="stage">
         <canvas id="c" width="1280" height="720"></canvas>
         <div class="scanlines"></div>
-        <div class="hud hud-tl"><span class="live-dot"></span><span id="hudMode">LIVE SHOWCASE</span></div>
-        <div class="hud hud-tr">
+        <div class="hud hud-tl"><span class="live-dot"></span><span id="hudMode">LIVE</span></div>
+        <div class="hud hud-tr" hidden>
           <div id="hudFps">-- fps</div>
           <div id="hudPrims">0 prims</div>
         </div>
-        <div class="hud hud-bl" id="hudHint">PS5-style 3D · move mouse to parallax · click for fireworks</div>
         <div class="veil" id="veil">
           <div class="veil-inner">
             <div class="brand"><span class="dot"></span> SVL / live showcase</div>
@@ -205,7 +213,7 @@
         </div>
       </div>
       <div id="result" class="fail">starting…</div>
-      <div class="hintline" id="hint">FPS — mouse to look · WASD to move · click to shoot</div>
+      <div class="hintline" id="hint">Mouse to look · WASD/arrows move · click or ✦ Fire to shoot</div>
     </section>
 
     <aside class="side-col">
@@ -213,21 +221,18 @@
         <div class="card-label">Live telemetry</div>
         <div id="hudBig">-- <small>fps</small></div>
         <div id="hudRows">
-          <div><span class="k">primitives</span><b id="hudPrims2">0</b></div>
-          <div><span class="k">particles</span><b id="hudParticles">0</b></div>
-          <div><span class="k">mode</span><b id="hudMode2">showcase</b></div>
-          <div><span class="k">canvas</span><b id="hudCanvas">1280×720</b></div>
+          <div><span class="k">primitives</span><span class="sep">:</span><b id="hudPrims2">0</b></div>
+          <div><span class="k">particles</span><span class="sep">:</span><b id="hudParticles">0</b></div>
+          <div><span class="k">hits</span><span class="sep">:</span><b id="hudHits">0</b>
+          </div>
+          <div><span class="k">resolution</span><span class="sep">:</span><b id="hudRes">1280×720</b></div>
+          <div><span class="k">mode</span><span class="sep">:</span><b id="hudMode2">showcase</b></div>
         </div>
       </div>
       <div class="card how">
         <div class="card-label">The scene</div>
-        <p>A first-person corridor: tiled walls, floor and ceiling, three moving targets and a
-           first-person gun overlay. Mouse looks, WASD/arrows move, click or
-          <code>✦ Fire</code> shoots; hits add score and respawn the target. Rendered by the
-           compiled engine’s 3D polygon path at 400×225 internally and upscaled.</p>
-        <p>Rendered at 1280×720 and smoothly upscaled — bloom, glossy reflections and volumetric light
-           in the style of a modern console, with the depth buffer and alpha blending from the compiled
-           engine.</p>
+        <p>A first-person corridor: tiled walls, floor and ceiling, three moving geometric
+          targets and a first-person gun overlay. Hits add score and respawn the target.</p>
       </div>
       <details class="card">
         <summary>Engine telemetry</summary>
@@ -380,17 +385,19 @@ function parseColor(hex) {
   const v = hex.replace("#", "");
   return [parseInt(v.slice(0, 2), 16), parseInt(v.slice(2, 4), 16), parseInt(v.slice(4, 6), 16)];
 }
-function fail(msg) {
-  const el = $("result");
-  el.className = "fail";
-  el.textContent = "FAIL: " + msg;
-  window.__gfxResult = { ok: false, reason: msg };
-  console.error("gfx self-check failed:", msg);
-}
 function setResult(kind, text) {
   const el = $("result");
   el.className = kind;
   el.textContent = text;
+  el.hidden = false;
+}
+function fail(msg) {
+  const el = $("result");
+  el.className = "fail";
+  el.textContent = "FAIL: " + msg;
+  fps.lastError = msg;
+  window.__gfxResult = { ok: false, reason: msg };
+  console.error("gfx self-check failed:", msg);
 }
 function updateToolbar() {
   $("modeShow").classList.toggle("active", state.mode === "fps");
@@ -406,7 +413,6 @@ function updateToolbar() {
   $("clear").disabled = !draw || (state.scene.length === 0 && state.triPoints.length === 0);
   $("fire").disabled = !(state.mode === "fps" || state.mode === "classic");
   $("hudMode2").textContent = state.mode;
-  $("hudCanvas").textContent = state.w + "×" + state.h;
   updateHint();
 }
 function updateShowHudPanels() {
@@ -416,7 +422,6 @@ function updateShowHudPanels() {
   $("hudPrims2").textContent = show.lastPrims;
   $("hudParticles").textContent = show.particles.length;
   $("hudMode2").textContent = "showcase";
-  $("hudCanvas").textContent = state.w + "×" + state.h;
   $("hudMode").textContent = "LIVE SHOWCASE";
 }
 function updateHudPanels(kind, count) {
@@ -429,13 +434,12 @@ function updateHudPanels(kind, count) {
   $("hudPrims2").textContent = count;
   $("hudParticles").textContent = "—";
   $("hudMode2").textContent = state.mode;
-  $("hudCanvas").textContent = state.w + "×" + state.h;
   $("hudMode").textContent = pass ? "DEMO · CHECKED" : live ? "DRAW" : "MODE";
 }
 function updateHint() {
   let text;
   if (state.mode === "fps") {
-    text = "FPS — mouse to look · WASD/arrows move · click or ✦ Fire to shoot";
+    text = "Mouse to look · WASD/arrows move · click or ✦ Fire to shoot";
   } else if (state.mode === "classic") {
     text = "Classic — PS5-style 3D · move mouse to parallax · click for fireworks";
   } else if (state.mode === "demo") {
@@ -580,15 +584,16 @@ async function renderScene(prims, opts = {}) {
 
 
 // ---------------------------------------------------------------- 3D FPS showcase
-const FPS_W = 400, FPS_H = 225, FPS_F = 260;
+let FPS_W = 1280, FPS_H = 720, FPS_F = 832;
+let RENDER_SCALE = 1;
 const fps = {
-  yaw: 0, pitch: 0, x: 0, y: 1.6, z: 3.0,
+  yaw: 0, pitch: 0, x: 0, y: 1.6, z: 6.0,
   buf: null, zbuf: null, sx: null, sy: null, sz: null,
   targets: [], score: 0, shots: 0, hits: 0,
   time: 0, last: 0, fps: 0, frames: 0, fpsTime: 0, running: false, raf: 0, fallback: 0,
   muzzle: 0, hitMarker: 0, headshot: 0, recoil: 0, tracers: [],
   sparks: [], keys: Object.create(null), ready: false, lastPrims: 0,
-  lastMx: 0, lastMy: 0,
+  lastMx: 0, lastMy: 0, lastError: "",
 };
 const ROOM = { hx: 12, hy: 6, z0: 0, z1: 24 };
 const FPS_LIGHT = [-0.45, 0.75, 0.60];
@@ -603,7 +608,7 @@ const FPS_LIGHTS = [
   { x: -5.5, y: 5.6, z: 23, i: 0.90 },
   { x: 5.5, y: 5.6, z: 23, i: 0.90 },
 ];
-const FOG_NEAR = 3.5, FOG_FAR = 27;
+const FOG_NEAR = 3.5, FOG_FAR = 30;
 const FPS_TEX = { floor: null, wall: null, ceil: null, wood: null };
 
 function makeFpsTex(e, kind, c1, c2, seed) {
@@ -622,21 +627,19 @@ function setupFps() {
   fps.sx = e.gfx_alloc(32, 1); fps.sy = e.gfx_alloc(32, 1); fps.sz = e.gfx_alloc(32, 1);
   fps.su = e.gfx_alloc(32, 1); fps.sv = e.gfx_alloc(32, 1);
   fps.sc = e.gfx_alloc(96, 1);
-  FPS_TEX.floor = makeFpsTex(e, 14, [214, 206, 190], [142, 132, 120], 3);
+  FPS_TEX.floor = makeFpsTex(e, 11, [214, 206, 190], [142, 132, 120], 3);
   FPS_TEX.wall = makeFpsTex(e, 8, [150, 104, 92], [96, 66, 58], 11);
   FPS_TEX.ceil = makeFpsTex(e, 9, [110, 106, 140], [78, 76, 108], 5);
   FPS_TEX.wood = makeFpsTex(e, 10, [176, 132, 82], [124, 90, 56], 17);
   const mk = (x, y, z, s, hue) => ({ baseX: x, baseY: y, baseZ: z, x, y, z, s,
     ph: Math.random() * Math.PI * 2, ph2: Math.random() * Math.PI * 2,
     phase: Math.random() * Math.PI * 2, speed: 4.5 + Math.random() * 2.0,
-    scale: 0.9 + (s - 1.8) * 0.12, hue, alive: true, respawn: 0, deadT: 0,
+    scale: 1.1, hue, alive: true, respawn: 0, deadT: 0,
     deadX: x, deadZ: z, deadFacing: 0 });
   fps.targets = [
-    mk(-5, 0, 9, 1.8, [200, 70, 80]),
-    mk(5, 0, 14, 2.1, [60, 120, 230]),
-    mk(0, 0, 19, 2.4, [230, 190, 60]),
-    mk(3, 0, 17, 2.0, [120, 200, 120]),
-    mk(-3, 0, 12, 1.9, [200, 140, 120]),
+    mk(-4, 0, 9, 1.8, [200, 70, 80]),
+    mk(0, 0, 12, 2.1, [60, 120, 230]),
+    mk(4, 0, 16, 2.4, [80, 220, 200]),
   ];
   fps.ready = true;
 }
@@ -654,7 +657,7 @@ function fpsProject(p) {
   const y2 = dy * cp - z1 * sp, z2 = dy * sp + z1 * cp;
   if (z2 < 0.3) return null;
   _vp.x = FPS_W / 2 + x1 * FPS_F / z2;
-  _vp.y = FPS_H / 2 - y2 * CAM_F / z2;
+  _vp.y = FPS_H / 2 - y2 * FPS_F / z2;
   _vp.z = z2;
   return _vp;
 }
@@ -679,7 +682,7 @@ function pushWorldGouraud(prims, pts, colors) {
 }
 function fpsShade(base, n, x, y, z) {
   const d = Math.max(0, n[0] * FPS_LIGHT[0] + n[1] * FPS_LIGHT[1] + n[2] * FPS_LIGHT[2]);
-  let k = 0.45 + 0.9 * d;
+  let k = 0.52 + 0.9 * d;
   if (x != null && y != null && z != null) {
     for (const L of FPS_LIGHTS) {
       const dx = x - L.x, dy = y - L.y, dz = z - L.z;
@@ -889,6 +892,97 @@ function addHumanoid(prims, t, time) {
     addBox(prims, e[0], e[1], e[2], 0.04*s, 0, [24, 26, 36]);
   }
 }
+function targetPose(t, time) {
+  const alive = t.alive;
+  const speed = t.speed || 4.0;
+  const walk = alive ? Math.sin(time * speed + t.phase) : 0;
+  const bob = alive ? Math.abs(Math.cos(time * speed + t.phase)) * 0.06 : 0;
+  let px, pz, facing;
+  if (alive) {
+    px = t.baseX + Math.cos(time * 0.28 + t.ph2) * 1.5;
+    pz = t.baseZ + Math.sin(time * 0.34 + t.ph2) * 1.1;
+    const dx = -Math.sin(time * 0.28 + t.ph2) * 1.5 * 0.28;
+    const dz = Math.cos(time * 0.34 + t.ph2) * 1.1 * 0.34;
+    facing = Math.atan2(dx, dz);
+  } else {
+    px = t.deadX != null ? t.deadX : t.baseX;
+    pz = t.deadZ != null ? t.deadZ : t.baseZ;
+    facing = t.deadFacing || 0;
+  }
+  const fall = alive ? 0 : Math.min(1, (t.deadT || 0) / 1.4);
+  return { x: px, y: 1.0, z: pz, facing, scale: t.scale || 1.0,
+    walk, bob, fall, alive };
+}
+function targetL(t, pose, lx, ly, lz) {
+  let wx = lx, wy = ly, wz = lz;
+  if (pose.fall > 0.001) {
+    const th = pose.fall * Math.PI / 2;
+    const c = Math.cos(th), s = Math.sin(th);
+    const dy = ly - 1.0;
+    const dy2 = dy*c - wz*s;
+    wz = dy*s + wz*c;
+    wy = 1.0 + dy2 - 0.75 * pose.fall;
+  }
+  const c = Math.cos(pose.facing), s = Math.sin(pose.facing);
+  return [pose.x + wx*c + wz*s, pose.y + wy, pose.z - wx*s + wz*c];
+}
+function targetHitSpheres(t, pose) {
+  const s = pose.scale;
+  const out = [];
+  const add = (lx, ly, lz, r, kind) => {
+    const p = targetL(t, pose, lx, ly, lz);
+    out.push({ cx: p[0], cy: p[1], cz: p[2], r, kind });
+  };
+  add(0, 1.55*s, 0, 0.24*s, "head");
+  add(0, 1.05*s, 0, 0.58*s, "body");
+  add(0, 0.55*s, 0, 0.48*s, "body");
+  return out;
+}
+function addTarget(prims, t, time) {
+  const pose = targetPose(t, time);
+  const s = pose.scale;
+  const L = (lx, ly, lz) => targetL(t, pose, lx, ly, lz);
+  const C = (c) => [c[0], c[1], c[2], c.length > 3 ? c[3] : 255];
+  const hue = t.hue || [200, 70, 80];
+  const body = C(hue);
+  const dark = C([24, 28, 44]);
+  const pale = C([238, 244, 255]);
+  const gold = C([255, 220, 90]);
+  // Contact shadow keeps the pedestal grounded instead of floating.
+  addDisc(prims, pose.x, 0.020, pose.z, 0.95 * s, C([30, 34, 50]), 32);
+  // Pedestal lifts the target to chest height and gives it a stable base.
+  addCylinder(prims, pose.x, 0, pose.z, pose.x, 1.0, pose.z,
+    0.95 * s, C([40, 44, 62]), 20);
+  // Base plinth and clean cylindrical body.
+  const baseB = L(0, 0, 0), baseT = L(0, 0.20 * s, 0);
+  addCylinder(prims, baseB[0], baseB[1], baseB[2], baseT[0], baseT[1], baseT[2],
+    0.78 * s, C([44, 48, 66]), 14);
+  const bottom = L(0, 0.20 * s, 0), top = L(0, 1.55 * s, 0);
+  addCylinder(prims, bottom[0], bottom[1], bottom[2], top[0], top[1], top[2],
+    0.62*s, body, 16);
+  const bandB = L(0, 0.55*s, 0), bandT = L(0, 0.78*s, 0);
+  addCylinder(prims, bandB[0], bandB[1], bandB[2], bandT[0], bandT[1], bandT[2],
+    0.66*s, dark, 16);
+  // Target face: dark outer ring, pale inner disc, gold center dot.
+  const seg = 24;
+  const face = (ly, lz, radius, color) => {
+    const c = L(0, ly, lz);
+    const rim = [];
+    for (let i = 0; i < seg; i++) {
+      const a = i / seg * 2 * Math.PI;
+      rim.push(L(Math.cos(a) * radius, ly + Math.sin(a) * radius, lz));
+    }
+    for (let i = 0; i < seg; i++)
+      pushWorldTri(prims, c, rim[i], rim[(i + 1) % seg], color);
+  };
+  face(1.10*s, 0.64*s, 0.58*s, dark);
+  face(1.10*s, 0.655*s, 0.51*s, C([176, 186, 210]));
+  face(1.10*s, 0.67*s, 0.44*s, pale);
+  face(1.10*s, 0.69*s, 0.10*s, gold);
+  face(1.10*s, 0.70*s, 0.035*s, C([255, 255, 240]));
+  const cap = L(0, 1.58*s, 0);
+  addSphere(prims, cap[0], cap[1], cap[2], 0.16*s, dark);
+}
 function raySphere(ox, oy, oz, dx, dy, dz, cx, cy, cz, r) {
   const oxc = ox-cx, oyc = oy-cy, ozc = oz-cz;
   const b = oxc*dx + oyc*dy + ozc*dz;
@@ -985,7 +1079,7 @@ function addSconce(prims, wx, wz, nx, nz, y) {
   pushWorldQuad(prims, [gx0-g,y,gz0+g], [gx0-g,y+g,gz0+g], [gx0+g,y+g,gz0+g], [gx0+g,y,gz0+g], glow);
 }
 function addRoomFace(prims, a, b, c, d, base, normal, nx = 2, ny = 2,
-                     tex = null, uvScale = 32) {
+                     tex = null, uvScale = 32, tint = null) {
   for (let i = 0; i < nx; i++) for (let j = 0; j < ny; j++) {
     const u0 = i / nx, u1 = (i + 1) / nx, v0 = j / ny, v1 = (j + 1) / ny;
     const p = (u, v) => {
@@ -1000,9 +1094,9 @@ function addRoomFace(prims, a, b, c, d, base, normal, nx = 2, ny = 2,
     if (tex) {
       const us = [u0*uvScale, u1*uvScale, u1*uvScale, u0*uvScale];
       const vs = [v0*uvScale, v0*uvScale, v1*uvScale, v1*uvScale];
-      const tint = fpsShade([255, 255, 255], normal, cx0, cy0, cz0);
+      const tintCol = tint || fpsShade([255, 255, 255], normal, cx0, cy0, cz0);
       pushTexturedQuad(prims, q[0], q[1], q[2], q[3], us, vs, tex,
-        [tint[0], tint[1], tint[2]], fogA(cx0, cy0, cz0));
+        tintCol, fogA(cx0, cy0, cz0));
     } else {
       pushWorldQuad(prims, q[0], q[1], q[2], q[3],
         fpsShade(base, normal, cx0, cy0, cz0));
@@ -1012,8 +1106,11 @@ function addRoomFace(prims, a, b, c, d, base, normal, nx = 2, ny = 2,
 function addRoom(prims) {
   const hx = ROOM.hx, hy = ROOM.hy, z0 = ROOM.z0, z1 = ROOM.z1;
   // Floor and ceiling: tiled / plank textures, shaded by the ceiling lights.
+  // Smooth floor: the tile pattern caused scanline banding, so the floor
+  // uses a flat shaded base with the light pools, joints and rug carrying
+  // the detail.
   addRoomFace(prims, [-hx,0,z0], [hx,0,z0], [hx,0,z1], [-hx,0,z1],
-    [255,255,255], [0,-1,0], 4, 4, FPS_TEX.floor, 64);
+      [192,182,170], [0,1,0], 4, 4, null, 1, [220,220,230]);
   addRoomFace(prims, [-hx,hy,z0], [hx,hy,z0], [hx,hy,z1], [-hx,hy,z1],
     [255,255,255], [0,1,0], 4, 4, FPS_TEX.ceil, 64);
   // Walls: brick texture, two bays by three heights.
@@ -1025,28 +1122,10 @@ function addRoom(prims) {
     [255,255,255], [0,0,1], 4, 6, FPS_TEX.wall, 64);
   addRoomFace(prims, [-hx,-hy,z0], [hx,-hy,z0], [hx,hy,z0], [-hx,hy,z0],
     [255,255,255], [0,0,-1], 4, 6, FPS_TEX.wall, 64);
-  // Ceiling light fixtures: bright fixtures + emissive spheres + glow shells.
-  for (const L of FPS_LIGHTS) {
-    addBox(prims, L.x, 5.35, L.z, 1.6, 0, [226, 206, 150]);
-    addSphere(prims, L.x, 5.12, L.z, 0.42, [255, 244, 200]);
-    const g = 2.1, glow = [255, 190, 110, 30];
-    pushWorldQuad(prims, [L.x-g,5.0,L.z-g], [L.x+g,5.0,L.z-g], [L.x+g,5.0,L.z+g], [L.x-g,5.0,L.z+g], glow);
-    pushWorldQuad(prims, [L.x-g,5.7,L.z-g], [L.x+g,5.7,L.z-g], [L.x+g,5.7,L.z+g], [L.x-g,5.7,L.z+g], glow);
-    pushWorldQuad(prims, [L.x-g,5.0,L.z-g], [L.x-g,5.7,L.z-g], [L.x-g,5.7,L.z+g], [L.x-g,5.0,L.z+g], glow);
-    pushWorldQuad(prims, [L.x+g,5.0,L.z-g], [L.x+g,5.7,L.z-g], [L.x+g,5.7,L.z+g], [L.x+g,5.0,L.z+g], glow);
-    pushWorldQuad(prims, [L.x-g,5.0,L.z+g], [L.x+g,5.0,L.z+g], [L.x+g,5.7,L.z+g], [L.x-g,5.7,L.z+g], glow);
-    pushWorldQuad(prims, [L.x-g,5.0,L.z-g], [L.x-g,5.0,L.z+g], [L.x+g,5.0,L.z+g], [L.x+g,5.0,L.z-g], glow);
-  }
-  // Floor: expansion joints, a Gouraud central aisle, and a rug.
-  addBoxR(prims, -8, 0.012, 12, 0.08, 0.006, 12, 0, [62, 64, 76]);
-  addBoxR(prims, -4, 0.012, 12, 0.08, 0.006, 12, 0, [62, 64, 76]);
-  addBoxR(prims, 4, 0.012, 12, 0.08, 0.006, 12, 0, [62, 64, 76]);
-  addBoxR(prims, 8, 0.012, 12, 0.08, 0.006, 12, 0, [62, 64, 76]);
-  for (const z of [4, 8, 12, 16, 20])
-    addBoxR(prims, 0, 0.012, z, 12, 0.006, 0.08, 0, [62, 64, 76]);
-  pushWorldGouraud(prims,
-    [[0,0.03,3.5],[1.8,0.03,3.5],[1.8,0.03,24],[0,0.03,24],[-1.8,0.03,24],[-1.8,0.03,3.5]],
-    [[205,200,190],[150,145,138],[150,145,138],[205,200,190],[150,145,138],[150,145,138]]);
+  // Ceiling light fixtures are added after the ceiling structure so the
+  // recessed panels and beams cannot paint over the emissive discs.
+  // Floor: a rug carries the pattern; the base is flat so the perspective
+  // and light pools read cleanly without thin-joint aliasing.
   addBoxR(prims, 5.5, 0.012, 12, 2.7, 0.006, 1.7, 0, [64, 34, 38]);
   addBoxR(prims, 5.5, 0.026, 12, 2.5, 0.012, 1.5, 0, [146, 46, 54]);
   // Baseboards, wainscot panels, and a chair rail.
@@ -1077,13 +1156,6 @@ function addRoom(prims) {
   addCylinder(prims, 0, 6, 12, 0, 4.6, 12, 0.02, [40, 42, 52], 4);
   addBoxR(prims, 0, 4.45, 12, 0.9, 0.12, 0.9, 0, [52, 54, 68]);
   addSphere(prims, 0, 4.28, 12, 0.22, [255, 240, 200]);
-  const hg = 1.4;
-  pushWorldQuad(prims, [-hg,4.3,12-hg], [hg,4.3,12-hg], [hg,4.3,12+hg], [-hg,4.3,12+hg], [255,190,110,22]);
-  pushWorldQuad(prims, [-hg,4.3+hg,12-hg], [hg,4.3+hg,12-hg], [hg,4.3+hg,12+hg], [-hg,4.3+hg,12+hg], [255,190,110,22]);
-  pushWorldQuad(prims, [-hg,4.3-hg,12-hg], [hg,4.3-hg,12-hg], [hg,4.3-hg,12+hg], [-hg,4.3-hg,12+hg], [255,190,110,22]);
-  pushWorldQuad(prims, [-hg,4.3,12-hg], [-hg,4.3,12+hg], [hg,4.3,12+hg], [hg,4.3,12-hg], [255,190,110,22]);
-  pushWorldQuad(prims, [hg,4.3,12-hg], [hg,4.3,12+hg], [hg,4.3+hg,12+hg], [hg,4.3+hg,12-hg], [255,190,110,22]);
-  pushWorldQuad(prims, [-hg,4.3,12+hg], [-hg,4.3+hg,12+hg], [hg,4.3+hg,12+hg], [hg,4.3,12+hg], [255,190,110,22]);
   // Far-end colonnade, EXIT sign, alarm, and wall sconces.
   for (const px of [-6, 0, 6]) {
     addCylinder(prims, px, 0, 22.5, px, 4.0, 22.5, 0.35, [150, 140, 124], 10);
@@ -1097,6 +1169,37 @@ function addRoom(prims) {
   for (const side of [-1, 1]) for (const z of [6, 18])
     addSconce(prims, side * 12, z, -side, 0, 3.2);
   for (const side of [-1, 1]) addSconce(prims, side * 5.5, 24, 0, -side, 3.4);
+}
+function addDisc(prims, cx, cy, cz, r, color, seg = 24) {
+  const c = [cx, cy, cz];
+  const rim = [];
+  for (let k = 0; k < seg; k++) {
+    const a = k / seg * 2 * Math.PI;
+    rim.push([cx + Math.cos(a) * r, cy, cz + Math.sin(a) * r]);
+  }
+  for (let k = 0; k < seg; k++)
+    pushWorldTri(prims, c, rim[k], rim[(k + 1) % seg], color);
+}
+function addLightFixtures(prims) {
+  // Recessed fixtures: dark bezel disc, emissive disc, and a small hot core.
+  // Flat discs read as round sources instead of the old 1.6m yellow rectangle;
+  // the ceiling glow pool adds the halo without a second light quad.
+  for (const L of FPS_LIGHTS) {
+    addDisc(prims, L.x, 5.36, L.z, 0.74, [34, 36, 50], 24);
+    addDisc(prims, L.x, 5.34, L.z, 0.56, [255, 244, 200], 24);
+    addSphere(prims, L.x, 5.33, L.z, 0.18, [255, 255, 235], 12);
+  }
+}
+function addCeilingGlow(prims, x, z, r) {
+  // One dense Gouraud fan on the ceiling plane: soft warm falloff to the
+  // ceiling colour, no flat quad and no repeated fill. The fixture below
+  // occludes the hot center, leaving a halo around the source.
+  const pts = [[x, 5.985, z]];
+  for (let k = 0; k < 96; k++) {
+    const a = k / 96 * 2 * Math.PI;
+    pts.push([x + Math.cos(a) * r, 5.985, z + Math.sin(a) * r]);
+  }
+  pushWorldGouraud(prims, pts, [[255, 244, 205], ...Array(96).fill([110, 106, 140])]);
 }
 function addProps(prims) {
   // Crates and barrels along the walls, two pillars, a center podium.
@@ -1131,24 +1234,29 @@ function addProps(prims) {
   addBoxR(prims, 0, 0.2, 16, 3.6, 0.2, 2.4, 0, [96, 88, 80]);
   addBoxR(prims, 0, 0.55, 16, 3.2, 0.35, 2.0, 0, [120, 110, 98]);
   addBoxR(prims, 0, 1.05, 16, 2.8, 0.2, 1.6, 0, [150, 138, 120]);
-  addBoxR(prims, 0, 1.45, 13.55, 1.2, 0.8, 0.12, 0, [120, 240, 255]);
   const sg = 1.3;
-  pushWorldQuad(prims, [-sg,1.45,13.35], [sg,1.45,13.35], [sg,1.45,13.75], [-sg,1.45,13.75], [120,240,255,26]);
-  pushWorldQuad(prims, [-sg,1.45+sg,13.35], [sg,1.45+sg,13.35], [sg,1.45+sg,13.75], [-sg,1.45+sg,13.75], [120,240,255,26]);
-  pushWorldQuad(prims, [-sg,1.45-sg,13.35], [sg,1.45-sg,13.35], [sg,1.45-sg,13.75], [-sg,1.45-sg,13.75], [120,240,255,26]);
-  pushWorldQuad(prims, [-sg,1.45,13.35-sg], [sg,1.45,13.35-sg], [sg,1.45,13.35+sg], [-sg,1.45,13.35+sg], [120,240,255,26]);
-  pushWorldQuad(prims, [sg,1.45,13.35-sg], [sg,1.45,13.35+sg], [sg,1.45+sg,13.35+sg], [sg,1.45+sg,13.35-sg], [120,240,255,26]);
-  pushWorldQuad(prims, [-sg,1.45,13.35+sg], [-sg,1.45+sg,13.35+sg], [sg,1.45+sg,13.35+sg], [sg,1.45,13.35+sg], [120,240,255,26]);
+  // Halo sits behind the screen so it frames it instead of washing it out.
+  pushWorldQuad(prims, [-sg,1.45,15.00], [sg,1.45,15.00], [sg,1.45,15.40], [-sg,1.45,15.40], [120,240,255,18]);
+  pushWorldQuad(prims, [-sg,1.45+sg,15.00], [sg,1.45+sg,15.00], [sg,1.45+sg,15.40], [-sg,1.45+sg,15.40], [120,240,255,18]);
+  pushWorldQuad(prims, [-sg,1.45-sg,15.00], [sg,1.45-sg,15.00], [sg,1.45-sg,15.40], [-sg,1.45-sg,15.40], [120,240,255,18]);
+  pushWorldQuad(prims, [-sg,1.45,15.00-sg], [sg,1.45,15.00-sg], [sg,1.45,15.00+sg], [-sg,1.45,15.00+sg], [120,240,255,18]);
+  pushWorldQuad(prims, [sg,1.45,15.00-sg], [sg,1.45,15.00+sg], [sg,1.45+sg,15.00+sg], [sg,1.45+sg,15.00-sg], [120,240,255,18]);
+  pushWorldQuad(prims, [-sg,1.45,15.00+sg], [-sg,1.45+sg,15.00+sg], [sg,1.45+sg,15.00+sg], [sg,1.45,15.00+sg], [120,240,255,18]);
 }
 function addPool(prims, x, z, r, c0, c1) {
+  // One dense Gouraud fan: a smooth radial falloff without re-rasterising the
+  // same floor pixels several times (overlapping discs are a fill-rate trap).
   const pts = [[x, 0.06, z]];
-  const cols = [c0];
-  for (let k = 0; k < 8; k++) {
-    const a = k / 8 * 2 * Math.PI;
+  for (let k = 0; k < 96; k++) {
+    const a = k / 96 * 2 * Math.PI;
     pts.push([x + Math.cos(a) * r, 0.06, z + Math.sin(a) * r]);
-    cols.push(c1);
   }
-  pushWorldGouraud(prims, pts, cols);
+  pushWorldGouraud(prims, pts, [c0, ...Array(96).fill(c1)]);
+}
+function mix3(a, b, t) {
+  return [Math.round(a[0] + (b[0] - a[0]) * t),
+          Math.round(a[1] + (b[1] - a[1]) * t),
+          Math.round(a[2] + (b[2] - a[2]) * t)];
 }
 
 function addWindows(prims) {
@@ -1287,17 +1395,20 @@ function addDust(prims, time) {
 }
 
 function addLightShafts(prims) {
-  // Soft volumetric shafts from each ceiling light to the floor.
+  // Soft volumetric shafts from each ceiling light to the floor. Three
+  // nested trapezoids per direction soften the hard silhouettes.
   for (const L of FPS_LIGHTS) {
     const tx = 0.7, ty = 5.3, bx = 1.8, by = 0.15;
     const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
     for (const [dx, dz] of dirs) {
-      pushWorldQuad(prims,
-        [L.x + dx * tx, ty, L.z + dz * tx],
-        [L.x - dx * tx, ty, L.z - dz * tx],
-        [L.x - dx * bx, by, L.z - dz * bx],
-        [L.x + dx * bx, by, L.z + dz * bx],
-        [255, 220, 170, 12]);
+      for (const [scale, a] of [[1.0, 10], [0.72, 8], [0.45, 6]]) {
+        pushWorldQuad(prims,
+          [L.x + dx * tx * scale, ty, L.z + dz * tx * scale],
+          [L.x - dx * tx * scale, ty, L.z - dz * tx * scale],
+          [L.x - dx * bx * scale, by, L.z - dz * bx * scale],
+          [L.x + dx * bx * scale, by, L.z + dz * bx * scale],
+          [255, 220, 170, a]);
+      }
     }
   }
 }
@@ -1397,12 +1508,12 @@ function addWhiteboard(prims) {
 }
 
 function addCableRamp(prims) {
-  // Yellow/black cable ramp across a floor run near the workstation.
-  addBoxR(prims, 8.5, 0.03, 9.0, 1.4, 0.03, 0.6, 0, [60, 60, 70]);
-  addBoxR(prims, 8.15, 0.06, 8.85, 0.35, 0.02, 0.25, 0, [255, 210, 60]);
-  addBoxR(prims, 8.55, 0.06, 8.85, 0.35, 0.02, 0.25, 0, [30, 30, 34]);
-  addBoxR(prims, 8.15, 0.06, 9.15, 0.35, 0.02, 0.25, 0, [30, 30, 34]);
-  addBoxR(prims, 8.55, 0.06, 9.15, 0.35, 0.02, 0.25, 0, [255, 210, 60]);
+  // Yellow/black cable ramp across a floor run near the left workstation.
+  addBoxR(prims, -10.0, 0.03, 9.0, 1.4, 0.03, 0.6, 0, [60, 60, 70]);
+  addBoxR(prims, -10.35, 0.06, 8.85, 0.35, 0.02, 0.25, 0, [255, 210, 60]);
+  addBoxR(prims, -9.85, 0.06, 8.85, 0.35, 0.02, 0.25, 0, [30, 30, 34]);
+  addBoxR(prims, -10.35, 0.06, 9.15, 0.35, 0.02, 0.25, 0, [30, 30, 34]);
+  addBoxR(prims, -9.85, 0.06, 9.15, 0.35, 0.02, 0.25, 0, [255, 210, 60]);
 }
 
 function addNearDoor(prims) {
@@ -1436,8 +1547,9 @@ function addSafetyCone(prims, x, z) {
     addBoxR(prims, 0, 0.55, sz * yr, 0.50, 0.10, 0.03, 0, [240, 240, 245]);
 }
 function addSafetyCones(prims) {
-  addSafetyCone(prims, 7.0, 8.2);
-  addSafetyCone(prims, 10.5, 8.2);
+  // Far-corner cones keep the midground aisle clear.
+  addSafetyCone(prims, -10.5, 20.2);
+  addSafetyCone(prims, 10.5, 20.2);
 }
 
 function addPrinter(prims) {
@@ -1521,12 +1633,59 @@ function addFarWall(prims) {
 }
 
 function addPodiumScreen(prims) {
-  // Presentation screen on a stand at the podium front.
-  addBoxR(prims, 0, 0.75, 13.75, 0.12, 1.50, 0.12, 0, [80, 80, 90]);
-  addBoxR(prims, 0, 0.08, 13.75, 0.50, 0.10, 0.40, 0, [60, 60, 70]);
-  addBoxR(prims, 0, 1.90, 13.55, 1.60, 1.10, 0.06, 0, [30, 40, 80]);
-  addBoxR(prims, 0, 1.90, 13.50, 1.45, 0.95, 0.02, 0, [60, 140, 255]);
-  addBoxR(prims, 0, 1.90, 13.47, 1.00, 0.40, 0.01, 0, [120, 220, 255]);
+  // Presentation screen on a stand at the podium front. Built from a
+  // Gouraud-lit face, a beveled metal frame, a status strip and a small
+  // reticle so it reads as a lit surface instead of a flat color quad.
+  // Halo sits behind the screen (larger z = farther); front overlays use a
+  // smaller z so the rasterizer draws them on top of the face.
+  pushWorldQuad(prims, [-1.55, 1.00, 13.62], [1.55, 1.00, 13.62],
+    [1.55, 3.00, 13.62], [-1.55, 3.00, 13.62], [90, 210, 255, 16]);
+  // Stand: base, pole and top arm.
+  addBoxR(prims, 0, 0.30, 13.72, 0.80, 0.60, 0.45, 0, [72, 74, 88]);
+  addBoxR(prims, 0, 1.00, 13.72, 0.18, 1.50, 0.18, 0, [104, 106, 124]);
+  addBoxR(prims, 0, 1.80, 13.68, 2.30, 0.16, 0.26, 0, [66, 68, 82]);
+  addBoxR(prims, 0, 1.86, 13.66, 2.00, 0.06, 0.12, 0, [96, 98, 116]);
+  // Bezel: four bars around the opening, with a top highlight.
+  const bz = 12.42;
+  pushWorldQuad(prims, [-1.18, 2.60, bz], [1.18, 2.60, bz],
+    [1.18, 2.72, bz], [-1.18, 2.72, bz], [54, 56, 70]);
+  pushWorldQuad(prims, [-1.18, 1.22, bz], [1.18, 1.22, bz],
+    [1.18, 1.30, bz], [-1.18, 1.30, bz], [46, 48, 62]);
+  pushWorldQuad(prims, [-1.18, 1.30, bz], [-1.05, 1.30, bz],
+    [-1.05, 2.60, bz], [-1.18, 2.60, bz], [50, 52, 66]);
+  pushWorldQuad(prims, [1.05, 1.30, bz], [1.18, 1.30, bz],
+    [1.18, 2.60, bz], [1.05, 2.60, bz], [50, 52, 66]);
+  pushWorldQuad(prims, [-1.10, 2.69, bz + 0.001], [1.10, 2.69, bz + 0.001],
+    [1.10, 2.72, bz + 0.001], [-1.10, 2.72, bz + 0.001], [150, 164, 200]);
+  // Screen face: Gouraud from a bright top edge to a darker bottom.
+  pushWorldGouraud(prims,
+    [[-1.05, 2.60, 12.50], [-1.05, 1.30, 12.50],
+     [ 1.05, 1.30, 12.50], [ 1.05, 2.60, 12.50]],
+    [[80, 225, 255], [4, 55, 120], [12, 90, 170], [60, 205, 250]]);
+  // Front overlays (closer z than the face): inner light/shadow, status
+  // strip with three indicators, and a small reticle.
+  const fz = 11.90;
+  pushWorldQuad(prims, [-1.02, 2.55, fz], [1.02, 2.55, fz],
+    [1.02, 2.60, fz], [-1.02, 2.60, fz], [210, 250, 255, 140]);
+  pushWorldQuad(prims, [-1.02, 1.32, fz], [1.02, 1.32, fz],
+    [1.02, 1.40, fz], [-1.02, 1.40, fz], [0, 15, 35, 200]);
+  pushWorldQuad(prims, [-0.92, 1.44, fz], [0.92, 1.44, fz],
+    [0.92, 1.62, fz], [-0.92, 1.62, fz], [6, 24, 44, 235]);
+  for (const x of [-0.70, -0.52, -0.34]) {
+    pushWorldQuad(prims, [x, 1.47, fz], [x + 0.10, 1.47, fz],
+      [x + 0.10, 1.58, fz], [x, 1.58, fz], [110, 225, 255, 230]);
+  }
+  pushWorldQuad(prims, [-0.16, 1.86, fz], [0.16, 1.86, fz],
+    [0.16, 2.18, fz], [-0.16, 2.18, fz], [225, 248, 255, 235]);
+  const tz = 11.88;
+  pushWorldQuad(prims, [-0.48, 1.99, tz], [0.48, 1.99, tz],
+    [0.48, 2.06, tz], [-0.48, 2.06, tz], [120, 225, 255, 210]);
+  pushWorldQuad(prims, [-0.48, 1.90, tz], [0.48, 1.90, tz],
+    [0.48, 1.97, tz], [-0.48, 1.97, tz], [120, 225, 255, 210]);
+  pushWorldQuad(prims, [-0.32, 1.70, tz], [-0.24, 1.70, tz],
+    [-0.24, 2.34, tz], [-0.32, 2.34, tz], [120, 225, 255, 210]);
+  pushWorldQuad(prims, [0.24, 1.70, tz], [0.32, 1.70, tz],
+    [0.32, 2.34, tz], [0.24, 2.34, tz], [120, 225, 255, 210]);
 }
 
 function addFloorMedallion(prims) {
@@ -1547,17 +1706,18 @@ function addFarCarpet(prims) {
 }
 
 function addCenterPlant(prims) {
-  // Large potted plant at the right-center, near the aisle and rug.
-  addBoxR(prims, 7.0, 0.30, 14.0, 0.70, 0.30, 0.70, 0, [112, 82, 62]);
-  addBoxR(prims, 7.0, 0.47, 14.0, 0.60, 0.02, 0.60, 0, [70, 50, 40]);
-  addCylinder(prims, 7.0, 0.48, 14.0, 7.0, 1.58, 14.0, 0.07, [70, 140, 80], 6);
+  // Large potted plant pushed into the right-rear corner, clear of the
+  // central aisle and foreground props.
+  addBoxR(prims, 10.5, 0.30, 20.5, 0.70, 0.30, 0.70, 0, [112, 82, 62]);
+  addBoxR(prims, 10.5, 0.47, 20.5, 0.60, 0.02, 0.60, 0, [70, 50, 40]);
+  addCylinder(prims, 10.5, 0.48, 20.5, 10.5, 1.58, 20.5, 0.07, [70, 140, 80], 6);
   for (let i = 0; i < 7; i++) {
     const a = i / 7 * 2 * Math.PI + 0.4;
-    const lx = 7.0 + Math.cos(a) * 0.55, lz = 14.0 + Math.sin(a) * 0.55;
+    const lx = 10.5 + Math.cos(a) * 0.55, lz = 20.5 + Math.sin(a) * 0.55;
     const ly = 1.6 + (i % 3) * 0.55 + Math.sin(i * 1.7) * 0.25;
     addSphere(prims, lx, ly, lz, 0.30, [55, 130, 75]);
   }
-  addSphere(prims, 7.0, 2.90, 14.0, 0.35, [70, 150, 90]);
+  addSphere(prims, 10.5, 2.90, 20.5, 0.35, [70, 150, 90]);
 }
 
 function addHangingSign(prims) {
@@ -1573,11 +1733,38 @@ function addCeilingStructure(prims) {
   // Ceiling beams, a skylight with glow and shaft, and extra light bounce.
   for (const z of [6, 12, 18])
     addBoxR(prims, 0, 5.90, z, 12.0, 0.15, 0.15, 0, [60, 60, 80]);
-  addBoxR(prims, 0, 5.98, 15.0, 2.0, 0.05, 1.5, 0, [240, 248, 255]);
-  pushWorldQuad(prims, [-1.2, 5.90, 14.2], [1.2, 5.90, 14.2], [1.2, 5.90, 15.8], [-1.2, 5.90, 15.8], [220, 235, 255, 24]);
-  pushWorldQuad(prims, [-1.0, 0.05, 15.0], [1.0, 0.05, 15.0], [1.0, 5.85, 15.0], [-1.0, 5.85, 15.0], [200, 220, 255, 10]);
+  // Recessed skylight: dark frame plus a small emissive grid, not one flat
+  // white slab.
+  addBoxR(prims, 0, 5.98, 15.0, 2.0, 0.05, 1.5, 0, [38, 42, 58]);
+  for (const bx of [-0.65, 0, 0.65]) for (const bz of [-0.45, 0.45])
+    addBoxR(prims, bx, 5.985, 15.0 + bz, 0.45, 0.02, 0.35, 0, [210, 235, 255]);
 }
 
+function primBounds(p, w, h) {
+  let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+  const eat = (x, y) => {
+    if (x < minx) minx = x;
+    if (x > maxx) maxx = x;
+    if (y < miny) miny = y;
+    if (y > maxy) maxy = y;
+  };
+  if (p.op === "polygon3d" || p.op === "textured_polygon3d" || p.op === "polygon3d_gouraud") {
+    for (let i = 0; i < p.xs.length; i++) eat(p.xs[i], p.ys[i]);
+  } else if (p.op === "triangle3d") {
+    eat(p.x0, p.y0); eat(p.x1, p.y1); eat(p.x2, p.y2);
+  } else if (p.op === "line3d") {
+    eat(p.x0, p.y0); eat(p.x1, p.y1);
+  } else {
+    return null;
+  }
+  if (maxx < -2 || minx > w + 2 || maxy < -2 || miny > h + 2) return null;
+  return [minx, miny, maxx, maxy];
+}
+function visiblePrims(prims) {
+  const out = [];
+  for (const p of prims) if (primBounds(p, FPS_W, FPS_H)) out.push(p);
+  return out;
+}
 function buildFPS() {
   const prims = [];
   addRoom(prims);
@@ -1600,7 +1787,6 @@ function buildFPS() {
   addPool(prims, -10.4, 11.5, 2.4, [170, 210, 255], [60, 100, 170]);
   addPool(prims, 10.4, 11.5, 2.4, [170, 210, 255], [60, 100, 170]);
   addDust(prims, fps.time);
-  addLightShafts(prims);
   addLockers(prims);
   addClock(prims);
   addPullStation(prims);
@@ -1618,15 +1804,15 @@ function buildFPS() {
   addFarExit(prims);
   addPodium(prims);
   addFarWall(prims);
-  addPodiumScreen(prims);
   addFloorMedallion(prims);
   addFarCarpet(prims);
   addCenterPlant(prims);
-  addHangingSign(prims);
   addCeilingStructure(prims);
+  addLightFixtures(prims);
+  for (const L of FPS_LIGHTS) addCeilingGlow(prims, L.x, L.z, 2.9);
   for (const t of fps.targets) {
     if (!t.alive && t.deadT >= 1.4) continue;
-    addHumanoid(prims, t, fps.time);
+    addTarget(prims, t, fps.time);
   }
   for (const tr of fps.tracers) {
     const a = fpsProject([tr.x0, tr.y0, tr.z0]);
@@ -1636,7 +1822,13 @@ function buildFPS() {
       x1: b.x | 0, y1: b.y | 0, z1: b.z | 0,
       color: [tr.c[0], tr.c[1], tr.c[2], 255] });
   }
-  return prims;
+  // Drop primitives whose projected bbox is entirely off-screen before they
+  // reach the rasterizer; the HUD reports this visible count.
+  // Drop primitives with invalid colors (can appear from legacy helper
+  // paths) before they paint black geometry over scene elements.
+  const valid = prims.filter(p => p.color && p.color.length === 4 &&
+    Number.isFinite(p.color[0]) && Number.isFinite(p.color[1]) && Number.isFinite(p.color[2]));
+  return visiblePrims(valid);
 }
 function rasterize3d(prims, bg) {
   const e = state.e, w = FPS_W, h = FPS_H;
@@ -1648,11 +1840,15 @@ function rasterize3d(prims, bg) {
         p.xs.length, p.color[0], p.color[1], p.color[2], p.color[3]);
       if (rc !== 0) throw new Error("fill_polygon3d returned " + rc);
     } else if (p.op === "triangle3d") {
-      writeInts(fps.sx, [p.x0, p.x1, p.x2]);
-      writeInts(fps.sy, [p.y0, p.y1, p.y2]);
-      writeInts(fps.sz, [p.z0, p.z1, p.z2]);
+      // ABI: gfx_fill_triangle3d takes nine scalar ints (x0,y0,x1,y1,x2,y2,z0,z1,z2),
+      // not arrays. Passing arrays here made every triangle a no-op, so the
+      // emissive light fixtures (and other triangle geometry) never drew.
       const rc = e.gfx_fill_triangle3d(fps.buf, fps.zbuf, w, h,
-        fps.sx, fps.sy, fps.sz, p.color[0], p.color[1], p.color[2], p.color[3]);
+        Math.round(p.x0), Math.round(p.y0),
+        Math.round(p.x1), Math.round(p.y1),
+        Math.round(p.x2), Math.round(p.y2),
+        Math.round(p.z0), Math.round(p.z1), Math.round(p.z2),
+        p.color[0], p.color[1], p.color[2], p.color[3]);
       if (rc !== 0) throw new Error("fill_triangle3d returned " + rc);
     } else if (p.op === "textured_polygon3d") {
       writeInts(fps.sx, p.xs); writeInts(fps.sy, p.ys); writeInts(fps.sz, p.zs);
@@ -1685,79 +1881,205 @@ function rasterize3d(prims, bg) {
   state.lastRgba = rgba;
   const ctx = canvas.getContext("2d");
   const img = ctx.createImageData(w, h); img.data.set(rgba); ctx.putImageData(img, 0, 0);
-  drawFpsOverlay(ctx);
+  drawFpsOverlay(ctx, rgba);
   return { rgba, fnv: fnv1a32(rgba) };
 }
-function drawFpsOverlay(ctx) {
-  const w = FPS_W, h = FPS_H, cx = w/2, cy = h/2;
-  ctx.strokeStyle = "rgba(140,240,255,0.85)"; ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(cx-7, cy); ctx.lineTo(cx-3, cy); ctx.moveTo(cx+3, cy); ctx.lineTo(cx+7, cy);
-  ctx.moveTo(cx, cy-7); ctx.lineTo(cx, cy-3); ctx.moveTo(cx, cy+3); ctx.lineTo(cx, cy+7);
-  ctx.stroke();
-  // first-person pistol, lower right, with recoil and muzzle flash
-  ctx.save();
-  ctx.translate(0, -fps.recoil * 12);
-  const gx = 300;
-  ctx.fillStyle = "#171b26";
-  ctx.beginPath();
-  ctx.moveTo(gx-52, h+6); ctx.lineTo(gx-26, h-52); ctx.lineTo(gx-4, h-46);
-  ctx.lineTo(gx-26, h+6); ctx.closePath(); ctx.fill();
-  ctx.fillStyle = "#39415a";
-  ctx.fillRect(gx-30, h-78, 56, 34);
-  ctx.fillStyle = "#59627d";
-  ctx.fillRect(gx-36, h-102, 66, 26);
-  ctx.fillStyle = "#7b849e";
-  ctx.fillRect(gx-32, h-100, 58, 8);
-  ctx.fillStyle = "#262b38";
-  ctx.fillRect(gx+24, h-110, 14, 12);
-  ctx.fillStyle = "#c9d4e8";
-  ctx.fillRect(gx-22, h-106, 7, 7);
-  ctx.restore();
-  if (fps.muzzle > 0) {
-    const a = Math.min(1, fps.muzzle / 0.07);
-    const fx = gx + 38, fy = h - 104 - fps.recoil * 12;
-    ctx.fillStyle = `rgba(255,170,70,${0.75*a})`;
-    ctx.beginPath(); ctx.arc(fx, fy, 16*a, 0, Math.PI*2); ctx.fill();
-    ctx.fillStyle = `rgba(255,255,220,${a})`;
-    ctx.beginPath(); ctx.arc(fx, fy, 8*a, 0, Math.PI*2); ctx.fill();
+const BLOOM_W = 320, BLOOM_H = 180;
+let bloomCanvas = null, bloomCtx = null;
+function ensureBloomCanvas() {
+  if (bloomCanvas) return;
+  bloomCanvas = document.createElement("canvas");
+  bloomCanvas.width = BLOOM_W;
+  bloomCanvas.height = BLOOM_H;
+  bloomCtx = bloomCanvas.getContext("2d");
+}
+function blurH(img, w, h, r) {
+  const src = new Uint8ClampedArray(img.data);
+  const dst = new Uint8ClampedArray(src.length);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let rs = 0, gs = 0, bs = 0, as = 0, n = 0;
+      for (let dx = -r; dx <= r; dx++) {
+        const nx = Math.max(0, Math.min(w - 1, x + dx));
+        const o = (y * w + nx) * 4;
+        rs += src[o]; gs += src[o + 1]; bs += src[o + 2]; as += src[o + 3]; n++;
+      }
+      const o = (y * w + x) * 4;
+      dst[o] = rs / n; dst[o + 1] = gs / n; dst[o + 2] = bs / n; dst[o + 3] = as / n;
+    }
   }
-  // vignette
-  const vg = ctx.createRadialGradient(cx, cy, h*0.35, cx, cy, h*0.8);
+  img.data.set(dst);
+}
+function blurV(img, w, h, r) {
+  const src = new Uint8ClampedArray(img.data);
+  const dst = new Uint8ClampedArray(src.length);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let rs = 0, gs = 0, bs = 0, as = 0, n = 0;
+      for (let dy = -r; dy <= r; dy++) {
+        const ny = Math.max(0, Math.min(h - 1, y + dy));
+        const o = (ny * w + x) * 4;
+        rs += src[o]; gs += src[o + 1]; bs += src[o + 2]; as += src[o + 3]; n++;
+      }
+      const o = (y * w + x) * 4;
+      dst[o] = rs / n; dst[o + 1] = gs / n; dst[o + 2] = bs / n; dst[o + 3] = as / n;
+    }
+  }
+  img.data.set(dst);
+}
+// Bright-pass downsample + separable blur. Only pixels above 0.85 luminance
+// bloom, so lit surfaces and reflections stay clean while light fixtures and
+// emissive panels get a soft, scaled glow instead of hard quads.
+function drawBloom(ctx, rgba) {
+  ensureBloomCanvas();
+  const img = bloomCtx.createImageData(BLOOM_W, BLOOM_H);
+  const d = img.data;
+  for (let y = 0; y < BLOOM_H; y++) {
+    const sy = Math.min(FPS_H - 1, Math.floor(y * FPS_H / BLOOM_H));
+    for (let x = 0; x < BLOOM_W; x++) {
+      const sx = Math.min(FPS_W - 1, Math.floor(x * FPS_W / BLOOM_W));
+      const o = (sy * FPS_W + sx) * 4;
+      const r = rgba[o], g = rgba[o + 1], b = rgba[o + 2];
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const o2 = (y * BLOOM_W + x) * 4;
+      if (lum > 235) {
+        d[o2] = r; d[o2 + 1] = g; d[o2 + 2] = b; d[o2 + 3] = 255;
+      } else {
+        d[o2] = 0; d[o2 + 1] = 0; d[o2 + 2] = 0; d[o2 + 3] = 0;
+      }
+    }
+  }
+  bloomCtx.putImageData(img, 0, 0);
+  blurH(img, BLOOM_W, BLOOM_H, 4);
+  blurV(img, BLOOM_W, BLOOM_H, 4);
+  blurH(img, BLOOM_W, BLOOM_H, 3);
+  blurV(img, BLOOM_W, BLOOM_H, 3);
+  bloomCtx.putImageData(img, 0, 0);
+  ctx.save();
+  ctx.globalCompositeOperation = "lighter";
+  ctx.globalAlpha = 0.32;
+  ctx.drawImage(bloomCanvas, 0, 0, BLOOM_W, BLOOM_H, 0, 0, FPS_W, FPS_H);
+  ctx.restore();
+}
+function drawFpsOverlay(ctx, rgba) {
+  const w = FPS_W, h = FPS_H, cx = w/2, cy = h/2;
+  const S = w / 640; // overlay designed for 640x360; scales with the 1280x720 buffer
+  drawBloom(ctx, rgba);
+  // gentle vignette; the foreground/floor should not be crushed
+  const vg = ctx.createRadialGradient(cx, cy, h*0.35, cx, cy, h*0.9);
   vg.addColorStop(0, "rgba(0,0,0,0)");
-  vg.addColorStop(1, "rgba(0,0,0,0.42)");
+  vg.addColorStop(1, "rgba(0,0,0,0.18)");
   ctx.fillStyle = vg;
   ctx.fillRect(0, 0, w, h);
-  // bottom-left HUD: ammo, targets, score
-  ctx.fillStyle = "rgba(14,19,32,0.72)";
-  ctx.fillRect(12, h-64, 190, 52);
+  // crosshair
+  ctx.strokeStyle = "rgba(140,240,255,0.85)"; ctx.lineWidth = Math.max(1, S);
+  ctx.beginPath();
+  ctx.moveTo(cx-7*S, cy); ctx.lineTo(cx-3*S, cy); ctx.moveTo(cx+3*S, cy); ctx.lineTo(cx+7*S, cy);
+  ctx.moveTo(cx, cy-7*S); ctx.lineTo(cx, cy-3*S); ctx.moveTo(cx, cy+3*S); ctx.lineTo(cx, cy+7*S);
+  ctx.stroke();
+  // first-person pistol, lower right. Drawn after the vignette so the edge
+  // darkening cannot swallow it; a dark silhouette plus bright metal
+  // highlights keep it readable against the floor.
+  const gx = Math.round(w * 0.82);
+  const gy = h - 18;
+  ctx.save();
+  ctx.translate(gx, gy);
+  ctx.scale(S * 1.34, S * 1.34);
+  // Subtle first-person bob; the viewmodel stays on the near plane and never
+  // intersects corridor geometry.
+  const bob = Math.sin(fps.time * 7.0) * 1.2 * S;
+  ctx.translate(0, bob - fps.recoil * 12);
+  ctx.fillStyle = "#0a0c12";
+  ctx.beginPath();
+  ctx.moveTo(-58, 10);
+  ctx.lineTo(-30, -60);
+  ctx.lineTo(-8, -54);
+  ctx.lineTo(42, -118);
+  ctx.lineTo(44, -102);
+  ctx.lineTo(24, -102);
+  ctx.lineTo(24, -88);
+  ctx.lineTo(44, -88);
+  ctx.lineTo(44, -70);
+  ctx.lineTo(-58, 10);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = "rgba(170,210,255,0.55)";
+  ctx.lineWidth = Math.max(1, S * 0.9);
+  ctx.stroke();
+  ctx.fillStyle = "#11151f";
+  ctx.beginPath();
+  ctx.moveTo(-52, 6); ctx.lineTo(-26, -52); ctx.lineTo(-4, -46);
+  ctx.lineTo(-26, 6); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = "#6b7898";
+  ctx.fillRect(-30, -78, 56, 34);
+  ctx.fillStyle = "#8d9ab8";
+  ctx.fillRect(-36, -102, 66, 26);
+  ctx.fillStyle = "#dbe4f5";
+  ctx.fillRect(-32, -100, 58, 8);
+  ctx.fillStyle = "rgba(255,255,255,0.35)";
+  ctx.fillRect(-34, -100, 52, 3);
+  ctx.fillStyle = "#343b4e";
+  ctx.fillRect(24, -110, 14, 12);
+  ctx.fillStyle = "#e6edf8";
+  ctx.fillRect(-22, -106, 7, 7);
+  ctx.fillStyle = "#9aa6c0";
+  ctx.fillRect(-44, -2, 38, 18);
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.fillRect(-42, -4, 34, 3);
+  ctx.fillRect(-42, 8, 34, 3);
+  ctx.strokeStyle = "rgba(180,200,235,0.35)";
+  ctx.lineWidth = Math.max(1, S * 0.8);
+  ctx.beginPath();
+  ctx.moveTo(-28, -72); ctx.lineTo(-18, -72);
+  ctx.lineTo(-18, -56); ctx.lineTo(-28, -56);
+  ctx.stroke();
+  if (fps.muzzle > 0) {
+    const a = Math.min(1, fps.muzzle / 0.07);
+    const fx = 40, fy = -104 - fps.recoil * 12;
+    ctx.fillStyle = `rgba(255,170,70,${0.9*a})`;
+    ctx.beginPath(); ctx.arc(fx, fy, 18*a, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = `rgba(255,255,220,${a})`;
+    ctx.beginPath(); ctx.arc(fx, fy, 9*a, 0, Math.PI*2); ctx.fill();
+  }
+  ctx.restore();
+  // bottom-left HUD: ammo, targets, score, all inside one panel
+  const pad = 12 * S, panelW = 214 * S, panelH = 64 * S;
+  const panelBottom = h - 8 * S, panelTop = panelBottom - panelH;
+  ctx.fillStyle = "rgba(10,15,26,0.82)";
+  ctx.fillRect(pad, panelTop, panelW, panelH);
+  ctx.strokeStyle = "rgba(120,170,255,0.22)";
+  ctx.lineWidth = Math.max(1, S);
+  ctx.strokeRect(pad + 0.5, panelTop + 0.5, panelW - 1, panelH - 1);
   ctx.fillStyle = "#cfe8ff";
-  ctx.font = "bold 14px monospace";
+  ctx.font = `bold ${14*S}px monospace`;
   ctx.textAlign = "left";
-  ctx.fillText("AMMO 999", 22, h-40);
+  ctx.fillText("AMMO 999", 22*S, h - 48*S);
   ctx.fillStyle = "#9fb4d0";
-  ctx.font = "12px monospace";
-  ctx.fillText("TARGETS " + fps.targets.filter(t => t.alive).length + "/3", 22, h-22);
-  ctx.fillText("SCORE " + fps.score, 22, h-6);
+  ctx.font = `${12*S}px monospace`;
+  ctx.fillText("TARGETS " + fps.targets.filter(t => t.alive).length + "/" + fps.targets.length, 22*S, h - 28*S);
+  ctx.fillStyle = "#e6f0ff";
+  ctx.font = `bold ${13*S}px monospace`;
+  ctx.fillText("SCORE " + fps.score, 22*S, h - 10*S);
   for (const s of fps.sparks) {
+    const ss = Math.max(1, Math.round(2*S));
     ctx.fillStyle = `rgba(${s.c[0]},${s.c[1]},${s.c[2]},${Math.max(0, s.life/s.max)})`;
-    ctx.fillRect(s.x-1, s.y-1, 2, 2);
+    ctx.fillRect(s.x - ss/2, s.y - ss/2, ss, ss);
   }
   if (fps.hitMarker > 0) {
     ctx.strokeStyle = fps.headshot > 0
       ? `rgba(255,240,180,${Math.min(1, fps.hitMarker/0.18)})`
       : `rgba(255,90,120,${Math.min(1, fps.hitMarker/0.18)})`;
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2*S;
     ctx.beginPath();
-    ctx.moveTo(cx-7, cy-7); ctx.lineTo(cx+7, cy+7);
-    ctx.moveTo(cx+7, cy-7); ctx.lineTo(cx-7, cy+7);
+    ctx.moveTo(cx-7*S, cy-7*S); ctx.lineTo(cx+7*S, cy+7*S);
+    ctx.moveTo(cx+7*S, cy-7*S); ctx.lineTo(cx-7*S, cy+7*S);
     ctx.stroke();
   }
   if (fps.headshot > 0) {
     ctx.fillStyle = `rgba(255,240,180,${Math.min(1, fps.headshot / 0.3)})`;
-    ctx.font = "bold 16px monospace";
+    ctx.font = `bold ${16*S}px monospace`;
     ctx.textAlign = "center";
-    ctx.fillText("HEADSHOT", cx, cy - 46);
+    ctx.fillText("HEADSHOT", cx, cy - 46*S);
   }
 }
 function rayDir() {
@@ -1790,8 +2112,8 @@ function fireCenter() {
   let best = null, bestT = 1e9, bestPart = null;
   for (const t of fps.targets) {
     if (!t.alive) continue;
-    const pose = humanoidPose(t, fps.time);
-    for (const sp of humanoidSpheres(t, pose)) {
+    const pose = targetPose(t, fps.time);
+    for (const sp of targetHitSpheres(t, pose)) {
       const tt = raySphere(fps.x, fps.y, fps.z, d[0], d[1], d[2],
         sp.cx, sp.cy, sp.cz, sp.r);
       if (tt !== null && tt < bestT) { bestT = tt; best = t; bestPart = sp.kind; }
@@ -1803,7 +2125,7 @@ function fireCenter() {
     best.alive = false;
     best.respawn = 1.4;
     best.deadT = 0;
-    const p0 = humanoidPose(best, fps.time);
+    const p0 = targetPose(best, fps.time);
     best.deadX = p0.x; best.deadZ = p0.z; best.deadFacing = p0.facing;
     fps.hits++;
     fps.score += bestPart === "head" ? 30 : 10;
@@ -1843,8 +2165,8 @@ function updateFps(dt) {
       t.respawn -= dt;
       if (t.respawn <= 0) {
         t.alive = true;
-        t.baseX = -7 + Math.random() * 14;
-        t.baseZ = 8 + Math.random() * 12;
+        t.baseX = -6 + Math.random() * 12;
+        t.baseZ = 9 + Math.random() * 10;
         t.deadT = 0;
       }
     }
@@ -1866,24 +2188,25 @@ function updateFps(dt) {
 }
 function updateFpsHud() {
   $("hudFps").textContent = fps.fps + " fps";
-  $("hudPrims").textContent = fps.lastPrims + " prims · score " + fps.score;
-  $("hudBig").innerHTML = fps.fps + ' <small>fps</small>';
+  $("hudPrims").textContent = fps.lastPrims + " prims";
   $("hudPrims2").textContent = fps.lastPrims;
-  $("hudParticles").textContent = fps.hits + " hits";
+  $("hudRes").textContent = FPS_W + "×" + FPS_H;
+  // static internal-resolution label; no user input
+  $("hudBig").innerHTML = fps.fps + ' <small>fps</small>';
+  $("hudParticles").textContent = fps.sparks.length;
+  $("hudHits").textContent = fps.hits;
   $("hudMode2").textContent = "fps";
-  $("hudCanvas").textContent = FPS_W + "×" + FPS_H + " → upscaled";
-  $("hudMode").textContent = "LIVE FPS";
+  $("hudMode").textContent = "LIVE";
   $("info").textContent =
     `wasm sha256:  ${state.wasmSha.slice(0,32)}…\n` +
-    `mode:         fps (live 3D, internal ${FPS_W}x${FPS_H}, upscaled)\n` +
-    `frame:        ${fps.fps} fps · ${fps.lastPrims} prims · score ${fps.score} (${fps.hits}/${fps.shots} hits)\n` +
-    `targets:      ${fps.targets.filter(t => t.alive).length}/3 alive\n` +
-    `canvas:       ${FPS_W}x${FPS_H} internal\n` +
-    `controls:     mouse look · WASD/arrows move · click or ✦ Fire to shoot`;
+    `engine:       SVL wasm · ${state.manifest.public_api.length} public exports`;
   window.__gfxResult = { ok: true, mode: "fps", fps: fps.fps,
     primitiveCount: fps.lastPrims, score: fps.score, shots: fps.shots, hits: fps.hits,
     wasmSha256: state.wasmSha };
-  setResult("live", `LIVE FPS — ${fps.fps} fps · ${fps.lastPrims} prims · score ${fps.score}`);
+  // One status line only: the embedded result strip is suppressed in the
+  // live loop while the header/HUD owns status, and reappears on failures
+  // or when a non-live mode owns the page.
+  $("result").hidden = state.mode !== "fps" || !fps.lastError;
 }
 function fpsFrame(now) {
   if (!fps.running) return;
@@ -1916,6 +2239,7 @@ function startFps() {
   canvas.width = FPS_W; canvas.height = FPS_H;
   state.w = FPS_W; state.h = FPS_H;
   fps.running = true;
+  fps.lastError = "";
   fps.last = performance.now();
   fps.frames = 0; fps.fpsTime = 0; fps.fps = 0;
   fps.raf = requestAnimationFrame(fpsFrame);
@@ -1930,6 +2254,24 @@ function stopFps() {
   if (fps.raf) cancelAnimationFrame(fps.raf);
   if (fps.fallback) clearInterval(fps.fallback);
   fps.raf = 0; fps.fallback = 0;
+}
+// Optional render scale: 1.0x is the crisp reference mode; 0.75/0.5 reduce
+// the internal resolution (and fill cost) for higher FPS while the canvas
+// is upscaled by the browser.
+const scaleSel = $("scaleSel");
+if (scaleSel) {
+  scaleSel.addEventListener("change", (e) => {
+    RENDER_SCALE = Math.max(0.25, Math.min(1, parseFloat(e.target.value) || 1));
+    FPS_W = Math.round(1280 * RENDER_SCALE);
+    FPS_H = Math.round(720 * RENDER_SCALE);
+    FPS_F = (FPS_W / 2) / Math.tan(37.6 * Math.PI / 180);
+    stopFps();
+    fps.ready = false;
+    fps.targets = [];
+    fps.score = 0; fps.hits = 0; fps.shots = 0; fps.sparks = []; fps.tracers = [];
+    setupFps();
+    startFps();
+  });
 }
 
 // ---------------------------------------------------------------- showcase

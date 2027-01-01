@@ -1,0 +1,37 @@
+// Probe 4: literal char reading + zeros buffer format (word vs byte).
+module proto4 {
+  extern "c" func input() type string
+  extern "c" func in_ptr() type int
+  extern "c" func in_len() type int
+  extern "c" func out(p: int, n: int) type int
+  extern "c" func print_w(p: int, n: int) type int
+
+  func main() type int {
+    let s: string = "router"
+    print("len="); print_int(len(s)); print("\n")
+    print("s[k] raw:")
+    let k: int = 0
+    while k < 6 { print_int(s[k]); print(" "); k += 1 }
+    print("\n")
+    print("s[k]&255:")
+    let j: int = 0
+    while j < 6 { print_int(s[j] & 255); print(" "); j += 1 }
+    print("\n")
+
+    // zeros buffer: write bytes "AB"
+    let z: int = zeros(16)
+    z[0] = 65
+    z[1] = 66
+    print("z readback:"); print_int(z[0]); print(" "); print_int(z[1]); print("\n")
+    print("print_w(z,2):"); print_w(z, 2); print("\n")
+    print("out(z,2):"); out(z, 2); print("\n")
+
+    // zeros buffer: write word "AB" (65 | 66<<16)
+    let z2: int = zeros(16)
+    z2[0] = 65 + (66 << 16)
+    print("print_w(z2,2):"); print_w(z2, 2); print("\n")
+    print("out(z2,2):"); out(z2, 2); print("\n")
+    print("DONE\n")
+    return 0
+  }
+}

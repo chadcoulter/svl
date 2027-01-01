@@ -16,6 +16,14 @@
 
   function makeCircuitApp(opts) {
     opts = opts || {};
+
+    function targetStat(r) {
+      var sampleProb = r.shots > 0 ? r.targetCount / r.shots : 0;
+      var exact = (r.targetProb != null && Math.abs(sampleProb - r.targetProb) > 1e-9)
+        ? ' · exact ' + pct(r.targetProb) : '';
+      return r.targetCount + '/' + r.shots + ' (' + pct(sampleProb) + ' sample' + exact + ')';
+    }
+
     var app = {
       label: 'Circuit Studio',
       icon: '⌁',
@@ -298,7 +306,7 @@
         var r = this.result.res;
         this.resultStatusEl.textContent = 'run complete · ' + r.shots + ' shots · ' + this.result.ms + ' ms';
         var targetLine = r.target
-          ? '<div class="result-line"><span>target <code>' + esc(r.target) + '</code></span><span>' + r.targetCount + '/' + r.shots + ' (' + pct(r.targetProb) + ')</span></div>'
+          ? '<div class="result-line"><span>target <code>' + esc(r.target) + '</code></span><span>' + targetStat(r) + '</span></div>'
           : '';
         var top = r.top.slice(0, 8).map(function (e, i) {
           var w = Math.max(0, Math.min(100, e.prob * 100));
@@ -385,7 +393,7 @@
           lines.push('diffusion inversion about mean x' + this.meta.iterations);
         }
         lines.push('sample    ' + r.shots + ' shot(s)                  t=0.00 ms  (seeded ' + r.seed + ')');
-        lines.push('result    target ' + (r.target || '—') + ' = ' + r.targetCount + '/' + r.shots + '  (' + pct(r.targetProb) + ')');
+        lines.push('result    target ' + (r.target || '—') + ' = ' + targetStat(r));
         lines.push('exit      0   receipt appended below');
         this.traceEl.textContent = lines.join('\n');
       },

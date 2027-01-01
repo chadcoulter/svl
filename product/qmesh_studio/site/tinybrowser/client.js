@@ -108,12 +108,20 @@
     // cold WASM browser/transport and time out; an immediate retry succeeds
     // (the second attempt reuses the warmed connection). Retry only timeouts
     // so real navigation errors still fail fast.
+    //
+    // Wait for DOMContentLoaded, not the load event. Heavy sites (YouTube)
+    // keep analytics/ad/tracker requests busy long after the document is
+    // usable; waiting for 'load' makes the browser report a false timeout
+    // and the OS shows a blank page even though the document committed.
     try {
-      await p.goto(url, { waitUntil: 'load', timeout: 3000 });
+      await p.goto(url, { waitUntil: 'domcontentloaded', timeout: 15000 });
     } catch (e) {
       if (!e || !/timeout/i.test(String(e && e.message || e))) throw e;
-      await p.goto(url, { waitUntil: 'load', timeout: 20000 });
+      await p.goto(url, { waitUntil: 'load', timeout: 30000 });
     }
+    // Give media/player iframes a moment to commit before the screenshot is
+    // captured; the page is already interactive at DOMContentLoaded.
+    await p.waitForTimeout(1200).catch(() => {});
     await settle(p);
     return stateOf(p);
   }

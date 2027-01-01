@@ -1,0 +1,29 @@
+// Probe 6: can the INPUT string be char-indexed through a function param?
+module proto6 {
+  extern "c" func input() type string
+  extern "c" func in_ptr() type int
+  extern "c" func in_len() type int
+  extern "c" func print_w(p: int, n: int) type int
+  extern "c" func out(p: int, n: int) type int
+
+  func scan(s: string, soff: int, slen: int) type int {
+    let k: int = 0
+    while k < slen {
+      print_int(s[soff + k] & 255)
+      print(",")
+      k += 1
+    }
+    print("\n")
+    return 0
+  }
+
+  func main() type int {
+    let txt = input()
+    let n = len(txt)
+    print("len="); print_int(n); print("\n")
+    print("first16 via param:")
+    scan(txt, 0, 16)
+    print("DONE\n")
+    return 0
+  }
+}

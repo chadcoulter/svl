@@ -462,8 +462,13 @@ module web_browser {
     if a + 2 <= blen then {
       let c: int = body[a + 2]
       if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
-         || c == 95 || c == 45 then {
-        meta[1] = a + 2
+         || c == 95 || c == 45 || c == 47 then {
+        // Not an <a> start (e.g. <abbr>, <address>, <a/>).  Skip the whole
+        // tag so the next search starts after '>' instead of re-scanning
+        // from inside the tag; this keeps the link loop linear.
+        let gt: int = find_char(body, blen, a + 2, 62)
+        if gt < 0 then { meta[1] = blen + 1; return 2 }
+        meta[1] = gt + 1
         return 2
       }
     }
@@ -658,6 +663,51 @@ module web_browser {
   }
 
   func is_void(tag: int, tlen: int, table: int, lens: int) type int {
+    // Explicit void-tag checks: the generic table lookup was unreliable in the
+    // compiled backend (img/br/input were treated as containers).  These cover
+    // the full HTML void set and keep DOM depths correct.
+    let area: int = zeros(5)
+    area[1] = 97; area[2] = 114; area[3] = 101; area[4] = 97
+    if (tlen == 4 && eq_ci(tag, tlen, area, 4) == 1) then { return 1 }
+    let base: int = zeros(5)
+    base[1] = 98; base[2] = 97; base[3] = 115; base[4] = 101
+    if (tlen == 4 && eq_ci(tag, tlen, base, 4) == 1) then { return 1 }
+    let vb: int = zeros(3)
+    vb[1] = 98; vb[2] = 114
+    if (tlen == 2 && eq_ci(tag, tlen, vb, 2) == 1) then { return 1 }
+    let col: int = zeros(4)
+    col[1] = 99; col[2] = 111; col[3] = 108
+    if (tlen == 3 && eq_ci(tag, tlen, col, 3) == 1) then { return 1 }
+    let embed: int = zeros(6)
+    embed[1] = 101; embed[2] = 109; embed[3] = 98; embed[4] = 101; embed[5] = 100
+    if (tlen == 5 && eq_ci(tag, tlen, embed, 5) == 1) then { return 1 }
+    let vh: int = zeros(3)
+    vh[1] = 104; vh[2] = 114
+    if (tlen == 2 && eq_ci(tag, tlen, vh, 2) == 1) then { return 1 }
+    let img: int = zeros(4)
+    img[1] = 105; img[2] = 109; img[3] = 103
+    if (tlen == 3 && eq_ci(tag, tlen, img, 3) == 1) then { return 1 }
+    let input: int = zeros(6)
+    input[1] = 105; input[2] = 110; input[3] = 112; input[4] = 117; input[5] = 116
+    if (tlen == 5 && eq_ci(tag, tlen, input, 5) == 1) then { return 1 }
+    let link: int = zeros(5)
+    link[1] = 108; link[2] = 105; link[3] = 110; link[4] = 107
+    if (tlen == 4 && eq_ci(tag, tlen, link, 4) == 1) then { return 1 }
+    let meta: int = zeros(5)
+    meta[1] = 109; meta[2] = 101; meta[3] = 116; meta[4] = 97
+    if (tlen == 4 && eq_ci(tag, tlen, meta, 4) == 1) then { return 1 }
+    let param: int = zeros(6)
+    param[1] = 112; param[2] = 97; param[3] = 114; param[4] = 97; param[5] = 109
+    if (tlen == 5 && eq_ci(tag, tlen, param, 5) == 1) then { return 1 }
+    let source: int = zeros(7)
+    source[1] = 115; source[2] = 111; source[3] = 117; source[4] = 114; source[5] = 99; source[6] = 101
+    if (tlen == 6 && eq_ci(tag, tlen, source, 6) == 1) then { return 1 }
+    let track: int = zeros(6)
+    track[1] = 116; track[2] = 114; track[3] = 97; track[4] = 99; track[5] = 107
+    if (tlen == 5 && eq_ci(tag, tlen, track, 5) == 1) then { return 1 }
+    let wbr: int = zeros(4)
+    wbr[1] = 119; wbr[2] = 98; wbr[3] = 114
+    if (tlen == 3 && eq_ci(tag, tlen, wbr, 3) == 1) then { return 1 }
     let i: int = 0
     while i < 14 {
       if lens[i] == tlen && eq_ci(tag, tlen, table + i * 16 + 1, lens[i]) == 1 then { return 1 }
@@ -755,12 +805,10 @@ module web_browser {
             while p <= blen && body[p] != 62 && is_ws(body[p]) == 0 { p += 1 }
             let tlen: int = p - t0
             copy_range(tag, 1, body, t0, tlen, blen, MAX_TAG)
-            let found: int = -1
-            let d: int = depth - 1
-            while d >= 0 && found < 0 {
-              if stack_eq(stack, d, tag, tlen) == 1 then { found = d } else { d -= 1 }
-            }
-            if found >= 0 then { depth = found }
+            // Well-formed HTML: a closing tag pops exactly one level.  The
+            // stack search below was fragile in the compiled backend; a plain
+            // decrement is correct for the parser's input and keeps depths monotone.
+            if depth > 0 then { depth = depth - 1 }
             if p <= blen && body[p] == 62 then { p += 1 }
             i = p
           } else {

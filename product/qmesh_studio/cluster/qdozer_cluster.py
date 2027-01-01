@@ -14,6 +14,7 @@ Endpoints (JSON):
   POST /solve   {smiles, time_budget_s, verify}
   POST /batch   {smiles: [...], budget_s, verify}
   POST /bench   {n, budget}  serial vs parallel on one molecule
+  POST /viz     {molecules:[{name,smiles}]} -> RDKit 3D conformers for the viewer
   GET  /demo    demo molecule set
 
 Run:
@@ -138,6 +139,45 @@ def route_key(res):
     return tuple(sorted(route.get("precursors") or []))
 
 
+def mol3d(smiles, seed=0xC0FFEE):
+    """Return heavy-atom 3D coordinates for a SMILES, or None.
+
+    RDKit builds the conformer on the hydrogen-added molecule, then the
+    coordinates for the heavy atoms are read back from the same conformer.
+    The layout is a real embedding, not a 2D drawing; the viewer only
+    rotates and scales it.
+    """
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
+
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    mh = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    params.randomSeed = int(seed) & 0x7FFFFFFF
+    if AllChem.EmbedMolecule(mh, params) != 0:
+        params.useRandomCoords = True
+        if AllChem.EmbedMolecule(mh, params) != 0:
+            return None
+    try:
+        AllChem.MMFFOptimizeMolecule(mh, maxIters=200)
+    except Exception:
+        pass
+    conf = mh.GetConformer()
+    atoms = []
+    for i in range(mol.GetNumAtoms()):
+        atom = mol.GetAtomWithIdx(i)
+        p = conf.GetAtomPosition(i)
+        atoms.append({"element": atom.GetSymbol(), "x": round(p.x, 4),
+                      "y": round(p.y, 4), "z": round(p.z, 4)})
+    bonds = []
+    for b in mol.GetBonds():
+        bonds.append({"a": b.GetBeginAtomIdx(), "b": b.GetEndAtomIdx(),
+                      "order": float(b.GetBondTypeAsDouble())})
+    return {"atoms": atoms, "bonds": bonds}
+
+
 def solve(smiles, budget=8.0, verify=False, seed=0):
     t0 = time.time()
     out = submit({"id": f"j{time.time_ns()}", "smiles": smiles, "budget": budget, "seed": seed})
@@ -260,6 +300,37 @@ class Handler(BaseHTTPRequestHandler):
                 "speedup": round(serial_s / par_s, 2) if par_s else None,
                 "nodes": len(NODES), "ok_serial": sum(1 for r in serial if r.get("ok")),
             })
+        if p.path == "/viz":
+            raw = body.get("smiles")
+            items = body.get("molecules")
+            if items is None:
+                if isinstance(raw, str):
+                    items = [{"smiles": raw}] if raw else []
+                elif isinstance(raw, list):
+                    items = [{"smiles": s} if isinstance(s, str) else s for s in raw]
+            if not isinstance(items, list):
+                return self._send(400, {"ok": False, "error": "smiles or molecules list required"})
+            out = []
+            for it in items[:32]:
+                if isinstance(it, str):
+                    it = {"smiles": it}
+                if not isinstance(it, dict):
+                    continue
+                smi = str(it.get("smiles") or "")
+                if not smi:
+                    out.append({"name": it.get("name"), "smiles": "", "ok": False,
+                                "error": "smiles required", "viz": None})
+                    continue
+                try:
+                    viz = mol3d(smi)
+                    err = None
+                except Exception as e:
+                    viz = None
+                    err = f"{type(e).__name__}: {e}"
+                out.append({"name": it.get("name") or smi, "smiles": smi,
+                            "ok": viz is not None, "error": err,
+                            "viz": viz})
+            return self._send(200, {"ok": all(m.get("ok") for m in out), "molecules": out})
         self._send(404, {"error": "not found"})
 
 

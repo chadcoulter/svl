@@ -44,6 +44,17 @@ KERNELS = [
     (REPO / "examples/qminsky_gates.svl", HERE / "site/qminsky_gates.wasm",
      {"qminsky_gates_h", "qminsky_gates_cnot", "qminsky_gates_x",
       "qminsky_gates_z", "qminsky_gates_init0"}),
+    # workgroup identity/connection database (records, authorization, snapshots)
+    (HERE / "wg_core.svl", HERE / "site/wg_core.wasm",
+     {"wg_core_wg_new", "wg_core_wg_create_user", "wg_core_wg_create_workgroup",
+      "wg_core_wg_request", "wg_core_wg_rejoin", "wg_core_wg_approve", "wg_core_wg_reject",
+      "wg_core_wg_revoke", "wg_core_wg_set_role", "wg_core_wg_add_member",
+      "wg_core_wg_role_in", "wg_core_wg_members", "wg_core_wg_pending_for",
+      "wg_core_wg_workgroups_for", "wg_core_wg_connection_get",
+      "wg_core_wg_user_get", "wg_core_wg_workgroup_get",
+      "wg_core_wg_user_by_auth", "wg_core_wg_workgroups_all",
+      "wg_core_wg_connections_for", "wg_core_wg_save", "wg_core_wg_load",
+      "wg_core_wg_new"}),
 ]
 
 

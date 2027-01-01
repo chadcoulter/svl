@@ -1,0 +1,10 @@
+// layout_test: pass string literals of different lengths, dump layout
+module layout_test {
+  extern "c" func probe_str(p: string) type int
+  func main() type int {
+    probe_str("AB")
+    probe_str("Nmap scan report for")
+    probe_str("10.1.1.1")
+    return 0
+  }
+}

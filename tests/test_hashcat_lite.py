@@ -199,6 +199,7 @@ def test_memory_does_not_grow_over_1m_candidates():
     )
     assert rc == 1
     assert b"NOT FOUND" in out
+    assert maxrss > 0
     assert maxrss < 300 * 1024
 
 

@@ -1,0 +1,39 @@
+// Probe 5: string param indexing (literal) + zeros buffer through int params.
+module proto5 {
+  extern "c" func input() type string
+  extern "c" func in_ptr() type int
+  extern "c" func in_len() type int
+  extern "c" func print_w(p: int, n: int) type int
+  extern "c" func out(p: int, n: int) type int
+
+  func peek(needle: string) type int {
+    let k: int = 0
+    while k < 6 {
+      print_int(needle[k] & 255)
+      print(" ")
+      k += 1
+    }
+    print("\n")
+    return 0
+  }
+
+  func zread(buf: int) type int {
+    return buf[0]
+  }
+
+  func zwrite(buf: int, v: int) type int {
+    buf[0] = v
+    return 0
+  }
+
+  func main() type int {
+    print("peek router:"); peek("router"); print("\n")
+    print("peek abc:"); peek("abc"); print("\n")
+    let z: int = zeros(16)
+    zwrite(z, 77)
+    print("zread via param="); print_int(zread(z)); print("\n")
+    print("z[0] direct="); print_int(z[0]); print("\n")
+    print("DONE\n")
+    return 0
+  }
+}

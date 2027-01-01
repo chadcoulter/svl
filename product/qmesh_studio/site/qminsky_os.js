@@ -1630,9 +1630,9 @@ class Window {
     this.el.innerHTML = `
       <div class="titlebar">
         <div class="win-dots">
-          <button class="win-dot min" type="button" title="Minimize" aria-label="Minimize window">_</button>
-          <button class="win-dot max" type="button" title="Maximize" aria-label="Maximize or restore window">▢</button>
-          <button class="win-dot close" type="button" title="Close" aria-label="Close window">×</button>
+          <button class="win-dot min" type="button" title="Minimize" aria-label="Minimize window"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.5 6h7" /></svg></button>
+          <button class="win-dot max" type="button" title="Maximize" aria-label="Maximize or restore window"><svg viewBox="0 0 12 12" aria-hidden="true"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1" /></svg></button>
+          <button class="win-dot close" type="button" title="Close" aria-label="Close window"><svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 3l6 6M9 3l-6 6" /></svg></button>
         </div>
         <div class="win-title"><span style="color:var(--cyan);margin-right:6px">${esc(app.icon || '▪')}</span>${esc(app.label || app.name)}</div>
       </div>
@@ -1640,6 +1640,24 @@ class Window {
     `;
     this.body = this.el.querySelector('.window-body');
     this.titlebar = this.el.querySelector('.titlebar');
+    /* In-app help: a ? button in the titlebar opens a panel with what the
+       app does and how to drive it. It is per-window, so it never leaves
+       the app's own frame. */
+    this.helpBtn = document.createElement('button');
+    this.helpBtn.className = 'win-help';
+    this.helpBtn.type = 'button';
+    this.helpBtn.textContent = '?';
+    this.helpBtn.title = `Help: ${app.label || app.name}`;
+    this.helpBtn.setAttribute('aria-label', `Help for ${app.label || app.name}`);
+    this.titlebar.appendChild(this.helpBtn);
+    this.helpBtn.addEventListener('click', (e) => { e.stopPropagation(); this.toggleHelp(); });
+    this.makeHelpPanel();
+    this.el.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.helpPanel && !this.helpPanel.hidden) {
+        e.stopPropagation();
+        this.hideHelp();
+      }
+    });
     const handle = document.createElement('div');
     handle.className = 'resize-handle';
     handle.title = 'Resize window';
@@ -1661,6 +1679,43 @@ class Window {
     max.addEventListener('click', (e) => { e.stopPropagation(); this.toggleMaximize(); });
     close.addEventListener('click', (e) => { e.stopPropagation(); closeWindow(this); });
   }
+  makeHelpPanel() {
+    if (this.helpPanel) return;
+    const panel = document.createElement('div');
+    panel.className = 'app-help-panel';
+    panel.hidden = true;
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', `Help for ${this.app.label || this.app.name}`);
+    panel.innerHTML =
+      `<div class="ahp-head">` +
+        `<span class="ahp-ico" aria-hidden="true">${esc(this.app.icon || '▪')}</span>` +
+        `<strong>Help: ${esc(this.app.label || this.app.name)}</strong>` +
+        `<button type="button" class="ahp-close" aria-label="Close help">×</button>` +
+      `</div>` +
+      `<div class="ahp-body"></div>`;
+    this.el.appendChild(panel);
+    this.helpPanel = panel;
+    this.helpBody = panel.querySelector('.ahp-body');
+    panel.querySelector('.ahp-close').addEventListener('click', (e) => { e.stopPropagation(); this.hideHelp(); });
+  }
+
+  toggleHelp() {
+    if (!this.helpPanel) this.makeHelpPanel();
+    if (!this.helpPanel.hidden) { this.hideHelp(); return; }
+    /* Dynamic text passes through esc(); the row labels are static. */
+    const html = appHelpRows(this.app.name, this.app).map(([k, v]) =>
+      `<div class="ahp-row"><span class="ahp-k">${esc(k)}</span><p>${esc(v)}</p></div>`
+    ).join('');
+    this.helpBody.innerHTML = html;
+    this.helpPanel.hidden = false;
+    const close = this.helpPanel.querySelector('.ahp-close');
+    if (close) close.focus();
+  }
+
+  hideHelp() {
+    if (this.helpPanel) this.helpPanel.hidden = true;
+  }
+
   currentRect() {
     return {
       left: this.el.offsetLeft,
@@ -2670,7 +2725,8 @@ const HELP = {
   ps: 'process table',
   kill: 'terminate a process or job: kill <pid|name|%job>',
   mem: 'OS and qsim memory: mem',
-  field: 'live qsim wallpaper: field on|off|status',
+  field: 'desktop background / field renderer: field on|off|status',
+  bg: 'desktop background: bg aurora|field|status',
   '3d': 'spatial desktop: 3d on|off|toggle|status',
   nebula: 'open the live 3D state field',
   retro: 'qdozer retro cluster: retro [solve <smiles>|status]',
@@ -3736,17 +3792,29 @@ Object.assign(OS.commands, {
     const sub = (tokens[1] || 'status').toLowerCase();
     if (!F) return [L('field: renderer not loaded (field_core.js)', 'err')];
     if (sub === 'on' || sub === 'off') {
-      F.setEnabled(sub === 'on');
-      return [L(`field ${sub} · live qsim amplitudes drive the wallpaper`, 'ok')];
+      // The 2D field and the Aurora background share the wallpaper slot.
+      setDesktopBackground(sub === 'on' ? 'field' : 'aurora');
+      const s = F.stats();
+      return [
+        L(`desktop background: ${sub === 'on' ? 'field' : 'aurora'} · field renderer ${s.enabled ? 'on' : 'off'}`, 'ok'),
+        L('live qsim amplitudes drive the current wallpaper', 'dim'),
+      ];
     }
     if (sub === 'status' || sub === 'stats') {
       const s = F.stats();
       return [
-        L(`field: ${s.enabled ? 'on' : 'off'} · webgl2 ${s.webgl2 ? 'yes' : 'no'} · ${s.fps} fps · ${s.canvas || '—'}`, 'ok'),
+        L(`desktop: ${currentBackground()} · field renderer ${s.enabled ? 'on' : 'off'} · webgl2 ${s.webgl2 ? 'yes' : 'no'} · ${s.fps} fps · ${s.canvas || '—'}`, 'ok'),
         L(`live amps per tick: ${s.amps || 'none'} · shader errors: ${s.errors.length ? s.errors[0] : 'none'}`, 'dim'),
       ];
     }
     return [L('usage: field on|off|status', 'dim')];
+  },
+  bg: (tokens) => {
+    const sub = (tokens[1] || 'status').toLowerCase();
+    if (sub === 'status') return [L(`desktop background: ${currentBackground()}`, 'ok')];
+    if (sub !== 'aurora' && sub !== 'field' && sub !== 'nebula') return [L('usage: bg aurora|field|status', 'dim')];
+    const m = setDesktopBackground(sub === 'nebula' ? 'aurora' : sub);
+    return [L(`desktop background: ${m}`, 'ok')];
   },
   df: (tokens, sh) => {
     const used = fsUsage();
@@ -6861,6 +6929,8 @@ function makeRealBrowserApp(opts = {}) {
   // the active tab changes mid-flight.
   let tabs = [];
   let activeTabId = null;
+  // App-scope accessor used by the navigation/input handlers (outside mount).
+  const activeTab = () => tabs.find((t) => t.id === activeTabId) || null;
   let tabSeq = 0;
   let tabGen = 0;
   let lastActiveTabId = null;
@@ -7175,6 +7245,30 @@ function makeRealBrowserApp(opts = {}) {
     return s;
   };
 
+  // Per-tab engine session. Defined at the app scope (not inside mount) so
+  // the top-level navigation/input handlers can use the active tab's session.
+  // The first tab reuses the shared warm session; later tabs get a page in the
+  // same browser context, matching the tab strip's cookie/storage model.
+  const ensureTabSession = async (t) => {
+    if (!t) return null;
+    if (t.sess) return t.sess;
+    if (!window.TinyBrowserApp.openPage) throw new Error('tinybrowser page API unavailable');
+    let donor = tabs.find((x) => x.sess);
+    if (!donor) {
+      await ensure();
+      donor = tabs.find((x) => x.id === activeTabId) || tabs[0];
+      if (donor && !donor.sess) donor.sess = session;
+    }
+    const pg0 = donor && donor.sess && donor.sess.page;
+    const ctx = pg0 && typeof pg0.context === 'function' ? pg0.context() : null;
+    if (!ctx) throw new Error('no browser context for a new tab');
+    const pg = await ctx.newPage();
+    const s = await window.TinyBrowserApp.openPage(ctx, pg);
+    if (pageW > 1 && pageH > 1) await s.setViewport(pageW, pageH);
+    t.sess = s;
+    return s;
+  };
+
   const updateStatus = () => {
     if (!statusEl) return;
     const bits = [];
@@ -7440,6 +7534,226 @@ function makeRealBrowserApp(opts = {}) {
     }, 700);
   };
 
+  const isYouTubeUrl = (raw) => {
+    try {
+      const u = new URL(String(raw || '').trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      const host = u.hostname.toLowerCase();
+      return host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' || host === 'youtube-nocookie.com' || host === 'www.youtube-nocookie.com' || host === 'youtu.be';
+    } catch (e) { return false; }
+  };
+
+  const MEDIA_BAR_ID = 'qminsky-media-bar';
+  const MEDIA_AUDIO_ID = 'qminsky-media-audio';
+  const YT_OVERLAY_ID = 'qminsky-yt-overlay';
+  const YT_FRAME_ID = 'qminsky-yt-frame';
+  let mediaAudio = null;
+  let mediaBar = null;
+  let ytOverlay = null;
+  let ytFrame = null;
+
+  const mediaFmt = (sec) => {
+    if (!Number.isFinite(sec) || sec < 0) sec = 0;
+    const s = Math.floor(sec % 60);
+    const m = Math.floor((sec / 60) % 60);
+    const h = Math.floor(sec / 3600);
+    const pad = (n) => String(n).padStart(2, '0');
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
+  };
+
+  const mediaTitle = (raw) => {
+    try {
+      const u = new URL(String(raw || '').trim());
+      const last = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || 'audio');
+      return last.replace(/\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus|weba|wma)$/i, '') || 'Audio';
+    } catch (e) { return 'Audio'; }
+  };
+
+  const youtubeId = (raw) => {
+    try {
+      const u = new URL(String(raw || '').trim());
+      const host = u.hostname.toLowerCase();
+      if (host === 'youtu.be') {
+        const id = u.pathname.replace(/^\/+/, '').split('/')[0];
+        return id || null;
+      }
+      if (host === 'youtube.com' || host === 'www.youtube.com' || host === 'm.youtube.com' || host === 'music.youtube.com' || host === 'youtube-nocookie.com' || host === 'www.youtube-nocookie.com') {
+        if (u.pathname === '/watch' || u.pathname === '/watch/') {
+          return u.searchParams.get('v') || u.searchParams.get('V') || u.searchParams.get('id') || u.searchParams.get('video_id');
+        }
+        const m = u.pathname.match(/^\/(?:embed|shorts|v|live)\/([^/?#]+)/);
+        if (m) return m[1];
+      }
+    } catch (e) {}
+    return null;
+  };
+
+  const stopMedia = () => {
+    if (mediaAudio) {
+      try { mediaAudio.pause(); } catch (e) {}
+      try { mediaAudio.removeAttribute('src'); mediaAudio.load(); } catch (e) {}
+    }
+    if (ytFrame) { try { ytFrame.removeAttribute('src'); } catch (e) {} }
+    if (ytOverlay) ytOverlay.style.display = 'none';
+    if (mediaBar) mediaBar.style.display = 'none';
+  };
+
+  const updateMediaBar = () => {
+    if (!mediaBar || !mediaAudio) return;
+    const play = mediaBar.querySelector('[data-media-play]');
+    const seek = mediaBar.querySelector('[data-media-seek]');
+    const time = mediaBar.querySelector('[data-media-time]');
+    if (play) play.textContent = mediaAudio.paused ? '▶' : '❚❚';
+    if (time) time.textContent = `${mediaFmt(mediaAudio.currentTime)} / ${mediaFmt(mediaAudio.duration)}`;
+    if (seek && Number.isFinite(mediaAudio.duration) && mediaAudio.duration > 0) {
+      seek.value = String((mediaAudio.currentTime / mediaAudio.duration) * 1000);
+    }
+  };
+
+  const ensureMediaBar = () => {
+    if (mediaBar && mediaBar.isConnected) return mediaBar;
+    mediaBar = document.createElement('div');
+    mediaBar.id = MEDIA_BAR_ID;
+    mediaBar.style.cssText = 'position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:2147483646;display:none;align-items:center;gap:10px;padding:10px 12px;background:#111;color:#fff;border:1px solid #444;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.45);font:13px/1.2 system-ui,sans-serif;width:min(680px,calc(100vw - 24px))';
+    mediaBar.innerHTML = '<button data-media-play title="Play/Pause" style="min-width:34px">▶</button>' +
+      '<input data-media-seek type="range" min="0" max="1000" value="0" style="flex:1;min-width:80px">' +
+      '<span data-media-time style="font-variant-numeric:tabular-nums;min-width:96px;text-align:center">0:00 / 0:00</span>' +
+      '<span data-media-title style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:.85">Audio</span>' +
+      '<input data-media-volume type="range" min="0" max="1" step="0.01" value="1" style="width:80px">' +
+      '<button data-media-mute title="Mute">🔊</button>' +
+      '<button data-media-close title="Close">✕</button>';
+    document.body.appendChild(mediaBar);
+    mediaBar.querySelector('[data-media-play]').addEventListener('click', () => {
+      if (!mediaAudio) return;
+      if (mediaAudio.paused) {
+        let p = null;
+        try { p = mediaAudio.play(); } catch (e) { p = null; }
+        if (p && typeof p.then === 'function') {
+          p.then(() => {
+            if (statusEl) statusEl.textContent = 'Audio playing inside QMinSky OS.';
+          }).catch(() => {
+            if (statusEl) statusEl.textContent = 'Audio: play was blocked. Press Play in the player.';
+          });
+        } else if (statusEl) {
+          statusEl.textContent = 'Audio: could not start playback.';
+        }
+      } else {
+        mediaAudio.pause();
+      }
+    });
+    mediaBar.querySelector('[data-media-seek]').addEventListener('input', (e) => {
+      if (!mediaAudio || !Number.isFinite(mediaAudio.duration)) return;
+      mediaAudio.currentTime = (Number(e.target.value) / 1000) * mediaAudio.duration;
+    });
+    mediaBar.querySelector('[data-media-volume]').addEventListener('input', (e) => {
+      if (!mediaAudio) return;
+      mediaAudio.volume = Number(e.target.value);
+      mediaAudio.muted = mediaAudio.volume === 0;
+    });
+    mediaBar.querySelector('[data-media-mute]').addEventListener('click', () => {
+      if (!mediaAudio) return;
+      mediaAudio.muted = !mediaAudio.muted;
+      mediaBar.querySelector('[data-media-mute]').textContent = mediaAudio.muted ? '🔇' : '🔊';
+    });
+    mediaBar.querySelector('[data-media-close]').addEventListener('click', stopMedia);
+    return mediaBar;
+  };
+
+  const ensureMediaAudio = () => {
+    if (mediaAudio && mediaAudio.isConnected) return mediaAudio;
+    mediaAudio = document.createElement('audio');
+    mediaAudio.id = MEDIA_AUDIO_ID;
+    mediaAudio.preload = 'auto';
+    mediaAudio.style.display = 'none';
+    mediaAudio.addEventListener('timeupdate', updateMediaBar);
+    mediaAudio.addEventListener('play', updateMediaBar);
+    mediaAudio.addEventListener('pause', updateMediaBar);
+    mediaAudio.addEventListener('ended', updateMediaBar);
+    mediaAudio.addEventListener('error', () => {
+      if (statusEl) statusEl.textContent = 'Audio: could not play this file.';
+    });
+    document.body.appendChild(mediaAudio);
+    return mediaAudio;
+  };
+
+  const ensureYouTubeOverlay = () => {
+    if (ytOverlay && ytOverlay.isConnected) return ytOverlay;
+    ytOverlay = document.createElement('div');
+    ytOverlay.id = YT_OVERLAY_ID;
+    ytOverlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.82);padding:24px';
+    const box = document.createElement('div');
+    box.style.cssText = 'position:relative;width:min(1100px,96vw);aspect-ratio:16/9;background:#000;border-radius:10px;overflow:hidden;box-shadow:0 20px 80px rgba(0,0,0,.7)';
+    ytFrame = document.createElement('iframe');
+    ytFrame.id = YT_FRAME_ID;
+    ytFrame.style.cssText = 'width:100%;height:100%;border:0;display:block';
+    ytFrame.allow = 'autoplay; encrypted-media; picture-in-picture; fullscreen';
+    ytFrame.setAttribute('allowfullscreen', '');
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.textContent = '✕ Close';
+    close.style.cssText = 'position:absolute;top:10px;right:10px;z-index:2;padding:6px 10px;border:0;border-radius:6px;background:rgba(0,0,0,.65);color:#fff;cursor:pointer;font:13px system-ui,sans-serif';
+    close.addEventListener('click', () => {
+      if (ytFrame) ytFrame.removeAttribute('src');
+      if (ytOverlay) ytOverlay.style.display = 'none';
+    });
+    box.appendChild(ytFrame);
+    box.appendChild(close);
+    ytOverlay.appendChild(box);
+    document.body.appendChild(ytOverlay);
+    return ytOverlay;
+  };
+
+  const AUDIO_EXT = /\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus|weba|wma)$/i;
+  const isAudioUrl = (raw) => {
+    try {
+      const u = new URL(String(raw || '').trim());
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+      return AUDIO_EXT.test(u.pathname);
+    } catch (e) { return false; }
+  };
+
+  const playAudioInApp = (raw) => {
+    const parsed = normalizeBrowserUrl(raw);
+    if (parsed.error) { if (statusEl) statusEl.textContent = parsed.error; return false; }
+    if (!isAudioUrl(parsed.url)) { if (statusEl) statusEl.textContent = 'Not an audio file URL.'; return false; }
+    stopMedia();
+    const a = ensureMediaAudio();
+    a.src = parsed.url;
+    a.currentTime = 0;
+    a.volume = 1;
+    a.muted = false;
+    const bar = ensureMediaBar();
+    bar.style.display = 'flex';
+    bar.querySelector('[data-media-title]').textContent = mediaTitle(parsed.url);
+    updateMediaBar();
+    if (statusEl) statusEl.textContent = 'Starting audio inside QMinSky OS.';
+    let p = null;
+    try { p = a.play(); } catch (e) { p = null; }
+    if (p && typeof p.then === 'function') {
+      p.then(() => {
+        if (statusEl) statusEl.textContent = 'Audio playing inside QMinSky OS.';
+      }).catch(() => {
+        if (statusEl) statusEl.textContent = 'Audio: play was blocked. Press Play in the player.';
+      });
+    } else if (statusEl) {
+      statusEl.textContent = 'Audio: could not start playback.';
+    }
+    return true;
+  };
+
+  const playYouTubeInApp = (raw) => {
+    const parsed = normalizeBrowserUrl(raw);
+    if (parsed.error) { if (statusEl) statusEl.textContent = parsed.error; return false; }
+    const id = youtubeId(parsed.url);
+    if (!id) { if (statusEl) statusEl.textContent = 'Not a YouTube video URL. Use a /watch?v=, youtu.be/, /shorts/, /live/ or /embed/ link.'; return false; }
+    stopMedia();
+    const overlay = ensureYouTubeOverlay();
+    ytFrame.src = 'https://www.youtube.com/embed/' + encodeURIComponent(id) + '?rel=0&enablejsapi=1&playsinline=1';
+    overlay.style.display = 'flex';
+    if (statusEl) statusEl.textContent = 'YouTube loaded inside QMinSky OS. Press Play in the embedded player.';
+    return true;
+  };
+
   const go = async (raw, add = true, restoreScroll = null) => {
     let input = String(raw || '');
     const trimmed = input.trim();
@@ -7452,6 +7766,17 @@ function makeRealBrowserApp(opts = {}) {
     const parsed = normalizeBrowserUrl(input);
     if (parsed.error) { if (statusEl) statusEl.textContent = parsed.error; return; }
     let url = parsed.url;
+    // YouTube and direct audio files are played by this window's own media
+    // pipeline. Do not navigate away or open a separate browser tab: the OS
+    // is the only browser surface in the real deployment.
+    if (isYouTubeUrl(url)) {
+      if (playYouTubeInApp(url)) return;
+      return;
+    }
+    if (isAudioUrl(url)) {
+      if (playAudioInApp(url)) return;
+      return;
+    }
     if (restoreScroll && Number.isFinite(restoreScroll.x) && Number.isFinite(restoreScroll.y)) {
       pendingScroll = { x: restoreScroll.x, y: restoreScroll.y };
       historyRestore = true;
@@ -7489,7 +7814,7 @@ function makeRealBrowserApp(opts = {}) {
     if (statusEl) statusEl.textContent = `loading ${url} …`;
     try {
       dbg('ensure');
-      let s = await ensure();
+      let s = await ensureTabSession(activeTab());
       if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
       dbg('ensure done');
       s = await syncViewport(s);
@@ -7565,7 +7890,7 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const reload = async () => {
-    const s = await ensure();
+    const s = await ensureTabSession(activeTab());
     const myTabId = activeTabId;
     const mt = ++token;
     try {
@@ -7613,7 +7938,7 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const clickAt = async (x, y) => {
-    const s = await ensure();
+    const s = await ensureTabSession(activeTab());
     const myTabId = activeTabId;
     const before = current;
     const mt = ++token;
@@ -7626,7 +7951,7 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const typeAt = async (text) => {
-    const s = await ensure();
+    const s = await ensureTabSession(activeTab());
     const myTabId = activeTabId;
     const before = current;
     const mt = ++token;
@@ -7639,7 +7964,7 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const pressAt = async (key) => {
-    const s = await ensure();
+    const s = await ensureTabSession(activeTab());
     const myTabId = activeTabId;
     const before = current;
     const mt = ++token;
@@ -7652,7 +7977,7 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   const scrollAt = async (dx, dy) => {
-    const s = await ensure();
+    const s = await ensureTabSession(activeTab());
     const myTabId = activeTabId;
     const st = await s.scroll(dx, dy);
     if (activeTabId !== myTabId) { markTabStale(myTabId); return; }
@@ -7673,6 +7998,7 @@ function makeRealBrowserApp(opts = {}) {
   };
 
   function mount(body, win) {
+    body.classList.add('browser-real-body');
     // Browsers need the full workspace; the OS default window is small.
     const winEl = body.closest('.window');
     if (winEl) {
@@ -7687,7 +8013,7 @@ function makeRealBrowserApp(opts = {}) {
         const m = w.querySelector('.win-dot.max');
         if (m) { m.click(); return; }
       }
-      if (++maxTries < 40) setTimeout(tryMax, 50);
+      if (++maxTries < 60) setTimeout(tryMax, 500);
     };
     setTimeout(tryMax, 0);
     // ---- tabs -----------------------------------------------------------
@@ -7819,28 +8145,6 @@ function makeRealBrowserApp(opts = {}) {
       tabstripEl.appendChild(frag);
     };
     refreshTabLabels = renderTabs;
-
-    // Create a page in the window context (or a fresh context for the first
-    // tab). The ad-block route is installed on that context, so every tab in
-    // the window inherits it.
-    const ensureTabSession = async (t) => {
-      if (t.sess) return t.sess;
-      if (!window.TinyBrowserApp.openPage) throw new Error('tinybrowser page API unavailable');
-      let donor = tabs.find((x) => x.sess);
-      if (!donor) {
-        await ensure();
-        donor = activeTab();
-        if (donor && !donor.sess) donor.sess = session;
-      }
-      const pg0 = donor && donor.sess && donor.sess.page;
-      const ctx = pg0 && typeof pg0.context === 'function' ? pg0.context() : null;
-      if (!ctx) throw new Error('no browser context for a new tab');
-      const pg = await ctx.newPage();
-      const s = await window.TinyBrowserApp.openPage(ctx, pg);
-      if (pageW > 1 && pageH > 1) await s.setViewport(pageW, pageH);
-      t.sess = s;
-      return s;
-    };
 
     // Reconcile a tab whose navigation was dropped by a tab switch: the
     // engine page already moved, so fold the real URL/title/screenshot back
@@ -8005,14 +8309,14 @@ function makeRealBrowserApp(opts = {}) {
         <button class="btn ghost" data-forward title="Forward">→</button>
         <input class="input grow" data-url placeholder="Search or enter address" spellcheck="false" aria-label="URL" />
         <button class="btn primary" data-go>Go</button>
+        <button class="btn ghost" data-yt-tab title="Play YouTube inside QMinSky OS">YouTube</button>
+        <button class="btn ghost" data-sound title="Play audio with sound inside QMinSky OS (YouTube or an audio file)">🔊 Sound</button>
         <button class="btn ghost" data-reload title="Reload">⟳</button>
         <button class="btn ghost" data-zoom-out title="Zoom out">−</button>
         <span class="dim" data-zoom-label title="Click to reset zoom">100%</span>
         <button class="btn ghost" data-zoom-in title="Zoom in">+</button>
         <button class="btn ghost" data-svl title="SVL text/links/forms">SVL</button>
         <button class="btn ghost" data-new title="New tab (Ctrl+T)">+</button>
-        <input class="input" data-find placeholder="Find" style="width:130px" aria-label="Find in page" />
-        <button class="btn ghost" data-findgo title="Find">Find</button>
       </div>
       <div style="display:flex;gap:6px;align-items:center;padding:4px 8px;border-bottom:1px solid var(--line);flex:0 0 auto;background:var(--bg-2);flex-wrap:wrap">
         <button class="btn ghost" data-star title="Bookmark this page (Ctrl+D)">☆</button>
@@ -8020,6 +8324,8 @@ function makeRealBrowserApp(opts = {}) {
         <button class="btn ghost" data-history-title title="History (Ctrl+H)">🕘 History</button>
         <button class="btn ghost" data-adblock title="Block ad/tracker requests (Ctrl+Shift+A)">Ad block: on</button>
         <button class="btn ghost" data-install title="Install this site as an app">⤓ Install</button>
+        <input class="input" data-find placeholder="Find" style="width:130px" aria-label="Find in page" />
+        <button class="btn ghost" data-findgo title="Find">Find</button>
         <span class="dim" style="flex:1 1 240px;font-size:11px">Ctrl+T new tab · Ctrl+W close tab · Ctrl+Shift+O new window · Ctrl+D bookmark · Ctrl+H history · Ctrl+F find · Ctrl+Shift+A ads</span>
       </div>
       <div class="dim" data-status style="padding:4px 10px;border-bottom:1px solid var(--line);font-size:11.5px;flex:0 0 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">New Tab — enter a URL above and press Go</div>
@@ -8055,6 +8361,8 @@ function makeRealBrowserApp(opts = {}) {
     zoomLabelEl = body.querySelector('[data-zoom-label]');
     zoomInEl = body.querySelector('[data-zoom-in]');
     goEl = body.querySelector('[data-go]');
+    const ytTabEl = body.querySelector('[data-yt-tab]');
+    const soundEl = body.querySelector('[data-sound]');
     startEl = body.querySelector('[data-start]');
     newEl = body.querySelector('[data-new]');
     findEl = body.querySelector('[data-find]');
@@ -8237,6 +8545,19 @@ function makeRealBrowserApp(opts = {}) {
     });
 
     goEl.addEventListener('click', () => go(urlEl.value, true));
+    if (ytTabEl) ytTabEl.addEventListener('click', () => playYouTubeInApp(urlEl.value));
+    if (soundEl) soundEl.addEventListener('click', () => {
+      const raw = (urlEl && urlEl.value) || current;
+      if (isYouTubeUrl(raw)) {
+        playYouTubeInApp(raw);
+        return;
+      }
+      if (isAudioUrl(raw)) {
+        playAudioInApp(raw);
+        return;
+      }
+      if (statusEl) statusEl.textContent = 'Sound: play a YouTube URL or an audio file (.mp3, .wav, .ogg, .m4a, .flac) inside QMinSky OS.';
+    });
     reloadEl.addEventListener('click', () => reload());
     if (zoomOutEl) zoomOutEl.addEventListener('click', () => setZoom(zoom / 1.1));
     if (zoomInEl) zoomInEl.addEventListener('click', () => setZoom(zoom * 1.1));
@@ -8427,6 +8748,173 @@ function makeRealBrowserApp(opts = {}) {
       hindex = 0;
       scrolls = [{ x: 0, y: 0 }];
     }
+    // Debug/control hook used by the OS console and by automated checks. The
+    // active tab's Playwright page is exposed so callers can verify real media
+    // playback (video elements, readyState, currentTime) instead of guessing
+    // from the screenshot.
+    const activeSession = () => {
+      const t = tabs.find((x) => x.id === activeTabId);
+      return (t && t.sess) || null;
+    };
+    const videoInfo = (v) => ({
+      src: v.currentSrc || v.src || '',
+      paused: v.paused,
+      readyState: v.readyState,
+      networkState: v.networkState,
+      duration: Number.isFinite(v.duration) ? v.duration : null,
+      currentTime: v.currentTime,
+      videoWidth: v.videoWidth,
+      videoHeight: v.videoHeight,
+      muted: v.muted,
+      autoplay: v.autoplay,
+    });
+    const mediaInfo = (el) => ({
+      tag: el && el.tagName ? el.tagName.toLowerCase() : '',
+      src: el.currentSrc || el.src || '',
+      paused: !!el.paused,
+      readyState: el.readyState,
+      networkState: el.networkState,
+      duration: Number.isFinite(el.duration) ? el.duration : null,
+      currentTime: el.currentTime,
+      muted: !!el.muted,
+      volume: el.volume,
+      autoplay: !!el.autoplay,
+    });
+    const collectMedia = async (page) => {
+      const items = [];
+      try {
+        for (const f of await page.frames()) {
+          for (const sel of ['video', 'audio']) {
+            let n = 0;
+            try { n = await f.locator(sel).count().catch(() => 0); } catch (e) { n = 0; }
+            for (let i = 0; i < n; i++) {
+              try {
+                const st = await f.locator(sel).nth(i).evaluate(mediaInfo).catch(() => null);
+                if (st) items.push({frame: f.url(), selector: sel, ...st, audible: !st.muted && st.volume > 0 && !st.paused});
+              } catch (e) {}
+            }
+          }
+        }
+      } catch (e) {}
+      return items;
+    };
+    const frameVideo = async (frame) => {
+      try {
+        const n = await frame.locator('video').count();
+        if (!n) return null;
+        return await frame.locator('video').first().evaluate(videoInfo);
+      } catch (e) {
+        return {error: String((e && e.message) || e)};
+      }
+    };
+    const inspectPage = async () => {
+      const s = activeSession();
+      if (!s) return {err: 'no active tab session'};
+      const page = s.page;
+      const top = await page.evaluate(() => {
+        const vid = (v) => ({
+          src: v.currentSrc || v.src || '',
+          paused: v.paused,
+          readyState: v.readyState,
+          networkState: v.networkState,
+          duration: Number.isFinite(v.duration) ? v.duration : null,
+          currentTime: v.currentTime,
+          videoWidth: v.videoWidth,
+          videoHeight: v.videoHeight,
+          muted: v.muted,
+          autoplay: v.autoplay,
+        });
+        return {
+          url: location.href,
+          title: document.title,
+          readyState: document.readyState,
+          videos: Array.from(document.querySelectorAll('video')).map(vid),
+        };
+      }).catch((e) => ({error: String((e && e.message) || e)}));
+      let frames = [];
+      try {
+        frames = await Promise.all((await page.frames()).map(async (f) => {
+          const v = await frameVideo(f);
+          return v ? {url: f.url(), video: v} : null;
+        }));
+      } catch (e) {}
+      return {top, frames: frames.filter(Boolean)};
+    };
+    window.__qmsBrowser = {
+      get session() { return activeSession(); },
+      get url() { return current; },
+      get activeTabId() { return activeTabId; },
+      get tabs() {
+        return tabs.map((t) => ({
+          id: t.id,
+          lastUrl: t.lastUrl,
+          hasSession: !!t.sess,
+          pageUrl: t.sess ? (() => { try { return t.sess.page.url(); } catch (e) { return 'err'; } })() : null,
+        }));
+      },
+      inspect: inspectPage,
+      openYouTube: (url) => playYouTubeInApp(url),
+      playAudio: (url) => playAudioInApp(url),
+      async goto(url) { return go(url, true); },
+      async shot() {
+        const s = activeSession();
+        return s ? s.screenshot() : null;
+      },
+      async capture() {
+        const s = activeSession();
+        if (!s) return {err: 'no active tab session'};
+        const data = await s.screenshot();
+        const img = document.createElement('img');
+        img.id = 'engine-shot';
+        img.src = data;
+        img.style.cssText = 'position:fixed;inset:0;width:100vw;height:100vh;object-fit:contain;background:#000;z-index:2147483647';
+        document.body.textContent = '';
+        document.body.appendChild(img);
+        return {ok: true, bytes: data.length};
+      },
+      async setViewport(w, h) {
+        const s = activeSession();
+        if (!s) return {err: 'no active tab session'};
+        await s.setViewport(Math.max(1, Math.floor(w)), Math.max(1, Math.floor(h)));
+        return {w: Math.floor(w), h: Math.floor(h)};
+      },
+      audio() {
+        const s = activeSession();
+        if (!s) return Promise.resolve({err: 'no active tab session'});
+        return collectMedia(s.page).then((frames) => ({frames, audible: frames.some((m) => m.audible)}));
+      },
+      async play(options = {}) {
+        const s = activeSession();
+        if (!s) return {err: 'no active tab session'};
+        const page = s.page;
+        const opts = options || {};
+        const muted = !!opts.muted;
+        const volume = Math.min(1, Math.max(0, Number.isFinite(+opts.volume) ? +opts.volume : 1));
+        const played = [];
+        try {
+          for (const f of await page.frames()) {
+            for (const sel of ['video', 'audio']) {
+              const n = await f.locator(sel).count().catch(() => 0);
+              if (!n) continue;
+              try {
+                const res = await f.locator(sel).first().evaluate((el) => {
+                  try { el.muted = muted; el.volume = volume; } catch (e) {}
+                  return el.play().then(() => 'playing', (e) => 'rejected: ' + ((e && e.message) || e));
+                });
+                played.push({url: f.url(), selector: sel, result: res, muted, volume});
+              } catch (e) {
+                played.push({url: f.url(), selector: sel, error: String((e && e.message) || e)});
+              }
+            }
+          }
+        } catch (e) {
+          return {err: String((e && e.message) || e), played};
+        }
+        await new Promise((r) => setTimeout(r, 2500));
+        const frames = await collectMedia(page);
+        return {played, frames, audible: frames.some((m) => m.audible), page: await inspectPage()};
+      },
+    };
     initTabs();
   }
 
@@ -10443,6 +10931,7 @@ const DESKTOP_APPS = [
   { name: 'vault', label: 'Vault', icon: '▣' },
   { name: 'audit', label: 'Audit Ledger', icon: '◈' },
   { name: 'circuits', label: 'Circuit Studio', icon: '⌁' },
+  { name: 'interference', label: 'Interference', icon: '◈' },
   { name: 'mission', label: 'Mission Runner', icon: '▦' },
   { name: 'chaos', label: 'Chaos Mode', icon: '✹' },
   { name: 'vault-cluster', label: 'Vault Cluster', icon: '⛓' },
@@ -10462,12 +10951,12 @@ const DESKTOP_APPS = [
 const DESKTOP_GROUPS = [
   { label: 'System', appIds: ['workgroups', 'terminal', 'browser', 'filemanager', 'sysinfo', 'vnc', 'nmap'] },
   { label: 'Demos', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
-  { label: 'Quantum', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { label: 'Quantum', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'interference', 'mission'] },
 ];
 
 const START_GROUPS = [
   { id: 'demos', label: 'Demos', icon: '✹', appIds: ['chaos', 'vault-cluster', 'qkd', 'qkdlink', 'grover', 'snapshot', 'scheduler', 'selfheal', 'collab', 'cluster', 'raft'] },
-  { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'mission'] },
+  { id: 'quantum', label: 'Quantum', icon: '◈', appIds: ['nebula', 'retro', 'qminsky', 'qnn', 'seed', 'vault', 'audit', 'circuits', 'interference', 'mission'] },
   { id: 'network', label: 'Network', icon: '📡', appIds: ['ssh', 'nmap', 'vnc'] },
   { id: 'system', label: 'System', icon: '▦', appIds: ['terminal', 'calculator', 'browser', 'workgroups', 'browser-svl', 'browser-svl-static', 'editor', 'filemanager', 'sysinfo', 'sandbox', 'snake'] },
   { id: 'all', label: 'Apps', icon: '▤', appIds: [] },
@@ -10480,7 +10969,7 @@ const LAUNCHER_VALUE = {
   chaos: 10, 'vault-cluster': 10, qkd: 10, 'qkdlink': 9, grover: 9,
   snapshot: 9, scheduler: 8, selfheal: 8, collab: 7, cluster: 4, raft: 4,
   // Quantum: workhorse and core platform first.
-  retro: 10, vault: 10, audit: 10, circuits: 10, mission: 9, qminsky: 9,
+  retro: 10, vault: 10, audit: 10, circuits: 10, interference: 7, mission: 9, qminsky: 9,
   nebula: 6, qnn: 6, seed: 3,
   // Network: scanning/remote access ahead of the rest.
   nmap: 8, ssh: 7, vnc: 6,
@@ -10589,6 +11078,11 @@ appRegistry.set('nebula', {
   name: 'nebula', label: 'Nebula', icon: '◍', kind: 'app', priority: 1, baseMem: 3072,
   desc: 'live 3D state field · orbit · collapse',
   create: () => (window.makeNebulaApp ? window.makeNebulaApp() : null),
+});
+appRegistry.set('interference', {
+  name: 'interference', label: 'Interference', icon: '◈', kind: 'app', priority: 1, baseMem: 2048,
+  desc: 'grating × marker · live statevector',
+  create: () => (window.makeInterferenceApp ? window.makeInterferenceApp() : null),
 });
 function makeJobApp(spec) {
   const app = {
@@ -10771,18 +11265,881 @@ appRegistry.set('collab', {
 });
 
 /* ================================================================ boot UI */
+const DESKTOP_LAYOUT_KEY = 'qminsky_desktop_icons_v1';
+const ICON_W = 96;
+const ICON_H = 92;
+let desktopLayoutCache = null;
+let desktopIconWired = false;
+let desktopDrag = null;
+let suppressDesktopClick = false;
+let desktopMenuEl = null;
+
+function loadDesktopLayout() {
+  if (desktopLayoutCache) return desktopLayoutCache;
+  let data = null;
+  try { data = JSON.parse(localStorage.getItem(DESKTOP_LAYOUT_KEY) || 'null'); } catch (e) { data = null; }
+  const layout = { v: 1, positions: {}, hidden: {}, removed: [] };
+  const cleanMap = (src) => {
+    const out = {};
+    if (!src || typeof src !== 'object') return out;
+    for (const [k, v] of Object.entries(src)) {
+      if (Array.isArray(v) && v.length === 2 && v.every((n) => typeof n === 'number' && isFinite(n))) out[k] = [v[0], v[1]];
+    }
+    return out;
+  };
+  if (data && data.v === 1) {
+    Object.assign(layout.positions, cleanMap(data.positions));
+    Object.assign(layout.hidden, cleanMap(data.hidden));
+    if (Array.isArray(data.removed)) layout.removed = data.removed.filter((k) => typeof k === 'string');
+  }
+  desktopLayoutCache = layout;
+  return layout;
+}
+
+function saveDesktopLayout() {
+  try { localStorage.setItem(DESKTOP_LAYOUT_KEY, JSON.stringify(loadDesktopLayout())); }
+  catch (e) { console.warn('qminsky: desktop layout save failed', e); }
+}
+
+function desktopAppList() {
+  const out = [];
+  for (const g of desktopGroups()) {
+    for (const a of g.apps || []) if (a && !out.some((x) => x.name === a.name)) out.push(a);
+  }
+  return out;
+}
+
+function defaultDesktopPositions(apps, w, h) {
+  const n = apps.length;
+  const margin = 8, top = 56;
+  const minCellW = 96, maxCellW = 124;
+  const minCellH = 92, maxCellH = 104;
+  let best = null;
+  const maxCols = Math.max(1, Math.min(8, Math.floor((w - margin * 2) / minCellW)));
+  for (let cols = Math.min(maxCols, n); cols >= 1; cols--) {
+    const rows = Math.ceil(n / cols);
+    const cellW = Math.min(maxCellW, (w - margin * 2) / cols);
+    const cellH = Math.min(maxCellH, (h - top - margin) / rows);
+    if (cellW < minCellW || cellH < minCellH) continue;
+    best = { cols, rows, cellW, cellH };
+    break;
+  }
+  if (!best) best = { cols: 1, rows: n, cellW: Math.min(maxCellW, w - margin * 2), cellH: maxCellH };
+  const positions = {};
+  apps.forEach((a, i) => {
+    const col = i % best.cols;
+    const row = Math.floor(i / best.cols);
+    positions[a.name] = [Math.round(margin + col * best.cellW), Math.round(top + row * best.cellH)];
+  });
+  return positions;
+}
+
+function clampDesktopPos(pos, w, h, iw, ih) {
+  const maxX = Math.max(4, w - iw - 4);
+  const maxY = Math.max(4, h - ih - 4);
+  const x = Math.max(4, Math.min(maxX, Math.round(pos[0])));
+  const y = Math.max(4, Math.min(maxY, Math.round(pos[1])));
+  return [x, y];
+}
+
+function rectsOverlap(a, b, aw, bw) {
+  return !(a[0] + aw <= b[0] || b[0] + aw <= a[0] || a[1] + bw <= b[1] || b[1] + bw <= a[1]);
+}
+
+function assignDesktopPositions(apps, layout, w, h) {
+  const defaults = defaultDesktopPositions(apps, w, h);
+  const placed = new Map();
+  const occupied = [];
+  for (const a of apps) {
+    const p = layout.positions[a.name];
+    if (p) {
+      const q = clampDesktopPos(p, w, h, ICON_W, ICON_H);
+      placed.set(a.name, q);
+      occupied.push(q);
+    }
+  }
+  for (const a of apps) {
+    if (placed.has(a.name)) continue;
+    let slot = defaults[a.name] || [12, 96];
+    for (const p of Object.values(defaults)) {
+      if (!occupied.some((q) => rectsOverlap(p, q, ICON_W, ICON_H))) { slot = p; break; }
+    }
+    placed.set(a.name, slot);
+    occupied.push(slot);
+  }
+  return placed;
+}
+
+function selectDesktopIcon(icon) {
+  const el = $('#desktopIcons');
+  if (!el) return;
+  for (const other of el.querySelectorAll('.desktop-icon.selected')) if (other !== icon) other.classList.remove('selected');
+  icon.classList.add('selected');
+}
+
+function clearDesktopSelection() {
+  const el = $('#desktopIcons');
+  if (!el) return;
+  for (const icon of el.querySelectorAll('.desktop-icon.selected')) icon.classList.remove('selected');
+}
+
+function removeDesktopIcon(app) {
+  const el = $('#desktopIcons');
+  const icon = el ? Array.from(el.querySelectorAll('.desktop-icon')).find((i) => i.dataset.app === app) : null;
+  const layout = loadDesktopLayout();
+  const x = icon ? parseFloat(icon.style.left) || 0 : 0;
+  const y = icon ? parseFloat(icon.style.top) || 0 : 0;
+  if (!layout.removed.includes(app)) layout.removed.push(app);
+  layout.hidden[app] = [x, y];
+  layout.positions[app] = [x, y];
+  if (icon) icon.remove();
+  saveDesktopLayout();
+  const def = appRegistry.get(app) || { label: app };
+  toast(`Removed ${def.label} from desktop`, 'ok');
+}
+
+function restoreDesktopIcons() {
+  const layout = loadDesktopLayout();
+  if (!layout.removed.length) return;
+  for (const app of layout.removed) {
+    const p = layout.hidden[app] || layout.positions[app];
+    if (p) layout.positions[app] = p;
+  }
+  layout.hidden = {};
+  layout.removed = [];
+  saveDesktopLayout();
+  buildDesktopIcons();
+  toast('Hidden icons restored', 'ok');
+}
+
+function resetDesktopLayout() {
+  const layout = loadDesktopLayout();
+  layout.positions = {};
+  layout.hidden = {};
+  layout.removed = [];
+  saveDesktopLayout();
+  buildDesktopIcons();
+  toast('Icon layout reset', 'ok');
+}
+
+function hideDesktopMenu() {
+  if (!desktopMenuEl) return;
+  desktopMenuEl.hidden = true;
+  desktopMenuEl.remove();
+  desktopMenuEl = null;
+}
+
+function showDesktopMenu(x, y, items) {
+  hideDesktopMenu();
+  const menu = document.createElement('div');
+  menu.className = 'context-menu';
+  for (const it of items) {
+    if (it.separator) {
+      const d = document.createElement('div');
+      d.className = 'sep';
+      menu.appendChild(d);
+      continue;
+    }
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = it.label;
+    if (it.danger) b.classList.add('danger');
+    if (it.disabled) b.disabled = true;
+    b.addEventListener('click', () => {
+      hideDesktopMenu();
+      if (it.action) it.action();
+    });
+    menu.appendChild(b);
+  }
+  document.body.appendChild(menu);
+  const r = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(x, window.innerWidth - r.width - 8))}px`;
+  menu.style.top = `${Math.max(8, Math.min(y, window.innerHeight - r.height - 8))}px`;
+  desktopMenuEl = menu;
+}
+
+function desktopMenuItems() {
+  const layout = loadDesktopLayout();
+  const items = [];
+  if (layout.removed.length) {
+    items.push({ label: `Restore hidden icons (${layout.removed.length})`, action: restoreDesktopIcons });
+    items.push({ separator: true });
+  }
+  items.push({ label: 'Reset icon layout', action: resetDesktopLayout });
+  return items;
+}
+
+function wireDesktopIconEvents() {
+  if (desktopIconWired) return;
+  const el = $('#desktopIcons');
+  if (!el) return;
+  desktopIconWired = true;
+
+  el.addEventListener('click', (e) => {
+    hideAppHelp();
+    const removeEl = e.target.closest('[data-remove]');
+    if (removeEl) {
+      e.stopPropagation();
+      removeDesktopIcon(removeEl.dataset.remove);
+      return;
+    }
+    const icon = e.target.closest('.desktop-icon');
+    if (!icon) { clearDesktopSelection(); return; }
+    if (suppressDesktopClick) { suppressDesktopClick = false; return; }
+    selectDesktopIcon(icon);
+    launch(icon.dataset.app);
+  });
+
+  el.addEventListener('pointerover', (e) => {
+    const icon = e.target.closest('.desktop-icon');
+    if (!icon) return;
+    if (e.relatedTarget && icon.contains(e.relatedTarget)) return;
+    const timer = setTimeout(() => {
+      if (appHelpAnchor === icon) return;
+      showAppHelp(icon.dataset.app, icon);
+    }, 600);
+    appHelpTimer = timer;
+  });
+
+  el.addEventListener('pointerout', (e) => {
+    const icon = e.target.closest('.desktop-icon');
+    if (!icon) return;
+    if (e.relatedTarget && icon.contains(e.relatedTarget)) return;
+    clearTimeout(appHelpTimer);
+    appHelpTimer = 0;
+    if (appHelpAnchor === icon) hideAppHelp();
+  });
+
+  el.addEventListener('focusin', (e) => {
+    const icon = e.target.closest('.desktop-icon');
+    if (!icon) return;
+    showAppHelp(icon.dataset.app, icon);
+  });
+
+  el.addEventListener('focusout', (e) => {
+    const icon = e.target.closest('.desktop-icon');
+    if (!icon) return;
+    if (e.relatedTarget && icon.contains(e.relatedTarget)) return;
+    hideAppHelp();
+  });
+
+  el.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    if (e.target.closest('[data-remove]')) return;
+    const icon = e.target.closest('.desktop-icon');
+    if (!icon) return;
+    hideAppHelp();
+    suppressDesktopClick = false;
+    desktopDrag = {
+      pointerId: e.pointerId,
+      icon,
+      app: icon.dataset.app,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: parseFloat(icon.style.left) || 0,
+      originY: parseFloat(icon.style.top) || 0,
+      moved: false,
+      iw: icon.offsetWidth,
+      ih: icon.offsetHeight,
+    };
+    try { icon.setPointerCapture(e.pointerId); } catch (err) { /* synthetic pointer */ }
+    icon.classList.add('dragging');
+    selectDesktopIcon(icon);
+  });
+
+  el.addEventListener('pointermove', (e) => {
+    if (!desktopDrag || e.pointerId !== desktopDrag.pointerId) return;
+    const dx = e.clientX - desktopDrag.startX;
+    const dy = e.clientY - desktopDrag.startY;
+    if (!desktopDrag.moved && Math.hypot(dx, dy) > 4) desktopDrag.moved = true;
+    if (!desktopDrag.moved) return;
+    const x = desktopDrag.originX + dx - el.scrollLeft;
+    const y = desktopDrag.originY + dy - el.scrollTop;
+    const maxX = Math.max(4, el.clientWidth - desktopDrag.iw - 4);
+    const maxY = Math.max(4, Math.min(el.clientHeight, el.scrollHeight) - desktopDrag.ih - 4);
+    desktopDrag.icon.style.left = `${Math.max(4, Math.min(maxX, Math.round(x)))}px`;
+    desktopDrag.icon.style.top = `${Math.max(4, Math.min(maxY, Math.round(y)))}px`;
+  });
+
+  const endDesktopDrag = (e) => {
+    if (!desktopDrag || e.pointerId !== desktopDrag.pointerId) return;
+    const { icon, moved, app } = desktopDrag;
+    desktopDrag = null;
+    icon.classList.remove('dragging');
+    try { icon.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    if (moved) {
+      const layout = loadDesktopLayout();
+      layout.positions[app] = [parseFloat(icon.style.left) || 0, parseFloat(icon.style.top) || 0];
+      saveDesktopLayout();
+      suppressDesktopClick = true;
+    }
+  };
+  el.addEventListener('pointerup', endDesktopDrag);
+  el.addEventListener('pointercancel', endDesktopDrag);
+
+  el.addEventListener('contextmenu', (e) => {
+    const icon = e.target.closest('.desktop-icon');
+    e.preventDefault();
+    if (icon) {
+      const app = icon.dataset.app;
+      const def = appRegistry.get(app) || { label: app };
+      showDesktopMenu(e.clientX, e.clientY, [
+        { label: `Open ${def.label}`, action: () => launch(app) },
+        { separator: true },
+        { label: 'Remove from desktop', danger: true, action: () => removeDesktopIcon(app) },
+      ]);
+    } else {
+      showDesktopMenu(e.clientX, e.clientY, desktopMenuItems());
+    }
+  });
+
+  el.addEventListener('keydown', (e) => {
+    const icon = e.target.closest('.desktop-icon');
+    if (!icon) return;
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      hideAppHelp();
+      launch(icon.dataset.app);
+      return;
+    }
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      hideAppHelp();
+      removeDesktopIcon(icon.dataset.app);
+    }
+  });
+
+  el.addEventListener('scroll', hideDesktopMenu, { passive: true, capture: true });
+
+  let resizeTimer = 0;
+  window.addEventListener('resize', () => {
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      const layout = loadDesktopLayout();
+      let changed = false;
+      for (const icon of el.querySelectorAll('.desktop-icon')) {
+        const p = clampDesktopPos(
+          [parseFloat(icon.style.left) || 0, parseFloat(icon.style.top) || 0],
+          el.scrollWidth, el.scrollHeight, icon.offsetWidth, icon.offsetHeight
+        );
+        const left = `${p[0]}px`, top = `${p[1]}px`;
+        if (icon.style.left !== left) { icon.style.left = left; changed = true; }
+        if (icon.style.top !== top) { icon.style.top = top; changed = true; }
+        layout.positions[icon.dataset.app] = p;
+      }
+      if (changed) saveDesktopLayout();
+    }, 120);
+  });
+
+  document.addEventListener('pointerdown', (e) => {
+    if (desktopMenuEl && !desktopMenuEl.contains(e.target)) hideDesktopMenu();
+    hideAppHelp();
+  }, true);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { hideDesktopMenu(); hideAppHelp(); }
+  });
+  window.addEventListener('resize', () => { hideAppHelp(); hideDesktopMenu(); });
+}
+
+/* Per-app help: one source of truth for the desktop tooltip (what it does,
+   what it proves, how to use) and the in-app ? panel, which also appends any
+   app-specific sections. Entries are what / proves / how plus optional
+   [heading, text] sections. */
+const APP_HELP = {
+  'terminal': {
+    what: "A terminal for QMinSky OS: commands, pipelines, redirection, background jobs, a Pyodide Python runtime, pip, git, fetch, and the qsim/qminsky shell commands.",
+    proves: "It proves the OS exposes a real command surface with persistent files and installed programs in the browser, not just a static prompt. It is a browser VM; it does not claim host access or hardware performance.",
+    how: "Open Terminal and type a command, then press Enter. Run help for commands, ls to browse, qsim for one scheduler tick, python for Pyodide, and pip install for packages. Use > file to redirect and | to pipe.",
+    sections: [
+      ["What it is", "The shell/userspace front end for the QMinSky OS: a virtual filesystem, command registry, job control, pipelines, and optional Pyodide Python."],
+      ["What it proves", "That commands, redirection, pipes, background jobs, installed console scripts, and a Python runtime all run in the browser against the same VFS and audit surface."],
+      ["First commands", "help (command list), ls (browse), cat (read), qsim (one tick and marginals), ps/top (processes), python -c \"print('hello')\", pip install <package>, git init/commit, fetch <url>, and qgrep quantum."],
+      ["Persistence and limits", "Files and installed commands persist in this browser profile (localStorage/IndexedDB). Pyodide/pip need network on first use and support Pyodide-compatible packages. It is not a host shell, and it makes no timing/energy claim."],
+    ],
+  },
+  'calculator': {
+    what: "A basic arithmetic calculator with an expression history.",
+    proves: "It proves the window/input/eval path works in the desktop; it is not a scientific or arbitrary-precision calculator.",
+    how: "Click the keys or type an expression and press Enter; the display shows the result and expression history.",
+  },
+  'browser': {
+    what: "The default browser: a TinyBrowser engine with tabs, an address bar, links, forms, and an SVL transcript drawer.",
+    proves: "It proves the desktop can run a browser-shaped app with tab isolation and inspectable page/action events. It is not a claim of full Chrome/Firefox compatibility.",
+    how: "Type a URL or search and press Enter; click links and fill forms. Use the SVL drawer to inspect page and action transcripts. Ctrl+T/Ctrl+W manage tabs.",
+    sections: [
+      ["What it is", "A browser app over the TinyBrowser engine: tab strip, navigation, bookmarks, forms, and an SVL event drawer."],
+      ["What it proves", "That the desktop can host interactive browsing with per-tab state and a replayable event transcript."],
+      ["Use it", "Enter a URL or search, open links, fill forms, and switch tabs with Ctrl+T/Ctrl+W. Open the SVL drawer to inspect page/action events."],
+      ["Limits", "It is a small engine, not a full browser; it does not claim compatibility with every site, extension, or browser API."],
+    ],
+  },
+  'workgroups': {
+    what: "An SSO-style workgroup app: sign in, create/join a group, approve/revoke members, and open shared files or tasks.",
+    proves: "It proves the host workgroup service, roles, join approval, and revocation work from inside the OS via /wg.html. It is not a full enterprise identity provider.",
+    how: "Launch Workgroups, sign in with a QMS account, create or join a group, approve requests as owner/admin, and open shared content. See docs/workgroups.md for the full API and limits.",
+    sections: [
+      ["What it is", "An embedded workgroup dashboard backed by the host SSO/workgroup service and SVL kernel."],
+      ["What it proves", "That account login, group creation, join requests, approval/revocation, and member roles work end to end from the OS."],
+      ["Use it", "Sign in, create or discover a group, request to join, have an owner/admin approve, then open shared files/tasks."],
+      ["Limits", "Sessions are in-memory and sign out on restart; it is a demo service, not a full IdP. It depends on the host workgroup server."],
+    ],
+  },
+  'browser-svl': {
+    what: "Same browsing controls as the default browser, with a persistent SVL transcript drawer of page and action events.",
+    proves: "It proves the TinyBrowser engine can expose a reproducible event transcript alongside live interaction.",
+    how: "Browse as usual, then open the SVL drawer; inspect page/action events and use the transcript for debugging.",
+  },
+  'browser-svl-static': {
+    what: "A static SVL/WASM transcript browser: inspect recorded page and action transcripts without the live TinyBrowser engine.",
+    proves: "It proves recorded browser sessions can be inspected as data, independent of a live engine.",
+    how: "Load or choose a transcript, then inspect the page/action events. It is a viewer, not a browser.",
+  },
+  'ssh': {
+    what: "An interactive SSH client to a host, bridged by the local SSH server on port 8001.",
+    proves: "It proves a remote shell can be bridged into the desktop over a WebSocket with an optional key file. It does not claim a particular SSH server or host credential store.",
+    how: "Enter user@host:port and an optional key file, press Connect, then type commands. Disconnect to close. Only connect to systems you administer or are authorized to use.",
+    sections: [
+      ["What it is", "A WebSocket SSH bridge plus a terminal view inside the OS."],
+      ["What it proves", "That a remote interactive session can be carried into the browser and typed back to the host."],
+      ["Connect", "Enter the target, optional key, and Connect. The status line shows connected/closed/errors."],
+      ["Safety and limits", "Use only authorized hosts. The bridge depends on the local SSH server on port 8001; it does not provide host key verification or a credential vault."],
+    ],
+  },
+  'nmap': {
+    what: "A network scanner that runs real nmap on the host and parses results in the SVL core.",
+    proves: "It proves a scan workflow from target/ports/flags to device/port results, including service/version detection when selected. It is not a claim that every network is reachable or that every port is scanned.",
+    how: "Enter targets and ports, choose mode/timing/flags, run, and read device cards. Scan only systems you are authorized to test. Use -sn for ping-only or -p for specific ports.",
+    sections: [
+      ["What it is", "A browser UI around the host nmap binary, with an SVL parser for device/port results."],
+      ["What it proves", "That scan options can be collected in the UI, sent to the host scanner, and rendered as device cards and port tables."],
+      ["Run a scan", "Enter targets/ports, choose mode/timing and optional flags, run, and read the status line plus device cards. Use -sn for ping-only or -p for specific ports."],
+      ["Safety and limits", "Scan only systems you are authorized to test. Results depend on the host nmap install, network reachability, and selected flags; not every port/protocol is covered."],
+    ],
+  },
+  'vnc': {
+    what: "A VNC/RFB client that connects to a remote desktop and renders its framebuffer in a canvas.",
+    proves: "It proves a remote desktop session can be viewed and driven from the browser through an RFB/WASM client. It is not a claim about every VNC server or authentication method.",
+    how: "Enter host/port and password, connect, then use the canvas. Disconnect to end. Use only systems you are authorized to access.",
+    sections: [
+      ["What it is", "An RFB client in WASM with a canvas view and mouse/keyboard input."],
+      ["What it proves", "That a remote framebuffer can be received, decoded, and rendered interactively in the browser."],
+      ["Connect", "Enter host/port and password, connect, then use the canvas. Disconnect to end the session."],
+      ["Safety and limits", "Use only authorized systems. It depends on the VNC server and the bundled RFB/WASM client; it does not claim every authentication or encoding path."],
+    ],
+  },
+  'editor': {
+    what: "A minimal text editor for creating and editing files in the virtual filesystem.",
+    proves: "It proves the VFS edit/save path and dirty-state handling; it is not a full code IDE.",
+    how: "Open or create a file, edit, and save with Ctrl+S or the Save button. Changes persist in the browser profile.",
+  },
+  'filemanager': {
+    what: "A file browser for the virtual filesystem: browse, create folders, rename/open/edit files, and inspect vault shards/manifests.",
+    proves: "It proves the virtual filesystem browser and preview paths, including /vault metadata that never contains plaintext or keys.",
+    how: "Use the path/list controls, New folder, and Refresh; select a file to preview and Open in editor. Vault entries show a lock and can open in Vault.",
+  },
+  'sysinfo': {
+    what: "Task manager: processes, scheduler decisions, qminsky registers, and resource use.",
+    proves: "It proves the live process table and last scheduler/register state are observable from a desktop app.",
+    how: "Watch the process table and scheduler cards; Refresh updates; kill only processes you own or are allowed to kill. The branch table shows the last qsim marginals and selection.",
+  },
+  'snake': {
+    what: "The classic arcade snake game.",
+    proves: "It proves canvas input/game loop/score behavior in the desktop; it is entertainment, not a benchmark.",
+    how: "Use arrow keys/WASD or on-screen buttons; eat food, avoid walls and yourself. Restart after game over.",
+  },
+  'qminsky': {
+    what: "The live qsim/qminsky scheduler panel: batched SVL qsim marginals, a 4xregister machine, branch table, and process dispatch.",
+    proves: "It proves the compiled qminsky_qsim_batch.wasm computes marginals and the register machine advances through its program, with measured bits driving dispatch. It is a classical statevector simulation, not hardware, and makes no timing/energy claim.",
+    how: "Open QMinSky and watch the field, branch table, and registers tick. Use the shell qsim commands or the panel controls to step/run, inspect the last branch table, and read the register trace.",
+    sections: [
+      ["What it is", "The live scheduler view: a batched SVL qsim, the qminsky 4xregister machine, a branch table, and process dispatch."],
+      ["What it proves", "That the compiled kernel and register machine are real and observable: marginals feed thresholds/bits, the program advances, and the selected process is shown."],
+      ["What to watch", "The field/branch table, the register step/PC, call counters, and the last selected pid. Dual-bank mode shows A/B calls, dt, and dispatch."],
+      ["Limits", "Classical statevector simulation, not hardware; no timing/energy/hardware claim. The register is a small control plane, not a full CPU."],
+    ],
+  },
+  'retro': {
+    what: "Retro Cluster: a UI for retrosynthesis route search on the qdozer cluster, with portfolio, bench, and a live worker constellation.",
+    proves: "It proves the cluster route-search workflow and independent second-worker verification when enabled; routes/precursors come from the cluster's qdozer 2.1.0 template library and RDKit coordinates. The browser does not compute retrosynthesis locally.",
+    how: "Start the qdozer cluster (make qdozer or python cluster/qdozer_cluster.py), wait for the template/worker count, paste a SMILES or click a molecule, choose a budget, keep verify on, and press Solve. Use Portfolio/Bench/Constellation for batches, scaling, and topology.",
+    sections: [
+      ["What it is", "A retrosynthesis client for the qdozer cluster: solve one route, run a portfolio, benchmark serial-vs-parallel, and inspect worker/library topology."],
+      ["What it proves", "That route search, fork-worker execution, independent second-worker verification, portfolio results, and benchmark scaling work through the cluster. It does not compute retrosynthesis locally."],
+      ["Before you start", "Start the qdozer cluster and wait until the header shows the template count and worker processes. If it is down, the app shows cluster unreachable and keeps polling; it will not invent routes."],
+      ["Solve a route", "Paste a SMILES (placeholder aspirin: CC(=O)Oc1ccccc1C(=O)O) or click a catalog molecule. Pick 2/8/20 s; keep verify on to re-run on a second worker and compare precursors. Press Solve or Enter."],
+      ["Portfolio/Bench/Constellation", "Portfolio runs a batch and shows per-molecule rows; Bench runs serial-vs-parallel scaling; Constellation opens a live worker/library topology with click-through job/route details."],
+      ["If something fails", "For cluster unreachable, start/restart the cluster and press Retry now/refresh. A validation error means the SMILES is empty, malformed, or over 512 characters."],
+      ["Limits", "Routes come from the cluster qdozer 2.1.0 template library; coordinates/conformers come from RDKit on the cluster. The browser does no retrosynthesis or 3D embedding locally."],
+    ],
+  },
+  'nebula': {
+    what: "A 32k-point WebGL2 particle field over the live qsim state: points are pushed outward by the scheduler's basis amplitudes, and receipts fire a collapse wave.",
+    proves: "It proves the scheduler's measured basis amplitudes are fed into a live visual field (pushAmps/subscribe), and that audit receipts drive a collapse wave. It is a presentation of the state, not a diffraction measurement or hardware claim.",
+    how: "Open Nebula and watch the ring. Drag to orbit, wheel/pinch to zoom, click a point to collapse, and use ⛶ for fullscreen. The field follows the live qsim ticks.",
+    sections: [
+      ["What it is", "A WebGL2 particle visualization of the live qsim basis amplitudes, with a collapse wave on receipts."],
+      ["What it proves", "That scheduler amplitudes can drive a real-time visual field and that audit events can trigger a visible collapse/ripple."],
+      ["Controls", "Drag to orbit, wheel/pinch to zoom, click to collapse, ⛶ for fullscreen. The field updates from qsim ticks; low fps drops the bloom pass on software GL."],
+      ["Limits", "Presentation only: it is not a measurement, a diffraction integral, or a hardware claim, and it does not change the scheduler state."],
+    ],
+  },
+  'interference': {
+    what: "A quantum interference hologram: a 1/2/NxN grating modelled as a real statevector with a path qubit, marker qubit, and grating qubits; path coherence and a quantum eraser control fringe visibility.",
+    proves: "It proves the statevector-level coherence/eraser model: recording the path destroys fringes, projecting the marker in X (eraser) restores them, and the hologram is driven by computed coherence/phase. It is a schematic of interference, not a diffraction integral or hardware demo.",
+    how: "Choose 1/2/4/8 slits, set wavelength/relative phase, toggle Path recorded, then Quantum eraser and Outcome -1/+1 to select the marker projection, and Rephase/Play/Clear impacts. Watch path coherence and the hologram.",
+    sections: [
+      ["What it is", "A statevector interferometer: q0 path, q1 marker (when recorded), and q2.. grating qubits. The hologram is a visual function of path coherence and phase."],
+      ["What it proves", "That recording the path marks which-path information and reduces fringes, while an eraser measurement (marker in X) can restore interference; the qubit-level model drives the visual."],
+      ["Run the eraser demo", "Start with 2 slits and no marker recording. Toggle Path recorded: fringes should wash out. Toggle Quantum eraser and choose Outcome -1 or +1: the corresponding marker projection restores a fringe pattern. Rephase changes the fringe phase."],
+      ["What to look at", "Path coherence (0..1), the hologram visibility/phase, and the marker/outcome controls. The eraser is disabled until recording is on."],
+      ["Limits", "It is a schematic of interference, not a diffraction integral or hardware measurement; it makes no timing/energy claim."],
+    ],
+  },
+  'job': {
+    what: "A scheduled work unit: progress, units, CPU, claim, deadline, and finish/missed state.",
+    proves: "It proves the scheduler can represent and advance a work unit with resource claims and a deadline; it is a window into scheduler state, not a workload benchmark.",
+    how: "Open a Job window from the scheduler/work list and watch the progress bar and metadata. Finish/missed state is set by the scheduler.",
+  },
+  'trainer': {
+    what: "A training job advanced by the scheduler: a small 2-qubit variational classifier trained with full-batch parameter-shift steps.",
+    proves: "It proves dispatch can advance real gradient steps (not a fake animation) and that the Trainer window reports steps/loss/accuracy from the trainer's own state. It is a small model and does not claim throughput or hardware performance.",
+    how: "Launch/train from the scheduler or terminal, then watch the Trainer window: step/budget, loss, accuracy, sparkline. It stops at target or budget.",
+  },
+  'qmany': {
+    what: "Control Plane: a many-body register (up to 12 qubits / 4,096 amplitudes) with an Ry+CNOT layer, per-tick measurement, correlated dispatch, receipts, snapshots/forks, teleportation, and fault-tolerant encoded decisions.",
+    proves: "It proves a real compiled many-body register can drive a scheduler, with receipts that can be replayed, snapshots restored, forks compared, teleportation verified, and repetition-code/fault-tolerance experiments measured. It is a classical simulation; it does not claim hardware, real-time, or a full fault-tolerant computer.",
+    how: "Open Control Plane and step/run the register. Use qsim many commands for sampler modes, encoding, faults, snapshots, forks, and teleport; read receipts and the register/state views.",
+    sections: [
+      ["What it is", "A many-body control plane: up to 12 qubits, an Ry layer from priority/memory/wait, a CNOT ring, per-tick measurement, and dispatch of the measured set."],
+      ["What it proves", "That a compiled register can drive scheduler decisions, and that ticks can be receipted (state hash/angle history/dispatch) and replayed on a fresh kernel."],
+      ["Core loop", "Run ticks, inspect the branch/register view, and compare dispatch under independent-marginal vs constraint-projected joint sampling. The receipts record each tick."],
+      ["Snapshots/forks/teleport", "qsim snap/restore/fork captures state and policy; teleport runs the Bell-pair/feed-forward protocol on the gate kernel; encoding/fault commands test repetition coding and the decoder."],
+      ["Limits", "Classical simulation, not hardware or real-time. The register is a control-plane prototype, not a full fault-tolerant computer; repetition coding on the measured set is not a stronger code for the 12-qubit register."],
+    ],
+  },
+  'qnn': {
+    what: "A 2-qubit variational classifier: RY/RZ + CNOT-ring ansatz, exact parameter-shift gradients, restart pool, validation-selected ensemble, and circuit/Bloch/readout views.",
+    proves: "It proves a small quantum model can be trained with exact parameter-shift gradients and validation-selected restarts/ensembles in the browser, and that reported test accuracy is held out from selection. It is a tiny classical simulation; it is not an LLM and makes no hardware speed/energy claim.",
+    how: "Choose dataset/layers/samples/learning rate, press Train (or Pause/Reset), then inspect Circuit, Bloch, and Readout tabs and the training curve. The shell qnn command runs the same policy.",
+    sections: [
+      ["What it is", "A 2-qubit variational classifier with an RY/RZ + bidirectional CNOT-ring ansatz, exact parameter-shift gradients, and a restart pool selected on validation."],
+      ["What it proves", "That training, validation selection, ensemble averaging, and held-out test reporting work for a tiny quantum model; the reported model is chosen on val, not test."],
+      ["Train and inspect", "Set dataset/layers/samples/lr, press Train. Pause/Reset control the run. Use Circuit, Bloch, and Readout tabs; the footer shows the loss curve and recent steps."],
+      ["Selection and limits", "The pool expands 6->10->16 while validation accuracy is weak, then averages the top-k models by validation (k<=5). Extra restarts do not always add diversity; it is not an LLM and makes no hardware speed/energy claim."],
+    ],
+  },
+  'seed': {
+    what: "Deterministic four-branch seed derivation in SVL/SHA-256: four branches of intensity, bit, and two angles from the input bytes.",
+    proves: "It proves the SHA-256/seed kernel is deterministic and reproducible: the same input yields the same four branches, and the wasm exposes only arrays (no host string/array ABI leak). It is a derivation, not a random-number or security claim.",
+    how: "Enter text/base value and press Derive or Enter. Rerun the same input to confirm identical branches; the footer explains intensity/bit/angle derivation.",
+    sections: [
+      ["What it is", "A deterministic four-branch derivation from a SHA-256 core: each branch has an intensity (0..1), a bit, and two angles."],
+      ["What it proves", "That the compiled seed kernel is deterministic and reproducible across runs, with the same input producing the same branch values."],
+      ["Try it", "Enter text or a base value, press Derive/Enter, then rerun the same input. The footer documents intensity = (b0 % 1000)/1000, bit = b1 & 1, and theta = (b * 360) // 256."],
+      ["Limits", "It is a deterministic derivation, not a random-number generator, a KDF, or a security proof. The wasm handles arrays; no host string/array ABI is exposed."],
+    ],
+  },
+  'vault': {
+    what: "Self-healing erasure-coded storage: h86v2 RS(186,182)+HMAC-SHA256 block protection, 6+2 block-level shards across 8 nodes, AES-256-GCM with a BB84-derived key, repair certificates, and key rotation.",
+    proves: "It proves real h86v2 C codec repair certificates, block erasure reconstruction, node-loss recovery, and QKD-gated encryption/rotation in a browser simulation. The h86v2 codec is the real C library; nodes/network/QKD photons are simulated. It makes no hardware/timing/energy claim.",
+    how: "Write a demo file, corrupt 2 bytes, kill 2 nodes, then Read/self-heal; inspect shards/manifest/certificates and rotate the key. Use the QKD exchange first so a key exists.",
+    sections: [
+      ["What it is", "A two-layer vault: h86v2 block protection (RS(186,182) over GF(256) + HMAC-SHA256 anchor) and a 6-data/2-parity block code across 8 nodes, with AES-256-GCM encryption keyed from a BB84 exchange."],
+      ["What it proves", "That the real h86v2 codec can repair corrupted blocks and emit a checkable certificate; that 6+2 erasure reconstruction can recover the file after node loss; and that a high-QBER QKD exchange aborts before a write/rotate."],
+      ["Run the fault demo", "Run a QKD exchange, write a demo file, corrupt 2 bytes, kill 2 nodes, then Read/self-heal. Watch the repair certificate, shard reconstruction, and read result. Rotate the key through a new exchange and verify the old key/ciphertext behavior."],
+      ["What to look at", "File/shard/manifest state, repair certificates, node status, QKD QBER/key fingerprint, and the audit/receipt log."],
+      ["Limits", "The h86v2 codec is real C compiled to wasm; the 8 nodes, network, and QKD photon source are simulated. No hardware/timing/energy claim, and this is not a production storage system."],
+    ],
+  },
+  'audit': {
+    what: "The audit ledger: append-only hash-chained receipts, independent verifier, tamper drills, file bindings, head/host pinning, export, and clear.",
+    proves: "It proves the ledger is hash-chained and that the independent verifier detects edits/drops/replays and file-binding changes; pinning/export supports a session proof. It is not a trusted timestamp authority or hardware attestation.",
+    how: "Refresh/Verify, select a receipt to inspect bindings, run a tamper drill (the log is cloned), Pin head/host, Export, and Clear only when intended.",
+    sections: [
+      ["What it is", "A viewer/verifier for the append-only audit ledger: receipts, hashes, bindings, tamper drills, pinning, and export."],
+      ["What it proves", "That the chain is verifiable and that the independent verifier rejects tampering, dropped entries, replays, and binding changes; pinned/export outputs support a session proof."],
+      ["Tamper drills", "Choose edit-output, edit-meta, drop-entry, replay, or another drill. Each clones the log, runs the verifier, and reports detection/chain state without modifying the live log."],
+      ["Pinning/export and limits", "Pin the head or host to create a local anchor, export the ledger/proof, and verify it with the standalone verifier. It is not a trusted timestamp authority or hardware attestation; Clear is destructive."],
+    ],
+  },
+  'sandbox': {
+    what: "App Sandbox: third-party apps run in an opaque-origin iframe; a broker enforces manifest capabilities, a per-app path jail, operator consent, and writes every allow/deny to the audit ledger.",
+    proves: "It proves the capability broker and path jail reject out-of-jail reads/writes, undeclared capabilities, parent DOM/storage access, and network attempts, with receipted denials. Isolation is the browser iframe origin boundary, not a kernel; it is not a claim against a compromised browser.",
+    how: "Install/run an app, review its manifest/consent, and observe allow/deny in the ledger. Use the bundled key-thief demo to see denied private-key/parent-DOM/network attempts; policy runs before consent.",
+    sections: [
+      ["What it is", "An iframe jail plus a capability broker: app manifests declare permissions, the broker enforces a path jail and operator consent, and every decision is receipted."],
+      ["What it proves", "That policy runs before consent, that a denial is a receipt, and that the bundled key-thief app is blocked from private keys, parent DOM/storage, and network access."],
+      ["Try the key-thief demo", "Install/run key-thief, review its manifest/consent, then run it. It should deny /private/keys/qkd.key, /, /etc/motd, and the cloud metadata URL, and be blocked from parent DOM/localStorage."],
+      ["Scope and limits", "Isolation is the browser iframe origin boundary, not a kernel; the broker is the only intended path to the VFS, and denials are local policy, not a claim against a compromised browser. Apps are in-file manifests today; no signing/store/update path."],
+    ],
+  },
+  'circuits': {
+    what: "Circuit Studio: a classical 4-qubit statevector editor with gates, Grover 2-8, seeded shots, Bloch vectors, process trace, and an audit receipt.",
+    proves: "It proves circuit construction/execution, Grover sampling, Bloch partial traces, and receipting in a classical simulator; the process trace is simulated, not hardware timing. It is not a quantum computer or hardware characterization.",
+    how: "Build a circuit or load Bell/Grover-4/GHZ-3, set shots (seeded), press Run, inspect counts/Bloch/trace, then append a receipt. Use Grover Build for 2-8 qubits and a target.",
+    sections: [
+      ["What it is", "A classical statevector circuit editor: gate palette, wires, Grover builder, seeded shots, counts, Bloch vectors, process trace, and receipts."],
+      ["What it proves", "That circuits execute in the simulator, Grover sampling follows the specified target, Bloch vectors are valid partial traces, and a receipt is appended to the audit ledger."],
+      ["Run a circuit", "Build or load Bell/Grover-4/GHZ-3, choose shots (seeded), press Run, inspect counts/Bloch/trace, then append a receipt. Grover Build takes 2-8 qubits and a target."],
+      ["Limits", "Classical simulation, not hardware; the process trace is simulated, not hardware timing. It is not a quantum computer or hardware characterization."],
+    ],
+  },
+  'mission': {
+    what: "Mission Runner: a deterministic end-to-end workflow - audit baseline, Grover 4 target 0101, Vault repair/reconstruction plus QKD key rotation, then independent verification - with a report written to /tmp/mission_report.json.",
+    proves: "It proves the four stages feed each other and an independent re-derivation passes: audit chain, Grover target probability/shot counts/determinism/Bloch validity, Vault repair/reconstruction and key rotation, and a final verification. The network, QKD photon source, and filesystem are simulated; the h86v2 codec is real. No timing/energy/hardware claims.",
+    how: "Leave Clean ledger checked, press Run mission, watch stages/log/receipts/independent verification, then Write report. Use Clear ledger only when starting a fresh chain.",
+    sections: [
+      ["What it is", "An end-to-end mission runner: audit baseline -> Grover circuit -> Vault corridor (repair/reconstruction and QKD rotation) -> independent verification, with a JSON report."],
+      ["What it proves", "That the stages are wired to real cores and an independent check re-derives the result. It exercises audit chaining, Grover target probability/determinism/Bloch validity, Vault repair/reconstruction, and key rotation."],
+      ["Run it", "Keep Clean ledger checked, press Run mission. Watch the four stage cards, log, receipts, and the independent verification pane. Then Write report for /tmp/mission_report.json and a download."],
+      ["What the independent check covers", "Audit chain verification; Grover statevector probability sum/target probability/deterministic seeded rerun/Bloch validity; Vault repair/reconstruction and QKD key rotation; and a final pass/fail with receipts."],
+      ["Limits", "The node network, QKD photon source, and filesystem are simulated; the h86v2 codec is real. No timing/energy/hardware claims. Clear ledger is destructive."],
+    ],
+  },
+  'chaos': {
+    what: "Chaos Mode: non-destructive fault drills on a hidden Vault (corrupt a shard, kill 2 nodes, rotate key) plus ledger drills on clones, each followed by independent verification/repair/reconstruction.",
+    proves: "It proves the recovery paths (repair, 2+2 reconstruction, key rotation) and tamper detection under injected faults, with the live audit chain protected during ledger drills. It is a deterministic resilience demo, not a hardware failure-rate or real-time recovery claim.",
+    how: "Run full chaos, or use Corrupt/repair, Kill 2/reconstruct, Rotate key, Ledger drills, and Verify all. Watch the fault/recovery log and checks; Reset clean vault to start over.",
+    sections: [
+      ["What it is", "A fault/recovery lab: a hidden Vault instance plus ledger clone drills, with repair/reconstruction/rotation and independent verification."],
+      ["What it proves", "That injected shard corruption, node loss, and key rotation are detected and recovered, and that ledger tampering is detected without destroying the live chain."],
+      ["Demo script", "Run full chaos for the combined story, or step through: Corrupt/repair, Kill 2/reconstruct, Rotate key, Ledger drills, Verify all. Reset clean vault to start from a clean state."],
+      ["What to look at", "The fault/recovery log, per-check results, repair/reconstruction details, key-rotation status, and verification pass/fail."],
+      ["Limits", "Deterministic local simulation, not hardware failure rates or real-time recovery. Ledger drills run on clones so the live audit chain is not destroyed."],
+    ],
+  },
+  'vault-cluster': {
+    what: "Vault Cluster: a four-node erasure-coded vault with AES-256-GCM, Reed-Solomon 2+2 for ciphertext and key shards, node kill/recover, and key rotation.",
+    proves: "It proves two surviving nodes can reconstruct both ciphertext and key after node loss, and that rotating the key rejects the old ciphertext. The nodes/shards are simulated in IndexedDB; it is not a distributed hardware deployment.",
+    how: "Write a file, kill 2 nodes, read/reconstruct, recover a node, then rotate the key and verify the old ciphertext is rejected. Inspect node status/shard/key state.",
+    sections: [
+      ["What it is", "A four-node vault: each node owns an isolated shard set; file ciphertext and the AES key are RS(2+2)-encoded across nodes."],
+      ["What it proves", "That two surviving nodes can reconstruct ciphertext and key after node loss, and that key rotation re-encrypts/redistributes so the old ciphertext is rejected."],
+      ["Run the node-loss demo", "Write a file, kill 2 nodes, then read/reconstruct. Recover a node and check status. Rotate the key and verify the old ciphertext no longer opens."],
+      ["What to look at", "Node status, shard/key presence, reconstruction progress, read result, and key-rotation state."],
+      ["Limits", "Nodes/shards are simulated in IndexedDB, not physical machines; no distributed hardware, network partition, or production deployment claim."],
+    ],
+  },
+  'qkd': {
+    what: "QKD Chat: simulated BB84 photons with an Eve toggle, a 11% QBER abort threshold, real AES-256-GCM messages, key rotation, and old-key rejection.",
+    proves: "It proves the BB84 sifting/QBER logic aborts when Eve is loud, derives a key locally, encrypts/decrypts with real WebCrypto, rotates keys, and rejects an old key. The photon source/channel and eavesdropping are simulated; it is not hardware QKD.",
+    how: "Run ceremony (no Eve) or with Eve, watch basis agreement/QBER/fingerprint, rotate the key, then send/clear messages. With Eve above threshold the exchange should refuse/flag rather than deliver a key.",
+    sections: [
+      ["What it is", "A BB84 ceremony simulator plus real AES-256-GCM messaging, key rotation, and old-key rejection."],
+      ["What it proves", "That sifting/QBER can detect an eavesdropper, that a key can be derived locally, that real WebCrypto protects messages, and that key rotation/old-key rejection works."],
+      ["Run with and without Eve", "Run ceremony (no Eve) and watch sifted/QBER/fingerprint. Run with Eve; above the 11% threshold the exchange should abort/flag rather than deliver a key. Then rotate and send/clear."],
+      ["What to look at", "Basis agreement, observed QBER vs the 11% threshold, key fingerprint, message status, and key-rotation/old-key behavior."],
+      ["Limits", "The photon source, channel, and Eve are simulated. It is not hardware QKD, and it makes no real-world side-channel or detector claim."],
+    ],
+  },
+  'qkdlink': {
+    what: "QKD Link: a two-window BB84 link (Alice/Bob) over BroadcastChannel or the host relay, 64 qubits, a 16-bit public sample, 10% threshold, locally derived AES-256-GCM key, and encrypted messages.",
+    proves: "It proves two parties can sift qubits, compare a public sample, derive the same key locally without transmitting it, and use it for real AES-GCM messages; Eve intercept/resend should raise the sample error. It is a protocol demo, not photon hardware or a real quantum channel.",
+    how: "Open a peer window, run the link (Eve optional), compare key/peer fingerprints, send an encrypted message, and reset. The smaller window id becomes Alice.",
+    sections: [
+      ["What it is", "A two-window BB84 link with Alice/Bob roles, simulated qubit exchange, sifting, a public sample, local AES-256-GCM key derivation, and encrypted messages."],
+      ["What it proves", "That two parties can agree on a key without transmitting it, compare a public sample, detect Eve-induced errors, and use the key for real authenticated encryption."],
+      ["Run the two-window link", "Open a peer window, run the link (Eve optional), compare key/peer fingerprints, send an encrypted message, and reset. The smaller window id becomes Alice."],
+      ["What to look at", "Qubit table/sift, sample error vs 10%, key/peer fingerprints, key-match, and message status."],
+      ["Limits", "Qubits/channel/Eve are simulated; it is not photon hardware or a real quantum channel. Same-profile BroadcastChannel and the host relay are the transport; no hardware timing/energy claim."],
+    ],
+  },
+  'grover': {
+    what: "Grover Race: an exact statevector amplitude-amplification simulation for N=64-4096, stepped or run, compared with linear classical search.",
+    proves: "It proves the oracle/diffusion mechanics and the quadratic query advantage in this model: Grover uses about sqrt(N) iterations vs up to N/2 average classical guesses, with final target probability and a probability-sum sanity check. It is a software demo, not a hardware timing/energy measurement.",
+    how: "Choose N and target, press New target/Reset, then Step or Run all. Inspect the amplitude bars, queries, final target probability, measured index, and classical average/worst.",
+    sections: [
+      ["What it is", "An exact statevector Grover simulation: oracle phase flip + diffusion inversion, with a linear classical search for comparison."],
+      ["What it proves", "That amplitude amplification concentrates probability on the target and that Grover queries scale about sqrt(N), not N, in this model."],
+      ["Run it", "Choose N (64/256/1024/4096) and a target, press New target/Reset, then Step or Run all. Inspect the bars, queries, final target probability, measured index, and classical average/worst."],
+      ["What to look at", "Target probability growth, iteration/query counts, final measured index, and the probability-sum sanity check."],
+      ["Limits", "Software statevector demo, not hardware timing/energy; the quadratic advantage is a query-complexity statement in this model, not a wall-clock speedup claim."],
+    ],
+  },
+  'snapshot': {
+    what: "Snapshot Lab: export the virtual filesystem plus audit ledger to one JSON, hash a canonical manifest, verify per-file SHA-256 and the audit chain, restore in isolation, then install with a receipt.",
+    proves: "It proves snapshot integrity/restore and that an isolated restore exercises the same checks without touching live state. Installing writes files back and appends a restore receipt. The snapshot is evidence with a SHA-256 manifest, not a signed trust anchor; pin the manifest in the audit ledger for an external reference.",
+    how: "Create & download, Verify last, Restore isolated, Install to OS, or Load file... and verify. Inspect manifest/files/checks/log.",
+    sections: [
+      ["What it is", "A snapshot/restore lab: JSON export of the VFS plus audit ledger, canonical manifest hashing, per-file SHA-256, audit-chain verification, isolated restore, and install with receipt."],
+      ["What it proves", "That the snapshot manifest and file bindings verify, that the audit chain verifies, and that an isolated restore exercises the same checks before installing into the live OS."],
+      ["Create and verify", "Press Create & download, then Verify last. Inspect manifest SHA-256, file count, audit count, per-file hashes, and check results."],
+      ["Isolated restore vs install", "Restore isolated exercises the checks in a sandbox without touching live state. Install to OS writes files back and appends a restore receipt."],
+      ["Limits", "The snapshot is evidence with a SHA-256 manifest, not a signed trust anchor; pin the manifest in the audit ledger for an external reference. It is not a backup/HA guarantee."],
+    ],
+  },
+  'scheduler': {
+    what: "Scheduler Lab: FCFS, non-preemptive SJF/priority, and round-robin with a tunable quantum, with Gantt, metrics, and same-workload policy comparison.",
+    proves: "It proves the scheduling algorithms and metrics on the same workload and lets you compare policies. It is a teaching/simulator, not a claim about the OS real-time scheduler or live job performance.",
+    how: "Load interactive/batch/mixed/random, choose a policy and quantum, Run, animate the playhead, then compare policies on the same workload. Read the Gantt and metrics.",
+    sections: [
+      ["What it is", "A CPU scheduling lab with FCFS, non-preemptive SJF/priority, and round-robin, plus Gantt/metrics and same-workload comparison."],
+      ["What it proves", "That each policy produces a valid schedule and metrics, and that you can compare policies on identical processes/arrivals/bursts."],
+      ["Run a comparison", "Load a workload, choose a policy/quantum, Run, animate the playhead, then compare policies on the same workload. Read the Gantt and metrics."],
+      ["Limits", "A teaching/simulator, not the OS real-time scheduler or a live job benchmark; it models classic CPU scheduling assumptions."],
+    ],
+  },
+  'selfheal': {
+    what: "Self-Healing Console: a watchdog watches protected files, injects corruption/deletion/partition, restores the last-known-good baseline, independently re-hashes every file, and appends an audit receipt.",
+    proves: "It proves drift detection, baseline restore, independent re-hash, and audit receipting under local faults, and exports a Snapshot Lab v2 snapshot. The faults are simulated/deterministic; it is not a hardware failure-rate or real-time recovery claim.",
+    how: "Baseline/reset, inject corruption/deletion/partition, let the watchdog or Restore now act, watch the timeline/file hashes/receipt, then Export snapshot. Restore the baseline to reset.",
+    sections: [
+      ["What it is", "A watchdog/resilience console for protected files with fault injection, baseline restore, independent re-hash, audit receipts, and Snapshot Lab v2 export."],
+      ["What it proves", "That the console can detect drift, restore the last-known-good baseline, independently re-hash every file, and append an audit receipt under local faults."],
+      ["Inject and recover", "Baseline/reset, then inject corruption, deletion, or partition. Let the watchdog act or press Restore now. Watch the timeline, file hashes, receipt, and status."],
+      ["What to look at", "Protected-file hashes vs baseline, timeline events, watchdog/restore status, audit receipt, and the exported snapshot."],
+      ["Limits", "Simulated/deterministic local faults, not hardware failure rates or real-time recovery; export is a Snapshot Lab v2 snapshot, not a signed trust anchor."],
+    ],
+  },
+  'collab': {
+    what: "Collaborative Editor: two windows share a document through BroadcastChannel (same profile) and, when available, the /collab relay, with presence, monotonic versions, last-writer-wins snapshots, and SHA-256/line-diff convergence checks.",
+    proves: "It proves live same-profile collaboration and host-relay collaboration converge to the same text/SHA-256 in the demo, with presence and a visible diff when they diverge. It is not a claim about network partitions, multi-server coordination, or CRDTs beyond simple LWW snapshots.",
+    how: "Open a second Collaborative Editor window and type in either; watch presence, version/SHA, and the diff. For relay use, ensure the host /collab room is available; same-profile tabs work over BroadcastChannel.",
+    sections: [
+      ["What it is", "A two-window collaborative editor with BroadcastChannel and optional host-relay transport, presence, monotonic versions, LWW snapshots, and convergence checks."],
+      ["What it proves", "That two windows can converge to the same text/SHA-256 in the demo, show presence, and reveal a line diff when they diverge."],
+      ["Run two windows", "Open a second Collaborative Editor window and type in either. Watch presence, version/SHA, and the diff. For relay use, ensure the host /collab room is available; same-profile tabs use BroadcastChannel."],
+      ["What to look at", "Presence names/colors/carets, version/SHA-256, the line diff, and convergence status."],
+      ["Limits", "Simple last-writer-wins snapshots, not a CRDT or multi-server coordination proof; network partitions and simultaneous writes are not fully modeled."],
+    ],
+  },
+  'cluster': {
+    what: "Cluster: a multi-tab map-reduce lab where OS windows are simulated nodes; a coordinator dispatches word-count shards over BroadcastChannel, workers return partial counts, and a single-node reference verifies PASS/FAIL.",
+    proves: "It proves the map/reduce protocol, worker reassignment after stale tabs, coordinator recovery, duplicate/late-result handling, and agreement with a single-node reference. Nodes are simulated in one browser; there is no shared storage or real machine network.",
+    how: "Add worker tabs/nodes, submit a map-reduce job, watch map/reduce/progress, then kill/recover a worker or coordinator and submit again. Compare the merged result to the reference.",
+    sections: [
+      ["What it is", "A multi-tab map-reduce lab: coordinator/workers simulated as OS windows, BroadcastChannel messaging, word-count shards, and a single-node reference."],
+      ["What it proves", "That the map/reduce protocol, worker reassignment after stale tabs, coordinator recovery, duplicate/late-result handling, and reference agreement work in the demo."],
+      ["Run a job", "Add worker tabs/nodes, submit a map-reduce job, watch map/reduce/progress, then compare the merged result to the reference."],
+      ["Fault handling", "Kill/recover a worker or coordinator and submit again; watch reassignment, stale timeouts, and duplicate/late-result handling."],
+      ["Limits", "Nodes are simulated in one browser; there is no shared storage or real machine network. It is a protocol lab, not a production distributed system."],
+    ],
+  },
+  'raft': {
+    what: "Raft: a multi-tab consensus lab where nodes elect a leader with randomized timeouts, replicate an append-only log, commit on a majority, and apply set/inc commands to a tiny key-value state machine.",
+    proves: "It proves election, log replication, majority commit, ordered application, and healing/rebalance after leader/follower failure or partition in the demo. It is a teaching lab, not production Raft: no persistence, snapshots, membership changes beyond 1-3 nodes, or linearized read-index leases across partitions.",
+    how: "Elect a leader, run set/inc commands, then kill/partition the leader or a follower and heal. Watch the log, commit index, quorum, and KV state; recover and confirm convergence.",
+    sections: [
+      ["What it is", "A multi-tab Raft lab: election, log replication, majority commit, ordered application, and a tiny key-value state machine."],
+      ["What it proves", "That leader election, log replication, majority commit, ordered application, and healing/rebalance work in the demo after failures/partitions."],
+      ["Run a consensus demo", "Elect a leader, run set/inc commands, then kill/partition the leader or a follower and heal. Watch the log, commit index, quorum, and KV state; recover and confirm convergence."],
+      ["Fault/partition handling", "Use the fault buttons to kill/partition a leader/follower, then heal. Watch re-election, log catch-up, quorum, and state-machine application."],
+      ["Limits", "Teaching lab, not production Raft: no persistence, snapshots, membership changes beyond 1-3 nodes, or linearized read-index leases across partitions."],
+    ],
+  },
+};
+/* The boot shell is the same terminal UI under the name 'shell'; alias it so
+   its ? panel gets the full Terminal help instead of the generic fallback. */
+APP_HELP.shell = APP_HELP.terminal;
+let appHelpEl = null;
+let appHelpTimer = 0;
+let appHelpAnchor = null;
+
+function appHelpContent(name, app) {
+  const reg = (typeof appRegistry !== 'undefined' && appRegistry.get(name)) || {};
+  /* The window passes its app object; the desktop tooltip passes only the name,
+     so fall back to the registry for the label/icon instead of showing the key. */
+  const d = (app && typeof app === 'object' && (appRegistry.get(name) || app)) || reg;
+  const h = APP_HELP[name] || {};
+  return {
+    label: d.label || name,
+    icon: d.icon || '▤',
+    what: h.what || d.desc || `Open ${d.label || name} to use this tool.`,
+    proves: h.proves || '',
+    how: h.how || 'Launch it and use the on-screen controls; the status line shows the current mode.',
+    sections: h.sections || [],
+  };
+}
+
+function appHelpRows(name, app) {
+  const c = appHelpContent(name, app);
+  const rows = [['What it does', c.what]];
+  if (c.proves) rows.push(['What it proves', c.proves]);
+  rows.push(['How to use', c.how]);
+  const taken = new Set(['What it does', 'What it is', 'What it proves', 'How to use']);
+  for (const [k, v] of (c.sections || [])) {
+    /* Sections repeat the top rows for some apps; skip those to avoid
+       duplicate panels, and keep the longer demo/limits notes. */
+    if (taken.has(k)) continue;
+    taken.add(k);
+    rows.push([k, v]);
+  }
+  return rows;
+}
+
+function ensureAppHelpEl() {
+  if (appHelpEl) return appHelpEl;
+  const el = document.createElement('div');
+  el.id = 'appHelp';
+  el.className = 'app-help';
+  el.setAttribute('role', 'tooltip');
+  el.hidden = true;
+  document.body.appendChild(el);
+  appHelpEl = el;
+  return el;
+}
+
+function showAppHelp(name, anchor) {
+  const el = ensureAppHelpEl();
+  const c = appHelpContent(name);
+  /* Dynamic values (icon, label, description, hint) all pass through esc();
+     the markup itself is static, so this innerHTML cannot inject markup. */
+  el.innerHTML =
+    `<div class="ah-head"><span class="ah-ico" aria-hidden="true">${esc(c.icon)}</span><strong>${esc(c.label)}</strong></div>` +
+    `<div class="ah-row"><span class="ah-k">What it does</span><span class="ah-v">${esc(c.what)}</span></div>` +
+    (c.proves ? `<div class="ah-row"><span class="ah-k">What it proves</span><span class="ah-v">${esc(c.proves)}</span></div>` : '') +
+    `<div class="ah-row"><span class="ah-k">How to use</span><span class="ah-v">${esc(c.how)}</span></div>`;
+  el.hidden = false;
+  const r = anchor.getBoundingClientRect();
+  const pw = el.offsetWidth, ph = el.offsetHeight;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  let left = Math.round(r.left + r.width / 2 - pw / 2);
+  let top = Math.round(r.top - ph - 10);
+  if (top < 8) top = Math.round(r.bottom + 10);
+  left = Math.max(8, Math.min(vw - pw - 8, left));
+  top = Math.max(8, Math.min(vh - ph - 8, top));
+  el.style.left = `${left}px`;
+  el.style.top = `${top}px`;
+  appHelpAnchor = anchor;
+  anchor.setAttribute('aria-describedby', 'appHelp');
+}
+
+function hideAppHelp() {
+  clearTimeout(appHelpTimer);
+  appHelpTimer = 0;
+  if (appHelpEl) { appHelpEl.hidden = true; appHelpEl.innerHTML = ''; }
+  if (appHelpAnchor) appHelpAnchor.removeAttribute('aria-describedby');
+  appHelpAnchor = null;
+}
+
 function buildDesktopIcons() {
   const el = $('#desktopIcons');
   if (!el) return;
-  /* App labels/icon names are static registry data; esc() still sanitizes them. */
-  el.innerHTML = desktopGroups().map((g) =>
-    `<div class="desktop-group">${esc(g.label)}</div>` +
-    g.apps.map((a) => `<div class="desktop-icon" data-app="${a.name}"><div class="di-ico">${a.icon}</div><div>${a.label}</div></div>`).join('')
-  ).join('');
-  el.addEventListener('click', (e) => {
-    const icon = e.target.closest('.desktop-icon');
-    if (icon) launch(icon.dataset.app);
-  });
+  wireDesktopIconEvents();
+  const layout = loadDesktopLayout();
+  const apps = desktopAppList();
+  const visible = apps.filter((a) => !layout.removed.includes(a.name));
+  const rect = el.getBoundingClientRect();
+  const w = Math.max(320, Math.round(rect.width || el.clientWidth || window.innerWidth));
+  const h = Math.max(240, Math.round(rect.height || el.clientHeight || window.innerHeight));
+  const placed = assignDesktopPositions(visible, layout, w, h);
+  const scrollTop = el.scrollTop;
+
+  /* Persist the full layout, not just moved icons, so a reload restores the
+     exact arrangement instead of re-packing the default grid. */
+  for (const a of visible) layout.positions[a.name] = placed.get(a.name);
+  saveDesktopLayout();
+
+  /* App names/labels/icons come from the static registry (and installed site
+     metadata); every dynamic string is escaped above, so this markup is safe. */
+  el.innerHTML = visible.map((a) => {
+    const p = placed.get(a.name) || [12, 96];
+    return `<div class="desktop-icon" data-app="${esc(a.name)}" role="button" tabindex="0" aria-label="Open ${esc(a.label)}" style="left:${p[0]}px;top:${p[1]}px">` +
+      `<span class="di-x" data-remove="${esc(a.name)}" role="button" tabindex="-1" aria-label="Remove ${esc(a.label)} from desktop">×</span>` +
+      `<div class="di-ico">${a.icon}</div><div class="di-label">${esc(a.label)}</div>` +
+      `</div>`;
+  }).join('');
+  el.scrollTop = scrollTop;
 }
 
 function buildStartMenu() {
@@ -10906,6 +12263,9 @@ function wireChrome() {
   }
   const qsimBtn = $('#qsimBtn');
   if (qsimBtn) qsimBtn.addEventListener('click', () => { if (startMenu) startMenu.hidden = true; launch('qminsky'); });
+  const bgBtn = $('#auroraBgBtn');
+  if (bgBtn) bgBtn.addEventListener('click', () => setDesktopBackground(currentBackground() === 'aurora' ? 'field' : 'aurora'));
+  updateBgButton();
   const appsBtn = $('#appsBtn');
   if (appsBtn) {
     // Keep the menu open while the Apps button is pressed; it re-opens and
@@ -11959,6 +13319,319 @@ async function checkAuthGate() {
   }
 }
 
+/* Desktop background: a calm aurora haze (CSS). The 2D qsim field is the
+   other option. Pure CSS, pointer-transparent, behind the desktop UI; the old
+   "nebula" preference maps to Aurora. */
+const DESKTOP_BG_KEY = 'qminsky_desktop_bg_v1';
+
+let quantumBg = null;
+
+function auroraBgEl() {
+  let el = document.getElementById('desktopBg');
+  if (el) return el;
+  const desk = document.getElementById('desktop');
+  if (!desk) return null;
+  el = document.createElement('div');
+  el.id = 'desktopBg';
+  el.className = 'desktop-bg';
+  const canvas = document.createElement('canvas');
+  canvas.className = 'aurora-canvas';
+  el.appendChild(canvas);
+  desk.insertBefore(el, desk.firstChild);
+  return el;
+}
+
+function ensureAuroraBg() {
+  const el = auroraBgEl();
+  if (!el) return null;
+  el.hidden = false;
+  if (!quantumBg) {
+    const canvas = el.querySelector('canvas');
+    quantumBg = createQuantumBackground(canvas);
+  }
+  quantumBg.resize();
+  quantumBg.start();
+  return el;
+}
+
+function clearAuroraBg() {
+  if (quantumBg) {
+    quantumBg.stop();
+    quantumBg = null;
+  }
+  const el = document.getElementById('desktopBg');
+  if (el) el.hidden = true;
+}
+
+function currentBackground() {
+  try {
+    const v = localStorage.getItem(DESKTOP_BG_KEY);
+    // "nebula" was the previous 3D background; it is now the calm Aurora.
+    return v === 'field' ? 'field' : 'aurora';
+  } catch (e) { return 'aurora'; }
+}
+
+function updateBgButton() {
+  const btn = document.getElementById('auroraBgBtn');
+  if (!btn) return;
+  const on = currentBackground() === 'aurora';
+  btn.classList.toggle('on', on);
+  btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  btn.textContent = on ? 'Aurora' : 'Field';
+  btn.title = on ? 'Desktop background: Aurora — click for Field' : 'Desktop background: Field — click for Aurora';
+}
+
+function setDesktopBackground(mode, opts = {}) {
+  const m = mode === 'field' ? 'field' : 'aurora';
+  if (m === 'aurora') {
+    ensureAuroraBg();
+    if (window.QMSField) window.QMSField.setEnabled(false);
+  } else {
+    clearAuroraBg();
+    if (window.QMSField) window.QMSField.setEnabled(true);
+  }
+  let stored = null;
+  try { stored = localStorage.getItem(DESKTOP_BG_KEY); } catch (e) { /* private mode */ }
+  if (!opts.silent || stored === 'nebula' || stored === null) {
+    try { localStorage.setItem(DESKTOP_BG_KEY, m); } catch (e) { /* private mode */ }
+  }
+  updateBgButton();
+  return m;
+}
+
+/* Quantum aurora: interference fringes, qubits in superposition (two
+   glowing positions, one bright), entangled pairs, and stars. 2D canvas,
+   no filters, drawn at 60fps; reduced motion gets one static frame. */
+function createQuantumBackground(canvas) {
+  const ctx = canvas.getContext('2d');
+  const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const CORE = ['120, 240, 255', '255, 190, 120', '190, 150, 255'];
+  const glows = [];
+  let w = 1, h = 1, dpr = 1, running = false, staticMode = mq.matches;
+  let raf = 0, t0 = 0;
+  let particles = [], stars = [], pairs = [];
+  let pattern = null, pw = 1, ph = 1;
+
+  function makeGlow(rgb) {
+    const c = document.createElement('canvas');
+    c.width = c.height = 64;
+    const g = c.getContext('2d');
+    const grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+    grad.addColorStop(0, `rgba(${rgb}, 1)`);
+    grad.addColorStop(0.18, `rgba(${rgb}, .85)`);
+    grad.addColorStop(0.45, `rgba(${rgb}, .22)`);
+    grad.addColorStop(1, `rgba(${rgb}, 0)`);
+    g.fillStyle = grad;
+    g.fillRect(0, 0, 64, 64);
+    return c;
+  }
+  for (const rgb of CORE) glows.push(makeGlow(rgb));
+
+  function buildPattern() {
+    pw = Math.max(500, Math.round(w * 1.6));
+    ph = Math.max(350, Math.round(h * 1.6));
+    const c = document.createElement('canvas');
+    c.width = pw; c.height = ph;
+    const g = c.getContext('2d');
+    for (let x = 0; x < pw; x += 2) {
+      const s = Math.sin(x * 0.045 + Math.sin(x * 0.008) * 2.2);
+      const s2 = Math.sin(x * 0.11 + 1.7);
+      const a = 0.045 + 0.075 * (0.5 + 0.5 * s) + 0.030 * (0.5 + 0.5 * s2);
+      g.fillStyle = `rgba(120, 230, 255, ${a})`;
+      g.fillRect(x, 0, 2, ph);
+    }
+    pattern = c;
+  }
+
+  function makeQubit(x0, y0, pair) {
+    const r = Math.random();
+    return {
+      x0, y0,
+      drift: 6 + Math.random() * 18,
+      driftSpeed: 0.03 + Math.random() * 0.08,
+      ph: Math.random() * Math.PI * 2,
+      spread: 12 + Math.random() * 42,
+      sway: 0.15 + Math.random() * 0.40,
+      speed: 0.35 + Math.random() * 0.90,
+      phase: Math.random() * Math.PI * 2,
+      core: 1.5 + Math.random() * 1.7,
+      glow: 22 + Math.random() * 30,
+      ci: r < 0.55 ? 0 : r < 0.80 ? 1 : 2,
+      pair
+    };
+  }
+
+  function buildScene() {
+    const area = w * h;
+    const count = Math.round(Math.max(90, Math.min(200, area / 2400)));
+    const pairN = Math.round(count * 0.26);
+    particles = [];
+    for (let i = 0; i < pairN; i++) {
+      const cx = Math.random() * w;
+      const cy = Math.random() * h;
+      particles.push(makeQubit(cx + (Math.random() - 0.5) * 70, cy + (Math.random() - 0.5) * 70, i));
+      particles.push(makeQubit(cx + (Math.random() - 0.5) * 70, cy + (Math.random() - 0.5) * 70, i));
+    }
+    for (let i = pairN * 2; i < count; i++) {
+      particles.push(makeQubit(Math.random() * w, Math.random() * h, -1));
+    }
+    pairs = [];
+    for (let i = 0; i < pairN; i++) {
+      pairs.push({ i: i * 2, j: i * 2 + 1, phase: Math.random() * Math.PI * 2 });
+    }
+
+    stars = [];
+    const starN = Math.round(Math.max(100, Math.min(240, area / 1800)));
+    for (let i = 0; i < starN; i++) {
+      stars.push({
+        x: Math.random() * w,
+        y: Math.random() * h,
+        r: 1.0 + Math.random() * 1.1,
+        base: 0.40 + Math.random() * 0.60,
+        speed: 0.5 + Math.random() * 1.8,
+        ph: Math.random() * Math.PI * 2,
+        rgb: Math.random() < 0.15 ? '255, 230, 190' : '210, 235, 255'
+      });
+    }
+  }
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = Math.max(1, Math.round(rect.width));
+    h = Math.max(1, Math.round(rect.height));
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    buildPattern();
+    buildScene();
+  }
+
+  function positions(p, t) {
+    const bx = p.x0 + Math.sin(t * p.driftSpeed + p.ph) * p.drift;
+    const by = p.y0 + Math.cos(t * p.driftSpeed * 0.9 + p.ph * 1.3) * p.drift * 0.7;
+    const ang = t * p.sway + p.ph * 0.7;
+    const rx = Math.cos(ang) * p.spread;
+    const ry = Math.sin(ang) * p.spread;
+    return { a: { x: bx + rx, y: by + ry }, b: { x: bx - rx, y: by - ry } };
+  }
+
+  function wash(x, y, rx, ry, rgb, alpha) {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, Math.max(rx, ry));
+    g.addColorStop(0, `rgba(${rgb}, ${alpha})`);
+    g.addColorStop(1, `rgba(${rgb}, 0)`);
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  function draw(t) {
+    ctx.clearRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'lighter';
+
+    const wt = t * 0.05;
+    wash(w * 0.28 + Math.sin(wt) * w * 0.05, h * 0.34 + Math.cos(wt * 0.8) * h * 0.05, w * 0.55, h * 0.55, '40, 200, 220', 0.10);
+    wash(w * 0.78 + Math.cos(wt * 0.7) * w * 0.06, h * 0.72 + Math.sin(wt * 0.9) * h * 0.05, w * 0.50, h * 0.50, '120, 100, 240', 0.08);
+
+    if (pattern) {
+      ctx.save();
+      ctx.globalAlpha = 0.8;
+      ctx.translate(w / 2, h / 2);
+      ctx.rotate(Math.sin(t * 0.06) * 0.10);
+      const sc = 1 + 0.03 * Math.sin(t * 0.05);
+      ctx.scale(sc, sc);
+      const off = (t * 14) % (pw * 0.2);
+      ctx.drawImage(pattern, -pw / 2 + off, -ph / 2);
+      ctx.restore();
+    }
+
+    for (const s of stars) {
+      const a = s.base * (0.55 + 0.45 * Math.sin(t * s.speed + s.ph));
+      ctx.fillStyle = `rgba(${s.rgb}, ${a.toFixed(3)})`;
+      ctx.fillRect(s.x, s.y, s.r, s.r);
+    }
+
+    const pos = particles.map((p) => positions(p, t));
+    ctx.lineWidth = 1;
+    for (const pr of pairs) {
+      const p1 = pos[pr.i], p2 = pos[pr.j];
+      const a = 0.04 + 0.10 * (0.5 + 0.5 * Math.sin(t * 0.7 + pr.phase));
+      ctx.strokeStyle = `rgba(140, 220, 255, ${a.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.moveTo(p1.a.x, p1.a.y);
+      ctx.lineTo(p2.a.x, p2.a.y);
+      ctx.stroke();
+    }
+
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      const q = pos[i];
+      const s = 0.5 + 0.5 * Math.sin(t * p.speed + p.phase);
+      ctx.globalAlpha = 0.26 + 0.44 * (1 - s);
+      ctx.drawImage(glows[p.ci], q.a.x - p.glow / 2, q.a.y - p.glow / 2, p.glow, p.glow);
+      ctx.globalAlpha = 0.26 + 0.44 * s;
+      ctx.drawImage(glows[p.ci], q.b.x - p.glow / 2, q.b.y - p.glow / 2, p.glow, p.glow);
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = `rgba(${CORE[p.ci]}, ${((1 - s) * 1.0).toFixed(3)})`;
+            ctx.fillRect(q.a.x - p.core / 2, q.a.y - p.core / 2, p.core, p.core);
+            ctx.fillStyle = `rgba(${CORE[p.ci]}, ${(s * 1.0).toFixed(3)})`;
+      ctx.fillRect(q.b.x - p.core / 2, q.b.y - p.core / 2, p.core, p.core);
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+
+  function tick(now) {
+    if (!running) return;
+    if (staticMode) {
+      draw(0);
+      running = false;
+      return;
+    }
+    draw((now - t0) / 1000);
+    raf = requestAnimationFrame(tick);
+  }
+
+  function start() {
+    if (running) return;
+    const rect = canvas.getBoundingClientRect();
+    if (Math.round(rect.width) !== w || Math.round(rect.height) !== h) resize();
+    if (staticMode) { draw(0); return; }
+    running = true;
+    t0 = performance.now();
+    raf = requestAnimationFrame(tick);
+  }
+
+  function stop() {
+    running = false;
+    if (raf) cancelAnimationFrame(raf);
+    raf = 0;
+  }
+
+  const onMQ = (e) => {
+    staticMode = e.matches;
+    if (staticMode) { stop(); draw(0); }
+    else start();
+  };
+  if (mq.addEventListener) mq.addEventListener('change', onMQ);
+  else if (mq.addListener) mq.addListener(onMQ);
+
+  if (window.ResizeObserver) {
+    let scheduled = false;
+    const ro = new ResizeObserver(() => {
+      if (scheduled) return;
+      scheduled = true;
+      requestAnimationFrame(() => {
+        scheduled = false;
+        const rect = canvas.getBoundingClientRect();
+        if (Math.round(rect.width) !== w || Math.round(rect.height) !== h) resize();
+      });
+    });
+    ro.observe(canvas);
+  }
+
+  return { resize, start, stop };
+}
+
 async function boot() {
   const t0 = performance.now();
   window.__bootMarks = [];
@@ -12059,6 +13732,9 @@ async function boot() {
   // Live qsim wallpaper: the scheduler's own amplitudes drive the desktop.
   try { if (window.QMSField) window.QMSField.init(document.getElementById('osField')); } catch (e) { console.warn('field init failed', e); }
   try { if (window.QMS3D) window.QMS3D.init(); } catch (e) { console.warn('3d init failed', e); }
+  // Desktop background: Nebula by default, fed by the live qsim amplitudes.
+  try { setDesktopBackground(localStorage.getItem(DESKTOP_BG_KEY) || 'nebula', { silent: true }); }
+  catch (e) { console.warn('desktop background init failed', e); }
   shell.printLine('');
   shell.printLine(`QMinSky OS booted in ${(performance.now() - t0).toFixed(0)} ms. Type help, qgrep quantum, qsim, or open an app from the Start menu.`, 'ok');
   notify(t('notify.boot'), t('notify.bootBody'), 'ok');

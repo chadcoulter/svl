@@ -85,6 +85,10 @@ test-host:
 check: verify test-core test-host test-e2e
 
 serve:
+	$(PYTHON) tools/serve_stack.py --proxy-port 8000 --wg-port 8765
+
+# The proxy alone (use when wg_server.py is already running on :8765).
+serve-proxy:
 	$(PYTHON) proxy_server.py --port 8000
 
 serve-static:

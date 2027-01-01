@@ -1,0 +1,35 @@
+// Generated: pk recovery for a deferred-log message hash.
+import "secp256k1_recover.svl"
+import "tiny_svl_lib.svl"
+
+module neg2_1000000 {
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let n: int = [16705, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let exp_p: int = [64557, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let exp_n: int = [16703, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let exp4: int = [65292, 49151, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 16383]
+    let r: int = [36763, 41740, 31345, 52744, 5359, 3307, 15030, 2644, 22612, 52798, 13863, 27430, 37951, 60086, 9562, 57231]
+    let s: int = [15466, 34637, 22797, 64965, 48143, 8613, 21928, 41742, 41313, 39765, 15617, 18118, 45970, 28697, 56910, 45385]
+    let z_log: Log = log_from_fixed(0, [14227, 50479, 63908, 41448, 39010, 4950, 18620, 1470, 44246, 18372, 64460, 32231, 19778, 19728, 16960, 15])
+    let e: int = zeros(16)
+    shr_const(z_log.mag, 224, e)
+    let ten: int = zeros(16)
+    ten[0] = 10
+    let zn: int = zeros(16)
+    mod_pow(ten, e, n, zn)
+    let qx: int = zeros(16)
+    let qy: int = zeros(16)
+    let ok: int = recover_pubkey(gx, gy, zn, r, s, n, exp_p, exp_n, p, exp4, qx, qy)
+    print("RECOVER OK: "); print_int(ok); print("\n")
+    print("QX "); print16(qx); print("\n")
+    print("QY "); print16(qy); print("\n")
+    let v: int = zeros(16)
+    verify_ecdsa(gx, gy, qx, qy, zn, r, s, n, exp_n, p, exp_p, v)
+    print("SIG VERIFY: "); print_int(v[0]); print("\n")
+    if ok == 1 && v[0] == 1 then { print("RESULT OK\n") } else { print("RESULT FAIL\n") }
+    return 0
+  }
+}

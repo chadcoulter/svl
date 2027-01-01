@@ -34,6 +34,13 @@ Open <http://127.0.0.1:8765/wg.html>. Defaults: host `127.0.0.1`, port `8765`,
 database `~/.qms/workgroups.db`, accounts `~/.qms/accounts.json`, slot capacity
 `512` (`--cap`, max `2048`), session TTL `12h` (`--session-ttl`).
 
+With the OS and its proxy, run `make serve` from `product/qmesh_studio`; it
+starts this server on :8765 and the proxy on :8000, reusing an existing :8765
+listener. The command above is for standalone use (open :8765/wg.html directly).
+A plain static file server cannot proxy `/api/wg/*`; through the OS, use the
+proxy on :8000 (`make serve`), and the login form will say so if you try
+otherwise.
+
 Create accounts first (the same store the QMinSky OS uses):
 
 ```bash
@@ -78,11 +85,12 @@ any authenticated user.
 | member | no | only own connection | no | yes (active roster; pending hidden) |
 | pending | no | no | no | no (403) |
 
-The creator is owner. A workgroup has exactly one owner connection at creation;
-role changes are owner-only by design so an admin cannot seize control. There
-is no separate owner transfer flow: the owner remains the owner connection
-unless it is revoked, in which case the workgroup has no active owner until
-an admin promotes someone (the API does not auto-promote).
+The creator is owner. A workgroup must always keep at least one active
+owner: the last owner cannot demote themselves or be revoked, and an admin
+cannot revoke the owner to seize control. Ownership can still move — an owner
+can promote another owner and then step down, and the API's `owner` field
+follows the live owner connection. Role changes are owner-only by design so an
+admin cannot seize control.
 
 ## HTTP API
 
@@ -134,10 +142,12 @@ JSON endpoints because they require credentials.
   only, else 409.
 - `POST /api/wg/connections/<id>/revoke` -> 200; an admin/owner can revoke
   anyone, a member can revoke only their own connection. Active only, else
-  409.
+  409. Revoking the last active owner returns 409 "cannot revoke the last
+  owner"; an owner cannot revoke their own connection.
 - `POST /api/wg/connections/<id>/role` `{role:"member"|"admin"|"owner"}` (or
-  numeric 0/1/2) -> 200; owner only, active only, else 403/409. Roles are
-  0 member, 1 admin, 2 owner.
+  numeric 0/1/2) -> 200; owner only, active only, else 403/409. Changing the
+  last active owner's role returns 409 "cannot change the last owner's role".
+  Roles are 0 member, 1 admin, 2 owner.
 
 Example:
 
@@ -183,11 +193,15 @@ make test-host                          # includes this test
 
 The test creates temporary accounts and a temporary database, covers login,
 cookie HttpOnly, token auth, create/duplicate/invalid slug, pending approval,
-roster visibility, role authorization, self-revoke/rejoin, cross-origin CSRF,
-logout, restart persistence, and the 429 password window (token auth still
-works). The browser UI flow was exercised separately: Alice creates a group,
-Bob joins, Alice approves, Bob sees MEMBER, Alice revokes Bob, Bob rejoins,
-and Alice re-approves.
+roster visibility, role authorization, the last-owner guard (the sole owner
+cannot demote self or be revoked, and an admin cannot revoke the owner),
+multi-owner transfer and the live owner field, self-revoke/rejoin,
+cross-origin CSRF, logout, restart persistence, and the 429 password window
+(token auth still works). The browser UI flow was exercised separately: Alice
+creates a group, Bob joins, Alice approves, Bob sees MEMBER, Alice revokes
+Bob, Bob rejoins, and Alice re-approves. The UI was also exercised with the
+last-owner guard: an admin's attempt to revoke the owner shows the 409 toast
+and leaves the owner active, while revoking a non-owner succeeds.
 
 ## Limits
 
@@ -197,8 +211,9 @@ and Alice re-approves.
   check honors `X-Forwarded-Proto`/`X-Forwarded-Host` when set).
 - No ban/quarantine flag: a revoked member can rejoin and re-request. Add a
   ban list if revocation must be permanent.
-- No owner transfer/auto-promote: revoking the owner leaves a workgroup without
-  an active owner until an admin promotes someone manually.
+- No automatic owner transfer: an owner can promote another owner and step
+  down, but the last owner cannot be removed, so a group cannot be left
+  ownerless. The API's `owner` field follows the live owner.
 - No invites beyond the slug, no email/verification, no per-workgroup private
   listing, no pagination; `/cap` bounds slots (default 512, max 2048).
 - No audit log of role/approval changes in the database; the API returns the

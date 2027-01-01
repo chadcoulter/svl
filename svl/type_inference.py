@@ -50,6 +50,9 @@ BUILTIN_SIGNATURES = {
     # synthesize() special case, which types it as [int] so len()/a[i] match a literal
     'len':       (['handle'], 'int'),  # length word of an array or string pointer
     'free':      (['handle'], 'void'), # return an allocation to the free list
+    'sqrt':      (['float'], 'float'), # math builtin: f64 sqrt (f32 handled in codegen)
+    'min':       (['float', 'float'], 'float'), # math builtin (int min/max handled in codegen)
+    'max':       (['float', 'float'], 'float'), # math builtin (int max/min handled in codegen)
 }
 
 # `extern "c" func name(...)` declarations are host imports, not user functions; they are
@@ -343,6 +346,21 @@ class TypeInferencer:
         
         # Both are concrete types
         if t1.kind != t2.kind:
+            # Array<T> and List<T> are the same runtime handle here: an array
+            # literal synthesizes List<T> and the compiler lowers it to an
+            # array, and `[T]` and `vec<T, n>` both denote a T-array.  An
+            # annotated `let`/parameter must therefore accept a list value of
+            # the same element type; unrelated generics (e.g. List<B> vs
+            # [C]) still reject.
+            same_array = (t1.kind == "array" and t2.kind == "generic"
+                         and t2.generic_name in ("List", "Vec"))
+            if not same_array:
+                same_array = (t1.kind == "generic" and t2.kind == "array"
+                              and t1.generic_name in ("List", "Vec"))
+            if same_array and len(t1.args) == 1 and len(t2.args) == 1:
+                self.unify(t1.args[0], t2.args[0])
+                # Keep the caller's annotation side for the recorded type.
+                return t2 if t2.kind == "array" else t1
             raise UnificationError("Kind mismatch", t1, t2)
         
         if t1.kind in ('prim', 'struct'):
@@ -404,13 +422,20 @@ class TypeInferencer:
             name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
             return Type.prim(name)
         if (ann.kind in ('struct', 'generic') and isinstance(ann.value, str)
-                and ann.value in ('f32', 'f64', 'float32', 'float')):
+                and ann.value in ('f32', 'f64', 'float32', 'float',
+                                  'u32', 'u8', 'i32', 'i64', 'u64', 'i8')):
             # The parser's type-name whitelist treats any identifier it does not
-            # know as a *struct* name, so `float32` arrives as kind='struct'
-            # value='float32'. Routing it through here keeps it a prim type and
-            # lets it unify with the inferred type instead of failing with
-            # "Kind mismatch: float32 vs float32".
-            name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
+            # know as a *struct* name, so `float32`/`u32` arrive as
+            # kind='struct' with that name. Routing them through here keeps them
+            # prim types: floats map to their runtime float kind, and every
+            # integer alias maps to the backend's single `int` word (i32).
+            # The long float spellings must survive too — mapping them to
+            # `int` broke every `float32` annotation that arrived with kind
+            # 'struct' (the parser only yields `prim` for some keywords).
+            canon = {'f32': 'float32', 'f64': 'float', 'float32': 'float32',
+                     'float': 'float', 'u32': 'int', 'u8': 'int', 'i32': 'int',
+                     'i64': 'int', 'u64': 'int', 'i8': 'int'}
+            name = canon.get(ann.value, ann.value)
             return Type.prim(name)
         elif ann.kind == 'struct':
             # Check if this is a user-defined struct (in env.structs)
@@ -891,13 +916,18 @@ class TypeInferencer:
             if struct_fields and field_name in struct_fields:
                 return struct_fields[field_name]
         
-        # If struct_type is a generic (e.g., Point), try to get struct name from generic_name
-        if struct_type.kind == 'generic':
-            struct_name = struct_type.generic_name
+        # Resolve the field's real type instead of int/void: fields are f64/f32
+        # slots here, and typing them int made `a.x + b.x` lower to i32.add on
+        # f64 loads (invalid WASM, or silently wrong bits).
+        struct_name = None
+        if struct_type.kind == 'struct' and struct_type.args:
+            struct_name = struct_type.args[0]
+        elif struct_type.kind == 'generic':
+            struct_name = getattr(struct_type, 'generic_name', None)
+        if struct_name:
             struct_fields = env.lookup_struct(struct_name)
             if struct_fields and field_name in struct_fields:
                 return struct_fields[field_name]
-        
         return Type.prim('void')
     
     def _synth_index(self, expr: Any, env: TypeEnv) -> Type:
@@ -1151,7 +1181,7 @@ class TypeChecker:
             narrow_float = (getattr(expected, 'kind', None) == 'prim'
                             and bool(getattr(expected, 'args', None))
                             and expected.args[0] == 'float32')
-            if literal_float and narrow_float:
+            if (literal_float and narrow_float) or self._narrow_int_literal(stmt.value, expected):
                 value_type = expected
             else:
                 try:
@@ -1395,14 +1425,33 @@ class TypeChecker:
             struct_fields[field.name] = field_type
         self.env.structs[stmt.name] = struct_fields
     
+    @staticmethod
+    def _narrow_int_literal(value: Any, expected: Any) -> bool:
+        """An integer literal may carry any integer annotation.
+
+        `37` has kind `int`; annotating it `u32`/`u8`/`i32` is a source-level choice,
+        not a different numeric type — the backend stores every integer as an i32 word
+        and the annotation only documents the range. Unifying literal `int` with `u32`
+        rejected the repository's own constants, so narrow it here.
+        """
+        if not (isinstance(value, Literal) and getattr(value, 'literal_type', None) == 'int'):
+            return False
+        if expected is None or getattr(expected, 'kind', None) != 'prim':
+            return False
+        args = getattr(expected, 'args', None) or []
+        return bool(args) and args[0] in ('int', 'i32', 'u32', 'i64', 'u64', 'u8', 'i8')
+
     def _check_const_decl(self, stmt: Any):
         value_type = self.inferencer.synthesize(stmt.value, self.env)
         if stmt.type_ann:
             expected = self._type_ann_to_type(stmt.type_ann, self.env)
-            try:
-                self.inferencer.unify(value_type, expected)
-            except UnificationError as e:
-                self.errors.append(f"Const type mismatch: {e}")
+            if self._narrow_int_literal(stmt.value, expected):
+                value_type = expected
+            else:
+                try:
+                    self.inferencer.unify(value_type, expected)
+                except UnificationError as e:
+                    self.errors.append(f"Const type mismatch: {e}")
         
         scheme = self.env.generalize(value_type, set())
         self.env = self.env.extend(stmt.name, scheme)
@@ -1414,10 +1463,13 @@ class TypeChecker:
         value_type = self.inferencer.synthesize(stmt.value, self.env)
         if stmt.type_ann:
             expected = self._type_ann_to_type(stmt.type_ann, self.env)
-            try:
-                self.inferencer.unify(value_type, expected)
-            except UnificationError as e:
-                self.errors.append(f"Var type mismatch: {e}")
+            if self._narrow_int_literal(stmt.value, expected):
+                value_type = expected
+            else:
+                try:
+                    self.inferencer.unify(value_type, expected)
+                except UnificationError as e:
+                    self.errors.append(f"Var type mismatch: {e}")
         
         scheme = self.env.generalize(value_type, set())
         self.env = self.env.extend(stmt.name, scheme)
@@ -1438,13 +1490,20 @@ class TypeChecker:
             name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
             return Type.prim(name)
         if (ann.kind in ('struct', 'generic') and isinstance(ann.value, str)
-                and ann.value in ('f32', 'f64', 'float32', 'float')):
+                and ann.value in ('f32', 'f64', 'float32', 'float',
+                                  'u32', 'u8', 'i32', 'i64', 'u64', 'i8')):
             # The parser's type-name whitelist treats any identifier it does not
-            # know as a *struct* name, so `float32` arrives as kind='struct'
-            # value='float32'. Routing it through here keeps it a prim type and
-            # lets it unify with the inferred type instead of failing with
-            # "Kind mismatch: float32 vs float32".
-            name = {'f32': 'float32', 'f64': 'float'}.get(ann.value, ann.value)
+            # know as a *struct* name, so `float32`/`u32` arrive as
+            # kind='struct' with that name. Routing them through here keeps them
+            # prim types: floats map to their runtime float kind, and every
+            # integer alias maps to the backend's single `int` word (i32).
+            # The long float spellings must survive too — mapping them to
+            # `int` broke every `float32` annotation that arrived with kind
+            # 'struct' (the parser only yields `prim` for some keywords).
+            canon = {'f32': 'float32', 'f64': 'float', 'float32': 'float32',
+                     'float': 'float', 'u32': 'int', 'u8': 'int', 'i32': 'int',
+                     'i64': 'int', 'u64': 'int', 'i8': 'int'}
+            name = canon.get(ann.value, ann.value)
             return Type.prim(name)
         elif ann.kind == 'struct':
             # Check if this is a user-defined struct (in env.structs)

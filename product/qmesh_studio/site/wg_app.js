@@ -8,6 +8,7 @@ const loginError = document.getElementById("loginError");
 const usernameInput = document.getElementById("username");
 const passwordInput = document.getElementById("password");
 const whoami = document.getElementById("whoami");
+const refreshButton = document.getElementById("refreshButton");
 const logoutButton = document.getElementById("logoutButton");
 const yourWorkgroups = document.getElementById("yourWorkgroups");
 const yourCount = document.getElementById("yourCount");
@@ -74,9 +75,18 @@ async function api(path, options = {}) {
 }
 
 function showLogin() {
+  closeMembers();
   appView.hidden = true;
   loginView.hidden = false;
   usernameInput.focus();
+}
+
+function failureMessage(err) {
+  const base = err.message || "Sign in failed";
+  if (err.status === 501 || err.status === 502 || err.status === 503) {
+    return base + " Workgroups needs the proxy on :8000 (run `make serve`), not a static file server.";
+  }
+  return base;
 }
 
 function showApp(me) {
@@ -222,10 +232,11 @@ loginForm.addEventListener("submit", async (event) => {
       method: "POST",
       body: { username: usernameInput.value, password: passwordInput.value },
     });
+    closeMembers();
     passwordInput.value = "";
     await refresh();
   } catch (err) {
-    loginError.textContent = err.message || "Sign in failed";
+    loginError.textContent = failureMessage(err);
     loginError.hidden = false;
   } finally {
     loginButton.disabled = false;
@@ -234,9 +245,14 @@ loginForm.addEventListener("submit", async (event) => {
 });
 
 logoutButton.addEventListener("click", async () => {
+  closeMembers();
   try { await api("/api/wg/logout", { method: "POST" }); } catch (_) { /* still show login */ }
   showLogin();
   state.me = null;
+});
+
+refreshButton.addEventListener("click", () => {
+  refresh();
 });
 
 yourWorkgroups.addEventListener("click", (event) => {
@@ -429,7 +445,7 @@ document.addEventListener("keydown", (event) => {
     showApp(me);
   } catch (err) {
     if (err.status !== 401) {
-      loginError.textContent = err.message || "Could not reach the workgroup server";
+      loginError.textContent = failureMessage(err);
       loginError.hidden = false;
     }
     showLogin();

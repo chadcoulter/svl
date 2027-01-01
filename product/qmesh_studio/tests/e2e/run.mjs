@@ -169,7 +169,8 @@ window.__e2e = {
       const ws = Array.from(document.querySelectorAll('.window'));
       if (!ws.length) break;
       const w = ws[ws.length - 1];
-      const x = Array.from(w.querySelectorAll('button')).find((b) => b.textContent.trim() === '\\u00d7');
+      const x = Array.from(w.querySelectorAll('button')).find((b) => b.classList.contains('win-dot') && b.classList.contains('close'))
+        || Array.from(w.querySelectorAll('button')).find((b) => b.textContent.trim() === '\\u00d7');
       if (!x) break;
       x.click();
     }
@@ -211,6 +212,17 @@ window.__e2e = {
     el.value = val;
     el.dispatchEvent(new Event('input', { bubbles: true }));
     el.dispatchEvent(new Event('change', { bubbles: true }));
+    return 'ok';
+  },
+  hit(nx, ny) {
+    const w = this.win();
+    const c = w && w.querySelector('.interference-canvas');
+    if (!c) return 'no-canvas';
+    const r = c.getBoundingClientRect();
+    const x = r.left + r.width * nx;
+    const y = r.top + r.height * ny;
+    c.dispatchEvent(new PointerEvent('pointerdown', { clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', button: 0, bubbles: true }));
+    window.dispatchEvent(new PointerEvent('pointerup', { clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', button: 0, bubbles: true }));
     return 'ok';
   },
   text() { const w = this.win(); return w ? w.innerText : ''; },
@@ -292,6 +304,7 @@ async function main() {
       seed: 'Seed', circuits: 'Circuit Studio', 'vault-cluster': 'Vault Cluster',
       qkd: 'QKD Chat', scheduler: 'Scheduler Lab', cluster: 'Cluster',
       selfheal: 'Self-Healing Console', sysinfo: 'Tasks', qminsky: 'QMinSky', qnn: 'QNN Lab', audit: 'Audit Ledger',
+      interference: 'Interference',
     };
     const closeAllWindows = async () => {
       let left = -1;
@@ -335,9 +348,9 @@ async function main() {
       }
     };
 
-    await scenario('boot renders 27 app icons', async () => {
+    await scenario('boot renders 28 app icons', async () => {
       const n = await cdp.evaluate(`document.querySelectorAll('.desktop-icon').length`);
-      assert(n === 27, 'icon count ' + n);
+      assert(n === 28, 'icon count ' + n);
       const chip = await cdp.evaluate(`(() => {
         const el = document.getElementById('whoamiChip');
         return el ? { present: true, hidden: el.hidden, text: el.textContent } : { present: false };
@@ -410,7 +423,7 @@ async function main() {
         'System order: ' + JSON.stringify(res.first.system));
       assert(res.first.installed[0] === 'qmany', 'Installed order: ' + JSON.stringify(res.first.installed));
       assert(res.total === res.registry, 'Apps view count ' + res.total + ' != registry ' + res.registry);
-      assert(res.counts.demos === 11 && res.counts.quantum === 9 && res.counts.network === 3 && res.counts.system === 11,
+      assert(res.counts.demos === 11 && res.counts.quantum === 10 && res.counts.network === 3 && res.counts.system === 11,
         'category counts: ' + JSON.stringify(res.counts));
 
       const sys = await cdp.evaluate(`(() => {
@@ -449,7 +462,7 @@ async function main() {
       assert(res.win === true, 'crash app window missing: ' + JSON.stringify(res));
       assert(/failed to start/.test(res.title || '') && /boom from test/.test(res.msg || ''),
         'crash card content: ' + JSON.stringify(res));
-      assert(res.icons === 27, 'desktop icons survived: ' + res.icons);
+      assert(res.icons === 28, 'desktop icons survived: ' + res.icons);
       const opened = await cdp.evaluate(`__e2e.open('terminal', 'Terminal')`);
       assert(opened === true, 'terminal still opens after the crash: ' + opened);
       await waitFor(cdp, `document.querySelectorAll('.window').length >= 2`, 5000, 'terminal beside crash window');
@@ -513,7 +526,35 @@ async function main() {
       assert(/"iterations": 3/.test(t), 'receipt iterations wrong');
       assert(/"target": "0101"/.test(t), 'target wrong');
       assert(/"targetProb": 0\.96/.test(t), 'targetProb not ~0.961');
-      assert(/target 0101\s*\|?\s*\d+\/1024/.test(t), 'target hit line missing');
+      assert(/target 0101\s*[|:=]\s*\d+\/1024/.test(t), 'target hit line missing');
+    });
+
+    await scenario('interference hologram: click collapses, eraser restores fringes', async () => {
+      await openApp('interference');
+      await waitFor(cdp, `__e2e.text().includes('coherence 100%')`, 10000, 'interference live');
+      const t0 = await text();
+      assert(/path q0/.test(t0) && /x 1\.00 · y 0\.00 · z 0\.00/.test(t0), 'path vector should be the unit Bloch vector at start');
+      const hit = await cdp.evaluate(`__e2e.hit(0.72, 0.62)`);
+      assert(hit === 'ok', 'canvas click: ' + hit);
+      await waitText('collapsed', 5000);
+      assert(await cdp.evaluate(`__e2e.text().includes('coherence 0%')`), 'coherence should read 0% while collapsed');
+      await click('Rephase');
+      await waitFor(cdp, `__e2e.text().includes('coherence 100%')`, 8000, 'rephase coherence');
+      await click('Path recorded');
+      await waitFor(cdp, `__e2e.text().includes('coherence 0%')`, 8000, 'recorded coherence');
+      let t = await text();
+      assert(/CNOT/.test(t), 'circuit missing CNOT: ' + t.slice(0, 500));
+      assert(/marker entangled/.test(t), 'panel should report marker entanglement');
+      await click('Quantum eraser');
+      await waitFor(cdp, `__e2e.text().includes('coherence 100%')`, 8000, 'eraser coherence');
+      t = await text();
+      assert(/marker measured X=/.test(t), 'panel should report marker measurement');
+      assert(/H M_X/.test(t) || /M_X/.test(t), 'circuit missing eraser H');
+      await click('Outcome +1');
+      await waitFor(cdp, `__e2e.text().includes('X=−1')`, 8000, 'outcome -1');
+      assert(/coherence 100%/.test(await text()), 'eraser should stay coherent after outcome flip');
+      const t2 = await text();
+      assert(/x -1\.00 · y 0\.00 · z 0\.00/.test(t2), 'path vector should flip to -x at π');
     });
 
     await scenario('vault-cluster migrates legacy localStorage once', async () => {
@@ -750,10 +791,16 @@ async function main() {
       const t1 = norm(await text());
       const m1 = t1.match(/CALLS\s*\|\s*A (\d+) · B (\d+)/);
       assert(m1, 'call counters missing');
-      await new Promise((r) => setTimeout(r, 1500));
-      const t2 = norm(await text());
-      const m2 = t2.match(/CALLS\s*\|\s*A (\d+) · B (\d+)/);
-      assert(m2 && Number(m2[1]) > Number(m1[1]), 'call counter did not advance');
+      // Poll for the counter instead of one fixed 1.5 s sleep, so a
+      // loaded CI box or a slow frame can't race the machine forward.
+      let advanced = false;
+      for (let i = 0; i < 12; i++) {
+        await new Promise((r) => setTimeout(r, 250));
+        const t2 = norm(await text());
+        const m2 = t2.match(/CALLS\s*\|\s*A (\d+) · B (\d+)/);
+        if (m2 && Number(m2[1]) > Number(m1[1])) { advanced = true; break; }
+      }
+      assert(advanced, 'call counter did not advance');
     });
 
     await scenario('live field is wired to the qsim and toggles', async () => {

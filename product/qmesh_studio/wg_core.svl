@@ -493,6 +493,25 @@ module wg_core {
     return conn_id
   }
 
+  // Count active owner connections in a workgroup.  The last-owner guard
+  // in wg_revoke/wg_set_role uses this so a group can never lose its only
+  // owner and become unapprovable.
+  func wg_active_owners(db: [int], workgroup_id: int) type int {
+    let slot_count: int = db[2]
+    let n: int = 0
+    let s: int = 0
+    while s < slot_count {
+      if db[slot_off(s)] == 3 &&
+         db[slot_off(s) + 2] == workgroup_id &&
+         db[slot_off(s) + 5] == 1 &&
+         db[slot_off(s) + 4] == 2 then {
+        n += 1
+      }
+      s += 1
+    }
+    return n
+  }
+
   func wg_revoke(db: [int], conn_id: int, actor_id: int, now: int) type int {
     let slot_count: int = db[2]
     if db[0] != MAGIC || db[1] != VERSION then { return -1 }
@@ -504,6 +523,13 @@ module wg_core {
     let user_id: int = db[base + 3]
     let can: int = wg_role_in(db, actor_id, wg_id)
     if can < 1 && actor_id != user_id then { return -1 }
+    // An owner must not revoke themselves, and a workgroup must always keep
+    // at least one active owner.  Otherwise the group becomes unapprovable:
+    // only owners can change roles, so no admin could restore ownership.
+    if db[base + 4] == 2 then {
+      if actor_id == user_id then { return -1 }
+      if wg_active_owners(db, wg_id) <= 1 then { return -1 }
+    }
     db[base + 5] = 2
     db[base + 7] = now
     return conn_id
@@ -522,6 +548,11 @@ module wg_core {
     // themselves or another admin would let one account seize control of the
     // workgroup, so require the owner connection here.
     if wg_role_in(db, actor_id, wg_id) != 2 then { return -1 }
+    // Demoting the only owner would leave the group without one; a later
+    // admin could not restore ownership because role changes are owner-only.
+    if db[base + 4] == 2 && role != 2 && wg_active_owners(db, wg_id) <= 1 then {
+      return -1
+    }
     db[base + 4] = role
     db[base + 7] = now
     return conn_id

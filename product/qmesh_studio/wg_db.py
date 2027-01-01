@@ -336,10 +336,40 @@ class WorkgroupDb:
                 raise WorkgroupDbError(500, "could not count workgroup members")
             member_count = ma
             pending_count = mp
-        return {**wg, "member_count": member_count, "pending_count": pending_count}
+        # Report the live owner rather than the creator recorded when the
+        # group was made: ownership can move to another account, and the
+        # API's owner field must not point at a demoted or revoked user.
+        owner = self._active_owner(wg_id) or wg["owner"]
+        return {**wg, "owner": owner, "member_count": member_count,
+                "pending_count": pending_count}
 
     def _my_role(self, uid: int, wg_id: int) -> int:
         return self._call("wg_core_wg_role_in", self._db, uid, wg_id)
+
+    def _active_owner_count(self, workgroup_id: int) -> int:
+        """Count active owner connections, or -1 if the kernel call fails."""
+        out = self._alloc([0] * CONN_WORDS)
+        n = self._call("wg_core_wg_connections_for", self._db, workgroup_id, out, CONN_WORDS, 0)
+        if n < 0:
+            return -1
+        count = 0
+        for i in range(n):
+            c = self._connection(self._read_word(out, i))
+            if c is not None and c["state"] == 1 and c["role"] == 2:
+                count += 1
+        return count
+
+    def _active_owner(self, workgroup_id: int) -> int:
+        """Return the user id of an active owner, or 0 if there is none."""
+        out = self._alloc([0] * CONN_WORDS)
+        n = self._call("wg_core_wg_connections_for", self._db, workgroup_id, out, CONN_WORDS, 0)
+        if n < 0:
+            return 0
+        for i in range(n):
+            c = self._connection(self._read_word(out, i))
+            if c is not None and c["state"] == 1 and c["role"] == 2:
+                return c["user"]
+        return 0
 
     @contextmanager
     def request_scope(self):
@@ -570,6 +600,10 @@ class WorkgroupDb:
             raise WorkgroupDbError(409, "connection is not active")
         if c["user"] == uid and c["role"] == 2:
             raise WorkgroupDbError(409, "owner cannot revoke their own connection")
+        if c["role"] == 2 and c["user"] != uid and self._active_owner_count(c["workgroup"]) <= 1:
+            # The kernel also enforces this; the explicit check gives the UI a
+            # clear reason instead of a generic permission failure.
+            raise WorkgroupDbError(409, "cannot revoke the last owner")
         if self._my_role(uid, c["workgroup"]) < 1 and uid != c["user"]:
             raise WorkgroupDbError(403, "only a member can revoke their own connection or an admin can revoke anyone")
         r = self._call("wg_core_wg_revoke", self._db, conn_id, uid, int(time.time()))
@@ -591,6 +625,8 @@ class WorkgroupDb:
             raise WorkgroupDbError(409, "connection is not active")
         if self._my_role(uid, c["workgroup"]) < 1:
             raise WorkgroupDbError(403, "only a workgroup admin can change roles")
+        if c["role"] == 2 and role != 2 and self._active_owner_count(c["workgroup"]) <= 1:
+            raise WorkgroupDbError(409, "cannot change the last owner's role")
         r = self._call("wg_core_wg_set_role", self._db, conn_id, uid, role, int(time.time()))
         if r < 0:
             raise WorkgroupDbError(403, "not allowed to change that role")

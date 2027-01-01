@@ -1,9 +1,9 @@
 """Run a hashcat-lite attack in a fresh interpreter for memory guards.
 
 The pytest process accumulates RSS from earlier tests, so asserting on
-RUSAGE_SELF would fail the 1M-candidate guard for reasons unrelated to the
-attack.  This helper re-runs the attack in a child that prints its own
-RUSAGE_CHILDREN peak, so the assertion measures the attack only.
+RUSAGE_SELF would fail the 1M-candidate guard for reasons unrelated to
+the attack.  This helper re-runs the attack in a child that prints its
+own RUSAGE_SELF peak, so the assertion measures the attack only.
 """
 
 import base64
@@ -35,7 +35,7 @@ if {source!r} is not None:
 if {base_dir!r} is not None:
     kwargs['base_dir'] = {base_dir!r}
 rc, out = ns['run_attack'](**kwargs)
-print('MAXRSS_KB', resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+print('MAXRSS_KB', resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 print('RC', rc)
 print('OUT_B64', base64.b64encode(out).decode())
 """

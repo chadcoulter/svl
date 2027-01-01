@@ -21,7 +21,7 @@ From the repository root:
 ```bash
 cd product/qmesh_studio
 make all          # build wasm, regenerate presets, run verify.py
-make serve        # serve site/ + /proxy on http://127.0.0.1:8000
+make serve        # proxy :8000 + workgroup server :8765; open /qminsky_os.html
 ```
 
 Then open <http://127.0.0.1:8000/>. The page must be served over HTTP; the
@@ -343,10 +343,15 @@ Serve and open it (must be HTTP, the wasm and fonts are fetched):
 cd product/qmesh_studio && make serve     # http://127.0.0.1:8000/qminsky_os.html
 ```
 
-`make serve` now runs `proxy_server.py`, which serves `site/` and adds the
-host-side `/proxy?url=...` endpoint used by the `fetch` command.
+`make serve` runs `tools/serve_stack.py`, which starts `proxy_server.py`
+(:8000) and, if it is not already listening, `wg_server.py` (:8765) for the
+Workgroups app. `make serve-proxy` runs only the proxy. The proxy serves
+`site/` and adds the host-side `/proxy?url=...` endpoint used by the `fetch`
+command.
 `make serve-static` keeps the old plain `python3 -m http.server` if you only
-want static files (then `fetch` reports a proxy error).
+want static files (then `fetch` reports a proxy error). Workgroups needs the
+proxy: on a static-only server its login form explains that `make serve` is
+required.
 
 Verified in a real browser at the shipped 780×437 headless viewport (the page
 is responsive; the studio's 1440×900/390×844 smoke does not cover this page):
@@ -892,7 +897,9 @@ claims timing or energy measurements on real hardware.
 `product/qmesh_studio` also runs a small SSO-style workgroup service:
 `python3 wg_server.py --port 8765` serves `/wg.html` and a JSON API. Login uses
 the QMS account store; an HttpOnly `wg_session` cookie carries the browser
-session. A workgroup has owner/admin/member roles, join requests, approvals,
+session. `make serve` starts this server alongside the :8000 proxy (reusing it
+if one is already running); run `wg_server.py` directly if you want to manage
+it separately. A workgroup has owner/admin/member roles, join requests, approvals,
 revocations and re-joins; all schema, state transitions and authorization are
 in the SVL kernel `wg_core.svl` (compiled to `site/wg_core.wasm`), with
 `wg_db.py` as the host bridge and `wg_server.py` as the HTTP layer. Full API,

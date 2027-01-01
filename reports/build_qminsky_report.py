@@ -38,17 +38,17 @@ COVER = """
   <div>
     <div class="cover-kicker">Investor Technical Report</div>
     <h1>QMinSky OS 1.0</h1>
-    <div class="cover-sub">A browser desktop of 24 apps with a real identity layer, a session relay, and failure paths a buyer can run</div>
-    <div class="cover-meta">12 December 2026 &nbsp;·&nbsp; Investor technical report &nbsp;·&nbsp; working tree, not a tagged release</div>
+    <div class="cover-sub">A browser desktop of 28 apps with identity, workgroups, session proofs, a sandbox, and failure paths a buyer can run</div>
+    <div class="cover-meta">14 December 2026 &nbsp;·&nbsp; Investor technical report &nbsp;·&nbsp; working tree, not a tagged release</div>
     <div class="cover-thesis">
       <div class="cover-thesis-label">Thesis</div>
-      <p>QMinSky OS is a verification-first computing environment that runs in a browser tab. Its operating-system layer accounts for 9,092 bytes of emulated memory; its 24 apps are real processes sharing one filesystem, one scheduler, one audit chain and one identity model. The near-term product is self-healing encrypted storage &mdash; decode-free repair certificates, four-node reconstruction over durable IndexedDB shards, and key rotation proven by a negative test. The quantum workbench is the showcase. The honest limits are stated in the document: the quantum layer is simulation, the relay is a single host process, and there is no paid customer yet.</p>
+      <p>QMinSky OS is a verification-first computing environment that runs in a browser tab. Its operating-system layer accounts for 9,092 bytes of emulated memory; its 28 apps are real processes sharing one filesystem, one scheduler, one audit chain and one identity model, with a workgroup service, signed session proofs and a capability sandbox alongside the vault. The near-term product is self-healing encrypted storage &mdash; decode-free repair certificates, four-node reconstruction over durable IndexedDB shards, and key rotation proven by a negative test. The quantum workbench is the showcase. The honest limits are stated in the document: the quantum layer is simulation, the relay is a single host process, and there is no paid customer yet.</p>
     </div>
   </div>
   <div class="cover-foot">
-    <div><strong>24</strong> desktop apps &nbsp;·&nbsp; 30 registered definitions</div>
+    <div><strong>28</strong> desktop apps &nbsp;·&nbsp; 38 registered definitions</div>
     <div><strong>9,092 B</strong> minimal OS layer in a 10 KiB envelope</div>
-    <div><strong>19</strong> e2e scenarios &nbsp;·&nbsp; 72 host checks</div>
+    <div><strong>28</strong> e2e scenarios &nbsp;·&nbsp; 158 host checks</div>
     <div><strong>243 ms</strong> warm boot &nbsp;·&nbsp; 16 MiB simulated machine</div>
   </div>
 </div>

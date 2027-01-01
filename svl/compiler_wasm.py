@@ -19,7 +19,7 @@ from svl.serialization import to_binary
 from svl.type_lowering import (
     infer_types, type_to_valtype, is_float, is_float32, is_float64, is_int, struct_name_of,
 )
-from svl.type_inference import TypeVar
+from svl.type_inference import Type, TypeVar
 
 import math
 import struct
@@ -235,6 +235,7 @@ class WasmCompiler:
         self._known_locals = None
         self._uses_heap = False
         self._local_struct_types = {}
+        self._local_array_structs = {}
         # Local names known to hold arrays ([len, e0, ...] handles), for `for x in a`.
         self._array_locals = set()
         # Stack of (label, err_local) for enclosing try blocks; `throw` branches to the
@@ -253,6 +254,7 @@ class WasmCompiler:
         self._uses_heap = False
         # (function name, local name) -> struct type name, for field-offset resolution.
         self._local_struct_types = {}
+        self._local_array_structs = {}
         self._array_locals = set()
         self._try_stack = []
         # Phase 0: run the type checker and keep its inferred types. This is the point
@@ -374,6 +376,128 @@ class WasmCompiler:
     def _inferred_expr_type(self, expr) -> Optional[Any]:
         return self.inferred.expr_type(expr) if self.inferred is not None else None
 
+    def _expr_float_kind(self, expr) -> Optional[str]:
+        """'f32'/'f64' when an expression is statically float, else None.
+
+        The inference recording does not cover unary expressions, so `-1.0` used to
+        look like an int and the compiler emitted `i32.sub` for a float negation
+        (invalid WASM: i32.sub with an f64 operand). Deciding the kind from the AST
+        keeps negation typed without relying on that gap.
+        """
+        from svl.type_inference import UnaryExpr as _UnaryExpr
+        from svl.parser_rd import Literal as _Literal, BinaryExpr as _BinaryExpr
+        if isinstance(expr, _Literal):
+            return 'f64' if getattr(expr, 'literal_type', None) == 'float' else None
+        if isinstance(expr, FieldAccess):
+            # Resolve the field's declared type from the struct layout, so `a.x + b.x`
+            # on f64 fields lowers to f64.add instead of i32.add on f64 loads.
+            # struct_field_types stores the parsed annotation (TypeExpr), not always a
+            # resolved Type, so read the primitive name either way.
+            struct_name = self._struct_type_of(expr.left)
+            if struct_name:
+                ann = self.state.struct_field_types.get(struct_name, {}).get(expr.right.name)
+                if ann is not None:
+                    prim = str(getattr(ann, 'value', ann))
+                    if prim in ('f64', 'float'):
+                        return 'f64'
+                    if prim in ('f32', 'float32'):
+                        return 'f32'
+            return None
+        if isinstance(expr, _UnaryExpr):
+            if expr.operator == '-':
+                return self._expr_float_kind(expr.operand)
+            return None
+        if isinstance(expr, _BinaryExpr):
+            lt = self._inferred_expr_type(expr.left)
+            rt = self._inferred_expr_type(expr.right)
+            kind = self._arith_kind(lt, rt)
+            return 'f64' if kind == 'f64' else ('f32' if kind == 'f32' else None)
+        if isinstance(expr, Ident):
+            # Scalar parameters are sometimes not in the inference table; read their
+            # SVL annotation so `v.x * s` stays f64.mul.
+            fn = self.state.current_function
+            for p in getattr(fn, 'svl_params', None) or []:
+                if getattr(p, 'name', None) == expr.name and getattr(p, 'type_ann', None) is not None:
+                    prim = str(getattr(p.type_ann, 'value', p.type_ann))
+                    if prim in ('f64', 'float'):
+                        return 'f64'
+                    if prim in ('f32', 'float32'):
+                        return 'f32'
+        t = self._inferred_expr_type(expr)
+        if t is None:
+            return None
+        if is_float32(t):
+            return 'f32'
+        if is_float(t) or is_float64(t):
+            return 'f64'
+        return None
+
+    def _field_type(self, expr: FieldAccess) -> Optional[Any]:
+        """Declared type of `expr`, resolved through the struct layout.
+
+        The checker's inference can miss field operands (or record them as int); this
+        reads the declared field type straight from the struct so float fields stay f64.
+        """
+        struct_name = self._struct_type_of(expr.left)
+        if not struct_name:
+            return None
+        ann = self.state.struct_field_types.get(struct_name, {}).get(expr.right.name)
+        if ann is None:
+            return None
+        if hasattr(ann, 'kind') and getattr(ann, 'kind', None) in ('prim', 'struct', 'generic'):
+            prim = str(getattr(ann, 'value', ann))
+        else:
+            prim = str(getattr(ann, 'value', ann))
+        if prim in ('f64', 'float'):
+            return Type.prim('float')
+        if prim in ('f32', 'float32'):
+            return Type.prim('float32')
+        return None
+
+    def _operand_type(self, expr) -> Optional[Any]:
+        # A float field/param wins over an int recorded by the inference pass: the
+        # checker's field typing has been wrong before, and i32.mul on f64 loads is
+        # invalid WASM. Trust the declared annotation when it is floating point.
+        if isinstance(expr, FieldAccess):
+            ft = self._field_type(expr)
+            if ft is not None and (is_float(ft) or is_float32(ft)):
+                return ft
+        if isinstance(expr, Ident):
+            fn = self.state.current_function
+            # fn.params is (name, wasm type); svl_params stores only the annotations,
+            # without the parameter names, so match on the wasm signature instead.
+            for pname, ptype in getattr(fn, 'params', None) or []:
+                if pname == expr.name:
+                    if ptype == WasmValType.F64:
+                        return Type.prim('float')
+                    if ptype == WasmValType.F32:
+                        return Type.prim('float32')
+            for p in getattr(fn, 'svl_params', None) or []:
+                if getattr(p, 'name', None) == expr.name and getattr(p, 'type_ann', None) is not None:
+                    prim = str(getattr(p.type_ann, 'value', p.type_ann))
+                    if prim in ('f64', 'float'):
+                        return Type.prim('float')
+                    if prim in ('f32', 'float32'):
+                        return Type.prim('float32')
+            lt = self._inferred_local_type(getattr(fn, 'name', ''), expr.name)
+            if lt is not None:
+                return lt
+        t = self._inferred_expr_type(expr)
+        if t is not None:
+            return t
+        if isinstance(expr, FieldAccess):
+            return self._field_type(expr)
+        if isinstance(expr, Ident):
+            fn = self.state.current_function
+            for p in getattr(fn, 'svl_params', None) or []:
+                if getattr(p, 'name', None) == expr.name and getattr(p, 'type_ann', None) is not None:
+                    prim = str(getattr(p.type_ann, 'value', p.type_ann))
+                    if prim in ('f64', 'float'):
+                        return Type.prim('float')
+                    if prim in ('f32', 'float32'):
+                        return Type.prim('float32')
+        return None
+
     def _valtype_for_inferred(self, t, default: WasmValType) -> WasmValType:
         """Lower an inferred type to a WASM valtype, keeping `default` when unknown.
 
@@ -479,13 +603,20 @@ class WasmCompiler:
                 if isinstance(item, FuncDecl):
                     func_name = f"{module.name}${item.name}"
                     func = self.state.functions[func_name]
-                    # Record struct-typed params (layouts exist by now) so `p.field`
-                    # resolves inside the body.
+                    # Record struct-typed params (layouts exist by now) so `p.field` resolves
+                    # inside the body, and array-of-struct params so `p[i].field` does too.
                     for p in item.params:
                         if (p.type_ann is not None
                                 and getattr(p.type_ann, 'kind', None) == 'struct'
                                 and p.type_ann.value in self.state.struct_layouts):
                             self._local_struct_types[(func_name, p.name)] = p.type_ann.value
+                        elif (p.type_ann is not None
+                                and getattr(p.type_ann, 'kind', None) == 'array'
+                                and getattr(p.type_ann, 'value', None) is not None
+                                and getattr(p.type_ann.value, 'kind', None) == 'struct'
+                                and p.type_ann.value.value in self.state.struct_layouts):
+                            self._local_array_structs[(func_name, p.name)] = \
+                                p.type_ann.value.value
                     self.state.current_function = func
                     self.state.local_counter = len(func.params)
                     self.state.label_counter = 0
@@ -593,6 +724,10 @@ class WasmCompiler:
                    'simd_add4_at', 'simd_add16_at', 'simd_swap4_at', 'simd_h4_at',
                    'simd_h16_at', 'simd_scale4'):
             return False                      # void host imports / builtins
+        if name in self.state.externs:
+            # A void extern like qminsky_set_field pushes nothing, so an ExprStmt
+            # must not `drop` for it (that made the module invalid).
+            return bool(self.state.externs[name].results)
         for fn_name, fn in self.state.functions.items():
             if fn_name == name or fn_name.endswith(f'${name}'):
                 return bool(fn.func_type.results)
@@ -639,6 +774,21 @@ class WasmCompiler:
                 struct_name = cand
         if struct_name:
             self._local_struct_types[(func.name, stmt.name)] = struct_name
+
+        # An array of structs annotated on the local (`let a: [B] = ...`) still needs its
+        # element type so `a[i].field` can resolve the offset.
+        if stmt.type_ann is not None and getattr(stmt.type_ann, 'kind', None) == 'array':
+            elem = getattr(stmt.type_ann, 'value', None)
+            if (getattr(elem, 'kind', None) == 'struct'
+                    and getattr(elem, 'value', None) in self.state.struct_layouts):
+                self._local_array_structs[(func.name, stmt.name)] = elem.value
+        elif (isinstance(stmt.value, ArrayLit) and stmt.name not in self._local_array_structs):
+            # Unannotated `let a = [B{...}, B{...}]`: the initializer carries the element
+            # struct, so `a[i].field` resolves just like an annotated array does.
+            for elem in stmt.value.elements:
+                if isinstance(elem, StructLit) and elem.name in self.state.struct_layouts:
+                    self._local_array_structs[(func.name, stmt.name)] = elem.name
+                    break
 
         # Track which locals hold arrays ([len, e0, ...] handles) so `for x in a` can
         # be lowered to an index scan instead of the (broken) iterator protocol.  Keys
@@ -1102,11 +1252,15 @@ class WasmCompiler:
             return
 
         if isinstance(target, FieldAccess):
-            offset, _ftype = self._field_offset(target)
+            offset, ftype = self._field_offset(target)
+            if ftype == WasmValType.F64:
+                ftype = 'float'
+            elif ftype == WasmValType.F32:
+                ftype = 'float32'
             addr = self._temp_local(func, 'lval')
             self._compile_expr(target.left)
             func.body.append(f'local.set ${addr}')
-            self._emit_store(addr, compound, expr.value, offset)
+            self._emit_store(addr, compound, expr.value, offset, ftype)
             return
 
         raise SyntaxError(f"invalid assignment target at line {getattr(expr, 'line', '?')}")
@@ -1206,8 +1360,22 @@ class WasmCompiler:
         f64/i64 arm would need the result type threaded through from the type layer.
         """
         func = self.state.current_function
+        # The result type comes from the arms, not a fixed i32: `if c then 0.0 else
+        # 1.0 / x` is an f64 value, and an i32 result block would make the module
+        # invalid (or, worse, silently reinterpret the float).
+        then_kind = self._expr_float_kind(expr.then_expr)
+        else_kind = self._expr_float_kind(expr.else_expr)
+        if then_kind is not None and else_kind is not None:
+            result_type = 'f64' if (then_kind == 'f64' or else_kind == 'f64') else 'f32'
+        elif then_kind is not None or else_kind is not None:
+            raise SyntaxError(
+                f"mixed int and float arms in an if-expression at line "
+                f"{getattr(expr, 'line', '?')} — SVL has no implicit numeric conversion"
+            )
+        else:
+            result_type = 'i32'
         self._compile_expr(expr.condition)
-        func.body.append('if (result i32)')
+        func.body.append(f'if (result {result_type})')
         self._compile_expr(expr.then_expr)
         func.body.append('else')
         self._compile_expr(expr.else_expr)
@@ -1236,8 +1404,8 @@ class WasmCompiler:
             func.body.append('end')
             return
 
-        left_type = self._inferred_expr_type(expr.left)
-        right_type = self._inferred_expr_type(expr.right)
+        left_type = self._operand_type(expr.left)
+        right_type = self._operand_type(expr.right)
         func = self.state.current_function
         op_map = {
             '+': 'i32.add', '-': 'i32.sub', '*': 'i32.mul', '/': 'i32.div_s',
@@ -1260,6 +1428,15 @@ class WasmCompiler:
             '<': 'f64.lt', '>': 'f64.gt', '<=': 'f64.le', '>=': 'f64.ge',
         }
         kind = self._arith_kind(left_type, right_type)
+        if kind is None:
+            # The inference recording can miss literal operands in some positions
+            # (e.g. inside a struct initializer), leaving both types unknown and
+            # silently lowering `1.0 / 60.0` to `i32.div_s`. Fall back to the AST
+            # float kinds so a float/float pair stays floating point.
+            lk = self._expr_float_kind(expr.left)
+            rk = self._expr_float_kind(expr.right)
+            if lk is not None and rk is not None:
+                kind = 'f64' if (lk == 'f64' or rk == 'f64') else 'f32'
         if kind == 'mixed':
             raise SyntaxError(
                 f"cannot apply '{expr.operator}' to mixed int and float operands "
@@ -1313,6 +1490,11 @@ class WasmCompiler:
         func = self.state.current_function
         operand_type = self._inferred_expr_type(expr.operand)
         if expr.operator == '-':
+            float_kind = self._expr_float_kind(expr.operand)
+            if float_kind is not None:
+                self._compile_expr(expr.operand)
+                func.body.append('f32.neg' if float_kind == 'f32' else 'f64.neg')
+                return
             if is_float(operand_type) or is_float32(operand_type):
                 self._compile_expr(expr.operand)
                 func.body.append('f32.neg' if is_float32(operand_type) else 'f64.neg')
@@ -1499,6 +1681,46 @@ class WasmCompiler:
             func.body.append('i32.mul')
             func.body.append('memory.fill')
             func.body.append(f'local.get ${ptr}')
+            return
+        # `min` / `max` — numeric builtins. Signed integer min/max and float min/max
+        # (WASM has no saturation variants needed here). Mixed f32/f64 widens to f64.
+        if expr.callee in ('min', 'max'):
+            if len(expr.arguments) != 2:
+                raise SyntaxError(
+                    f"{expr.callee}() takes exactly 2 arguments "
+                    f"(line {getattr(expr, 'line', '?')})"
+                )
+            lt = self._inferred_expr_type(expr.arguments[0])
+            rt = self._inferred_expr_type(expr.arguments[1])
+            is_float_pair = (is_float(lt) or is_float32(lt) or is_float(rt) or is_float32(rt))
+            if is_float_pair:
+                kind = 'f64' if (is_float(lt) or is_float(rt)) else 'f32'
+                if (is_float32(lt) and is_float(rt)) or (is_float(lt) and is_float32(rt)):
+                    kind = 'f64'
+                self._compile_operand_as(expr.arguments[0], lt, kind)
+                self._compile_operand_as(expr.arguments[1], rt, kind)
+                op = ('f64.max' if expr.callee == 'max' else 'f64.min') if kind == 'f64' \
+                    else ('f32.max' if expr.callee == 'max' else 'f32.min')
+            else:
+                self._compile_operand_as(expr.arguments[0], lt, 'int')
+                self._compile_operand_as(expr.arguments[1], rt, 'int')
+                op = 'i32.max_s' if expr.callee == 'max' else 'i32.min_s'
+            self.state.current_function.body.append(op)
+            return
+        # `sqrt` — math builtin, f32 in -> f32 out, f64 in -> f64 out. The language
+        # exposes it as a plain call; without this branch the callee is unknown and the
+        # compile fails even though the checker may accept it.
+        if expr.callee == 'sqrt':
+            if len(expr.arguments) != 1:
+                raise SyntaxError(
+                    f"sqrt() takes exactly 1 argument (line {getattr(expr, 'line', '?')})"
+                )
+            t = self._inferred_expr_type(expr.arguments[0])
+            self._compile_expr(expr.arguments[0])
+            if is_float32(t):
+                self.state.current_function.body.append('f32.sqrt')
+            else:
+                self.state.current_function.body.append('f64.sqrt')
             return
         if expr.callee == 'simd_add4' and len(expr.arguments) == 2:
             func = self.state.current_function
@@ -2224,7 +2446,18 @@ class WasmCompiler:
                     f"struct '{expr.name}' has no field '{field_init.name}' "
                     f"(at line {getattr(field_init, 'line', '?')})"
                 )
-            offset, _ftype = layout[field_init.name]
+            offset, ftype = layout[field_init.name]
+            # Normalise the layout's wasm valtype to the SVL type name used below.
+            # (For an i32 field the layout keeps WasmValType.I32, so comparing it to
+            # the string 'i32' was false and the pointer fix-up never ran.)
+            if ftype is WasmValType.F64 or ftype == 'float':
+                ftype = 'float'
+            elif ftype is WasmValType.F32 or ftype == 'float32':
+                ftype = 'float32'
+            elif ftype is WasmValType.I32 or ftype == 'i32':
+                ftype = 'i32'
+            else:
+                ftype = str(getattr(ftype, 'name', ftype))
             svl_fields = self.state.struct_field_types.get(expr.name, {})
             fann = svl_fields.get(field_init.name)
             func.body.append(f'local.get ${ptr}')
@@ -2233,12 +2466,14 @@ class WasmCompiler:
             # handle, store its data address, not the length-prefixed handle. Storing
             # the handle made every later `s.mag` read the length word as element 0
             # and drop the last limb (shifted copies through log_from_parts).
-            if (getattr(fann, 'kind', None) == 'prim'
+            if (ftype == 'i32'
+                    and getattr(fann, 'kind', None) == 'prim'
                     and getattr(fann, 'value', None) == 'int'
                     and self._is_array_handle_expr(field_init.value)):
                 func.body.append('i32.const 4')
                 func.body.append('i32.add')
-            func.body.append(f'i32.store offset={offset}' if offset else 'i32.store')
+            store_op = {'float': 'f64.store', 'float32': 'f32.store'}.get(ftype, 'i32.store')
+            func.body.append(f'{store_op} offset={offset}' if offset else store_op)
             provided.add(field_init.name)
         missing = [n for n in layout if n not in provided]
         if missing:
@@ -2321,6 +2556,37 @@ class WasmCompiler:
         elif expr.literal_type == 'null':
             func.body.append('i32.const 0')
     
+    def _array_elem_struct_name(self, left) -> Optional[str]:
+        """Element struct name of an array-of-struct expression, or None."""
+        if isinstance(left, Ident):
+            # An annotated array-of-struct local (`let a: [B] = ...`) may still have an
+            # i32 inferred type, so prefer the annotation recorded at the binding.
+            ann_struct = self._local_array_structs.get(
+                (self.state.current_function.name, left.name))
+            if ann_struct:
+                return ann_struct
+        if isinstance(left, FieldAccess):
+            struct_name = self._struct_type_of(left.left)
+            decls = self.state.struct_field_types.get(struct_name, {})
+            ann = decls.get(left.right.name)
+            if getattr(ann, 'kind', None) == 'array':
+                elem = getattr(ann, 'value', None)
+                if getattr(elem, 'kind', None) == 'struct' and getattr(elem, 'value', None):
+                    # Guard: a bare `f32`/`int` annotation can arrive as kind='struct'
+                    # with the primitive name as its value, which is not a layout.
+                    if elem.value in self.state.struct_layouts:
+                        return elem.value
+        t = self._inferred_expr_type(left)
+        if getattr(t, 'kind', None) != 'array':
+            if isinstance(left, Ident):
+                t = self._inferred_local_type(self.state.current_function.name, left.name)
+        if t is not None and getattr(t, 'kind', None) == 'array' and getattr(t, 'args', None):
+            elem = t.args[0]
+            if (getattr(elem, 'kind', None) == 'struct' and getattr(elem, 'value', None)
+                    and elem.value in self.state.struct_layouts):
+                return elem.value
+        return None
+
     def _struct_type_of(self, node) -> Optional[str]:
         """Best-effort struct type name of an expression, or None."""
         if isinstance(node, Ident):
@@ -2333,9 +2599,37 @@ class WasmCompiler:
                 self.state.current_function.name, node.name))
             if name and name in self.state.struct_layouts:
                 return name
+            # Parameters are not always in the local-type table; read their SVL
+            # annotation directly so `a.x + b.x` on f64 fields can be typed f64.
+            fn = self.state.current_function
+            for p in getattr(fn, 'svl_params', None) or []:
+                if getattr(p, 'name', None) == node.name and getattr(p, 'type_ann', None) is not None:
+                    ann = p.type_ann
+                    if getattr(ann, 'kind', None) == 'struct' and getattr(ann, 'value', None) in self.state.struct_layouts:
+                        return ann.value
             return None
         if isinstance(node, StructLit):
             return node.name
+        if isinstance(node, FieldAccess):
+            # Nested struct access (`x.b.data`) needs the type of the intermediate
+            # field: without this the compiler cannot resolve `data`'s offset and
+            # rejects a valid nested read/write. The struct_field_types table holds
+            # the declared annotation, so a struct-typed field resolves by name.
+            base_name = self._struct_type_of(node.left)
+            if base_name is None:
+                return None
+            ann = self.state.struct_field_types.get(base_name, {}).get(node.right.name)
+            if ann is None:
+                return None
+            if getattr(ann, 'kind', None) == 'struct':
+                name = getattr(ann, 'value', None)
+                if name in self.state.struct_layouts:
+                    return name
+            return None
+        # Indexing an array of structs yields that struct, so a following field
+        # access can resolve its offset (arr.items[1].v).
+        if isinstance(node, IndexExpr):
+            return self._array_elem_struct_name(node.left)
         return None
 
     def _field_offset(self, node: FieldAccess):
@@ -2400,6 +2694,20 @@ class WasmCompiler:
         Conflating the two was the bug that shifted every buffer by one word and
         read the length word as the first pixel.
         """
+        # A struct field declared `int` holds a raw data pointer (the struct
+        # initializer stores the payload, not the handle), so index it
+        # zero-based even when the inferred type still says array.  Reading and
+        # writing must agree: the store was shifting the address by the 4-byte
+        # header while the read did not, so the stored value landed one element
+        # past where it was read.
+        if isinstance(expr, FieldAccess):
+            decls = self.state.struct_field_types.get(
+                self._struct_type_of(expr.left), {})
+            ann = decls.get(expr.right.name)
+            if ann is not None and getattr(ann, 'kind', None) == 'prim':
+                ann_arg = ann.args[0] if getattr(ann, 'args', None) else ann.value
+                if ann_arg == 'int':
+                    return True
         # An array handle annotated `int` still carries its header word; indexing
         # it must be header-aware.  (The annotation alone cannot tell the two
         # apart, so the initializer tracking wins.)
@@ -2472,10 +2780,16 @@ class WasmCompiler:
 
     def _compile_field_access(self, expr: FieldAccess):
         """Read `p.field`."""
-        offset, _ftype = self._field_offset(expr)
+        offset, ftype = self._field_offset(expr)
+        if ftype == WasmValType.F64:
+            load = 'f64.load'
+        elif ftype == WasmValType.F32:
+            load = 'f32.load'
+        else:
+            load = 'i32.load'
         self._compile_expr(expr.left)
         self.state.current_function.body.append(
-            f'i32.load offset={offset}' if offset else 'i32.load'
+            f'{load} offset={offset}' if offset else load
         )
     
     def _compile_index_expr(self, expr: IndexExpr):
@@ -2708,7 +3022,11 @@ class WasmCompiler:
             if func.is_export:
                 export_name = func_name.replace('$', '_').replace('.', '_')
                 lines.append(f'  (export "{export_name}" (func ${func_name}))')
-        
+        if self._uses_heap:
+            # Let the host reuse one instance across calls: reset the bump
+            # allocator instead of paying for a fresh memory each navigation.
+            lines.append('  (export "heap_reset" (func $heap_reset))')
+
         # Memory export
         lines.append('  (export "memory" (memory 0))')
         
