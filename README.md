@@ -1,5 +1,31 @@
 # SVL — Self-Verifying Language
 
+<p align="center">
+  <img src="https://img.shields.io/badge/SVL-self--verifying-7ee787?style=for-the-badge" alt="self-verifying">
+  <img src="https://img.shields.io/badge/WASM-compiled-58a6ff?style=for-the-badge" alt="wasm">
+  <img src="https://img.shields.io/badge/ML-fixed--point-Q16.16-d29922?style=for-the-badge" alt="ml">
+  <img src="https://img.shields.io/badge/tests-166%2B-3fb950?style=for-the-badge" alt="tests">
+  <img src="https://img.shields.io/badge/license-MIT-blue?style=for-the-badge" alt="mit">
+</p>
+
+<div align="center">
+
+```
+   ███████╗██╗   ██╗ █████╗ ██╗      █████╗ ██╗   ██╗███████╗██╗██████╗ 
+   ██╔════╝╚██╗ ██╔╝██╔══██╗██║     ██╔══██╗╚██╗ ██╔╝██╔════╝██║██╔══██╗
+   █████╗   ╚████╔╝ ███████║██║     ███████║ ╚████╔╝ █████╗  ██║██████╔╝
+   ██╔══╝    ╚██╔╝  ██╔══██║██║     ██╔══██║  ╚██╔╝  ██╔══╝  ██║██╔══██╗
+   ██║       ██║   ██║  ██║██║     ██║  ██║   ██║   ███████╗██║██║  ██║
+   ╚═╝       ╚═╝   ╚═╝  ╚═╝╚═╝     ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚═╝╚═╝  ╚═╝
+        S E L F - V E R I F Y I N G   L A N G U A G E
+```
+
+**a programming language that verifies itself as it compiles** — 231-gate checksums, a mod-5
+type lattice, a Z3 theorem layer, and a fixed-point ML training pipeline, all in one WASM target.
+
+</div>
+
+
 SVL (Self-Verifying Language) is a programming language with **built-in three-layer verification** that runs automatically on every compilation:
 
 | Layer | Name | Technology | Purpose |
@@ -29,6 +55,67 @@ SVL (Self-Verifying Language) is a programming language with **built-in three-la
 > 2026-11-12 with a rolling hash** `H=(H*31+b) mod 231` (31 is coprime to 231), which is
 > non-degenerate and flip-sensitive. The SMT layer is **no longer hollow**: it discharges real
 > `assert`s in Z3 and reports a tri-state (`proven` / `counterexample` / `unverified`). See KB §5.3.2.
+
+## At a glance
+
+| | |
+|---|---|
+| **Runs on** | WASM (wasmtime) — no external runtime needed to execute |
+| **Verification** | compile-time gates (AST guard + type checker + interval inference) that **refuse** provably broken programs |
+| **Theorems** | Z3 discharges real `assert`s (tri-state: proven / counterexample / unverified) |
+| **ML** | fixed-point Q16.16 transformer training + backprop + inference, all in SVL source |
+| **Determinism** | bit-identical WASM across runs (no hash-seed pinning) |
+| **Hebrew** | 22-token alphabet with a byte-identical-alias contract (sofit excluded by design) |
+| **Status** | v0.7.0 · 166+ pytest tests · fast example suite 14/14 · classifier suite PASS |
+
+### How a program flows through SVL
+
+```
+ source.svl
+    │
+    ├─► lexer ─► parser ─► AST ─┐
+    │                          │
+    ├─► type checker ──────────┤  (mod-5 lattice, structural consistency)
+    │                          │
+    ├─► interval abstract interpreter ─┤  (refuses provably-broken bounds/indices)
+    │                          │
+    ├─► 231-gate checksum (rolling hash) ─┤  (tamper/drift vs pinned reference)
+    │                          │
+    └─► WASM backend ─► .wasm ─► wasmtime ─► runs / prints output
+                              │
+                              └─► optional: Z3 proves every `assert`; optional: attest to .wasm hash
+```
+
+### See it work (real outputs)
+
+```bash
+# A sorting program: verifies, compiles, runs
+$ python3 examples/run_example.py examples/bubble_sort.svl
+sorted=1 sum=28 cmps=15 swaps=8 odds=6
+
+# Prime counting: 4/12/19/25 for 10/40/70/100
+$ python3 examples/run_example.py examples/sieve.svl
+pi(10)=4 pi(40)=12 pi(70)=19 pi(100)=25
+
+# Train a d4 transformer LM on a corpus, then generate text
+$ python3 examples/run_example.py examples/lm_accum_infer.svl
+...
+Epoch 4999: loss=95
+Generated: 104 101 108 108 111 32 119 111 114 108 100 ...   # "hello world ..."
+```
+
+### The gate refusing a program that is provably broken
+
+SVL's compile-time interval inference proves an out-of-bounds index and **refuses to compile** —
+no runtime, no WASM:
+
+```
+$ python3 -c "from svl.compiler_wasm import compile_file_to_wasm; compile_file_to_wasm('''module t {
+  func main() type int { let a: int = [1, 2, 3]  let i: int = 5  return a[i] } }''')"
+svl.verify_gate.SVLVerificationError: refusing to compile — verification failed:
+  - abstract interpretation: provable out-of-bounds index on 'a':
+    index [5, 5] is always >= length(a) = [3, 3] (valid indices are 0..2)   [main line 1]
+```
 
 ## Quick Start
 
