@@ -32,51 +32,77 @@ SVL (Self-Verifying Language) is a programming language with **built-in three-la
 
 ## Quick Start
 
-```bash
-# Full spike suite (41/43 — the 2 failures are H36/H37, genuinely unimplemented)
-python -m svl.spike_runner
+Everything below is a one-liner. `examples/run_example.py <file>` compiles the SVL to WASM and runs
+it in wasmtime (prints stdout). Expect these to work out of the box.
 
-# Write and RUN a program (compiles to WASM, executes in wasmtime, prints its output)
+### Learn the language (tiny, fast, deterministic)
+
+```bash
 python3 examples/run_example.py examples/bubble_sort.svl   # sorted=1 sum=28 cmps=15 swaps=8 odds=6
 python3 examples/run_example.py examples/sieve.svl         # pi(10)=4 pi(40)=12 pi(70)=19 pi(100)=25
-python3 examples/run_example.py examples/lm_accum_infer.svl  # LM train+generate: loss 95, prints text
-python3 examples/run_example.py examples/classify_seq.svl    # sequence classifier (+ controls)
+python3 examples/run_example.py examples/bit_transform_demo.svl
+```
 
-# A playable Snake, written in SVL (w a s d to steer, q to quit; --timeout for real-time)
-python3 examples/run_snake.py examples/snake.svl
+### Machine learning (fixed-point, trains & generates)
+
+```bash
+# Character-level transformer LM: trains on a corpus, then GENERATES text (loss 95 at 5000 epochs)
+python3 examples/run_example.py examples/lm_accum_infer.svl
+
+# Sequence classifier (transformer + backprop) with built-in positive controls
+python3 examples/run_example.py examples/classify_seq.svl
+
+# Tokenizer: BPE merge demo
+python3 examples/run_example.py examples/bpe_tokenizer.svl
+
+# Backprop correctness (gradients vs finite differences; must print ALL TESTS PASSED)
+python3 examples/test_gradient_check.py
+```
+
+Other LM/training examples: `lm_infer.svl` (train+infer, prints char codes), `lm_train_fast.svl`,
+`tiny_lm_train.svl`, `tiny_transformer.svl`, `fixed_transformer.svl` (complete backprop),
+`trainable_transformer.svl`, `batch_lm_train.svl` / `batch_lm_accum.svl` (batch accumulation).
+`ml_frontier.svl` lists the ML feature surface (tensor/quantized/GGUF/tokenizer/attention) — note
+it is a **feature listing**: its tensor section runs a real matmul, but the quantized/GGUF/tokenizer/
+attention sub-functions are currently stubs returning 0 (see "Known gaps").
+
+### Interactive / tooling
+
+```bash
+python -m svl.repl                       # REPL
+python3 examples/run_snake.py examples/snake.svl            # playable Snake (wasd to steer, q to quit)
 printf 'dddddsddddd' | python3 examples/run_snake.py examples/snake.svl   # scripted replay
+python3 examples/attest.py examples/sieve.svl --out /tmp/sieve.wasm        # build a self-attested artifact
+python3 examples/attest.py --verify /tmp/sieve.wasm                        # tamper -> INVALID
+python3 examples/attest.py examples/sieve.svl --locate /tmp/stream.bin     # find an artifact inside a stream
+python -m svl.lsp_server                    # LSP server
+```
 
-# Build a SELF-ATTESTED artifact and verify it independently
-python3 examples/attest.py examples/sieve.svl --out /tmp/sieve.wasm
-python3 examples/attest.py --verify /tmp/sieve.wasm     # recomputes the hash; tampering -> INVALID
+### Programmatic (from Python)
 
-# The compile-time gate refuses a program it can PROVE is broken (strict=True is the default)
+```bash
+# Write and run a program inline (compiles to WASM, executes, prints output)
+python3 examples/run_example.py /dev/stdin <<'SVL'
+module t { func main() type int { let s: int = 0  let i: int = 0  while i < 5 { s += i  i += 1 }  return s } }
+SVL
+# -> 10
+
+# The compile-time gate refuses a program it can PROVE is broken (strict=True by default)
 python3 -c "from svl.compiler_wasm import compile_file_to_wasm; compile_file_to_wasm('''module t {
   func main() type int { let a: int = [1, 2, 3]  let i: int = 5  return a[i] } }''')"
 # -> SVLVerificationError: provable out-of-bounds index on 'a': index [5, 5] is always >= length(a) = [3, 3]
 
-# REPL
-python -m svl.repl
-
-# Prove (or refute) every `assert` in a program with Z3 -- opt-in (`prove=True` / `svlc build --prove`)
+# Prove (or refute) every `assert` with Z3 -- opt-in (prove=True / svlc build --prove)
 python3 -c "from svl.smt_theorem import verify_with_smt; r = verify_with_smt(open('examples/sieve.svl').read()); print(r.status, f'{r.assertions_proven}/{r.assertions_checked} assertions proven')"
-python3 -c "from svl.smt_theorem import verify_with_smt; print(verify_with_smt('module t { func f(a: int) type int { assert a + 1 > a return 0 } }').status)"  # proven
 
 # The AST round-trips exactly through the binary format
 python3 -c "from svl.serialization import test_roundtrip; test_roundtrip()"
 
 # The Mod-5 lattice laws hold (12/12, exhaustively over all 125 triples)
 python3 -c "from svl.mod5_types import verify_mod5_lattice; print(all(verify_mod5_lattice().values()))"
-
-# Self-framing resync: find an artifact's leading block inside a larger stream
-python3 -c "open('/tmp/stream.bin','wb').write(b'padding'*100 + open('/tmp/sieve.wasm','rb').read())"
-python3 examples/attest.py examples/sieve.svl --locate /tmp/stream.bin   # -> starts: [700]
-
-# Interactive LSP server
-python -m svl.lsp_server
 ```
 
-A complete program (see `examples/`):
+A complete language program (see `examples/`):
 
 ```svl
 module prog {
@@ -280,21 +306,57 @@ holding an f64 literal (invalid WAT that still parsed) and `x + y` on two floats
 ## Repository Layout
 
 ```
-svl/                    # Language implementation (lexer, parser, verification, compiler)
-svl/cli.py              # `svlc` command line (build / run / check / corpus)
-pyproject.toml          # packaging + the `svlc` / `svl-lsp` / `svl-repl` console scripts
-SVL_PROGRAMMER_KB.md    # Programmer's knowledge base (complete reference)
-svl_grammar.json        # Generated tree-sitter grammar
-queries/                # Tree-sitter highlight/injection/local queries
-examples/               # Example SVL programs
-  # ML/training: lm_accum_infer.svl (d4 LM, loss 95), lm_infer/lm_train_fast, batch_lm_*.svl,
-  #   classify_seq.svl (sequence classifier + positive controls), bpe_tokenizer.svl, tiny_transformer,
-  #   fixed_transformer/trainable_transformer, test_gradient_check.py
-tests/                  # pytest suite (assemble + run every compiled module)
-.github/workflows/      # CI: pytest, corpus, golden refs, alias contract, spike suite
-pytest.ini              # testpaths = tests
-requirements-dev.txt    # every dependency the suite and spikes import
+svl/                         # Language implementation: lexer, parser, type checker,
+                            #   verification gates, interval inference, WASM compiler, backends,
+                            #   SMT theorem layer, serialization, Hebrew alias, mod-5 types
+svl/cli.py                   # `svlc` CLI (build / run / check / corpus / prove / repl / lsp)
+pyproject.toml               # packaging + the `svlc` / `svl-lsp` / `svl-repl` console scripts
+SVL_PROGRAMMER_KB.md          # Programmer's knowledge base (complete language reference)
+svl_grammar.json / queries/  # Generated tree-sitter grammar + highlight/injection/local queries
+examples/                    # Runnable example programs (see the table below)
+  run_example.py             #   the one runner: run_example.py <file.svl>  -> compiles + executes
+  run_snake.py               #   real-time Snake driver for examples/snake.svl
+  attest.py                  #   build/verify/locate self-attested .wasm artifacts
+  test_gradient_check.py     #   backprop vs finite differences (must be all PASSED)
+  test_classify_seq.py       #   classifier regression + positive-control suite
+  corpus.txt                 #   409-char corpus used by the LM examples
+  bubble_sort.svl, sieve.svl, bit_transform_demo.svl   # language basics (fast, deterministic)
+  tiny_transformer.svl, fixed_transformer.svl, trainable_transformer.svl   # tiny/backprop transformers
+  lm_accum_infer.svl, lm_infer.svl, lm_train_fast.svl, tiny_lm_train.svl    # LMs (train/generate)
+  batch_lm_train.svl, batch_lm_accum.svl                            # batch-accumulation LM variants
+  classify_seq.svl                                              # sequence classifier + controls
+  bpe_tokenizer.svl                                               # BPE merge demo
+  ml_frontier.svl                                                 # ML feature surface (see Known gaps)
+tests/                       # pytest suite: assembles AND runs every compiled module (166 tests)
+.github/workflows/ci.yml     # CI: pytest, corpus, golden refs, alias contract, spike suite
+pytest.ini, requirements-dev.txt   # test paths + every dependency the suite/spikes import
 ```
+
+### Example index
+
+| Example | What it shows | Try |
+|---|---|---|
+| `bubble_sort.svl`, `sieve.svl`, `bit_transform_demo.svl` | language basics (arrays, structs, loops, bitwise) | `run_example.py <file>` |
+| `tiny_transformer.svl` | smallest transformer forward | `run_example.py <file>` |
+| `fixed_transformer.svl`, `trainable_transformer.svl` | fixed-point + full backprop | `run_example.py <file>` |
+| `lm_accum_infer.svl` | train d4 LM + generate (loss 95) | `run_example.py <file>` |
+| `lm_infer.svl`, `lm_train_fast.svl`, `tiny_lm_train.svl` | LM train/infer variants | `run_example.py <file>` |
+| `batch_lm_train.svl`, `batch_lm_accum.svl` | batch-accumulation training | `run_example.py <file>` |
+| `classify_seq.svl` | sequence classifier + positive controls | `run_example.py <file>` / `test_classify_seq.py` |
+| `bpe_tokenizer.svl` | BPE merge demo | `run_example.py <file>` |
+| `ml_frontier.svl` | ML feature surface (tensor/quantized/GGUF/tokenizer/attention) | `run_example.py <file>` (stubs return 0) |
+
+`examples/grad_check.svl` is a minimal gradient fixture; `examples/debug_grad.py` is a debug helper.
+
+### Known gaps (honest)
+
+- `ml_frontier.svl` is a **feature listing**: the tensor section runs a real `tensor_matmul`, but the
+  quantized (q4_0/q5_1/q8_0), GGUF-parser, tokenizer, and attention sub-functions are stubs
+  (`return 0`) that print 0. Use the dedicated LM/classifier examples for real ML; this file maps
+  the intended surface, not a working end-to-end GGUF/quantized pipeline.
+- The classifier does not learn the invariant "overlapping-adjacent bigram" rule on the augmented
+  split (44-47/79 floor) — characterized and regression-guarded (see Machine Learning section).
+- Full spike suite is 41/43 (H36/H37 deliberately unimplemented; the runner exits 2 by design).
 
 ## Verification Gates
 
