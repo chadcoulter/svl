@@ -1,0 +1,124 @@
+// Probe: pin down SVL string/buffer/array/struct/sort semantics.
+module proto {
+  extern "c" func input() type string
+  extern "c" func in_ptr() type int
+  extern "c" func in_len() type int
+  extern "c" func fill_words(buf: int, cap: int) type int
+  extern "c" func out(p: int, n: int) type int
+  extern "c" func print_w(p: int, n: int) type int
+
+  struct Rec { a: int  b: int  c: int }
+
+  func main() type int {
+    print("LITERAL-OK\n")
+
+    let s: string = "Hi"
+    print_int(len(s))
+    print(" ")
+    print_int(s[0])
+    print(" ")
+    print_int(s[1])
+    print("\n")
+
+    let txt: string = input()
+    let n: int = len(txt)
+    print("in_len=")
+    print_int(n)
+    print("\n")
+    print("txt[0]=")
+    print_int(txt[0])
+    print(" txt[4]=")
+    print_int(txt[4])
+    print("\n")
+    print("PRINT input():")
+    print(txt)
+    print("\n")
+    print("PRINT_W input+4:")
+    print_w(in_ptr() + 4, n)
+    print("\n")
+    print("codes txt[i]:")
+    let i: int = 0
+    while i < n {
+      print_int(txt[i] & 255)
+      print(" ")
+      i += 1
+    }
+    print("\n")
+    print("codes txt[4+i]:")
+    let j: int = 0
+    while j < n {
+      print_int(txt[4 + j] & 255)
+      print(" ")
+      j += 1
+    }
+    print("\n")
+
+    let buf: int = zeros(16)
+    buf[0] = 65
+    buf[1] = 66
+    buf[2] = 67
+    print("zeros:")
+    print_int(buf[0])
+    print(" ")
+    print_int(buf[1])
+    print(" ")
+    print_int(buf[2])
+    print("\n")
+
+    let buf2: int = zeros(64)
+    let m: int = fill_words(buf2, 64)
+    print("fill m=")
+    print_int(m)
+    print("\n")
+    print("buf2[0..2]:")
+    print_int(buf2[0])
+    print(" ")
+    print_int(buf2[1])
+    print(" ")
+    print_int(buf2[2])
+    print("\n")
+    print("PRINT_W buf2:")
+    print_w(buf2, m)
+    print("\n")
+    print("OUT buf2:")
+    out(buf2, m)
+    print("\n")
+
+    let a: int = [5, 3, 9, 1, 7]
+    let n2: int = len(a)
+    let k: int = 0
+    while k < n2 - 1 {
+      let l: int = 0
+      while l < n2 - 1 - k {
+        if a[l] > a[l + 1] then {
+          let t: int = a[l]
+          a[l] = a[l + 1]
+          a[l + 1] = t
+        }
+        l += 1
+      }
+      k += 1
+    }
+    print("sorted:")
+    let q: int = 0
+    while q < n2 {
+      print_int(a[q])
+      print(" ")
+      q += 1
+    }
+    print("\n")
+
+    let r: Rec = Rec{a: 1, b: 2, c: 3}
+    r.b += 10
+    print("struct:")
+    print_int(r.a)
+    print(" ")
+    print_int(r.b)
+    print(" ")
+    print_int(r.c)
+    print("\n")
+
+    print("PROTO DONE\n")
+    return 0
+  }
+}

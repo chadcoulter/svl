@@ -1,0 +1,108 @@
+module photonic_qminsky {
+  struct QStats { count: int  ones: int  sump: int  minp: int  maxp: int }
+
+  // 31-bit xorshift.  The low bit is invariant for this tap set, so all
+  // threshold uses are taken from the high bits.
+  func xs31(s: int) type int {
+    let x: int = s & 2147483647
+    x = x ^ ((x << 13) & 2147483647)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 2147483647)
+    return x & 2147483647
+  }
+
+  // cos^2(pi*u) in Q10000, with the register phase shift applied in the
+  // index domain (one table step = 2^24 PRNG states).  Linear interpolation
+  // inside the 1/128 step keeps the error below 0.0003.
+  func gate(table: int, ps: int, shift_i: int) type int {
+    let s2: int = (ps + (shift_i << 24)) & 2147483647
+    let i: int = s2 >> 24
+    let frac: int = (s2 >> 14) & 1023
+    let t0: int = table[i]
+    let t1: int = table[i + 1]
+    return t0 + ((t1 - t0) * frac) / 1024
+  }
+
+  // Register phase offset 0.173*low + 0.419*control radians, converted to
+  // table steps (128 steps per turn).  Integer arithmetic only.
+  func shift_i(low: int, ctl: int) type int {
+    let mrad: int = 173 * low + 419 * ctl
+    return (mrad * 128) / 6283
+  }
+
+  // Run branch_points Q-seeding branches on one register.  The register is
+  // read, never written.  Returns the branch count, the number of 1 branches,
+  // the sum of the gate probabilities (Q10000), and the min/max probabilities.
+  func q_seed(table: int, ctr: int, ctl: int, reg: int, bp: int, seed: int) type QStats {
+    let sh: int = shift_i(ctr[reg], ctl[reg])
+    let ps: int = xs31(seed + 19088743)
+    let ts: int = xs31(seed + 165559113)
+    let ones: int = 0
+    let sump: int = 0
+    let minp: int = 10000
+    let maxp: int = 0
+    let i: int = 0
+    while i < bp {
+      ps = xs31(ps)
+      ts = xs31(ts)
+      let p: int = gate(table, ps, sh)
+      let thr: int = (ts >> 20) & 4095
+      if thr * 10000 < p * 4096 then { ones += 1 } else { }
+      sump += p
+      if p < minp then { minp = p } else { }
+      if p > maxp then { maxp = p } else { }
+      i += 1
+    }
+    let st: QStats = QStats{count: bp, ones: ones, sump: sump, minp: minp, maxp: maxp}
+    return st
+  }
+
+  // Increment one register: counter = (counter + 1) mod n; on wrap, the
+  // K-bit control increments with the same mask.
+  func inc(ctr: int, ctl: int, reg: int, n: int, bits: int) type int {
+    let old: int = ctr[reg]
+    let new: int = (old + 1) % n
+    ctr[reg] = new
+    if old == n - 1 then {
+      let mask: int = (1 << bits) - 1
+      ctl[reg] = (ctl[reg] + 1) & mask
+    } else { }
+    return new
+  }
+
+  // Decrement the combined (control, counter) value to (control=0,
+  // counter=target), borrowing from the control word when the counter
+  // wraps.  Returns the number of decrements, or -1 if max_iter is hit.
+  func dec_to(ctr: int, ctl: int, reg: int, n: int, bits: int, target: int, max_iter: int) type int {
+    let mask: int = (1 << bits) - 1
+    let iters: int = 0
+    while !((ctl[reg] == 0) && (ctr[reg] == target)) && iters < max_iter {
+      if ctr[reg] == 0 then {
+        ctl[reg] = (ctl[reg] - 1) & mask
+        ctr[reg] = n - 1
+      } else {
+        ctr[reg] = ctr[reg] - 1
+      }
+      iters += 1
+    }
+    if (ctl[reg] == 0) && (ctr[reg] == target) then { return iters } else { return -1 }
+  }
+
+
+  func main() type int {
+    let table: int = [10000, 9994, 9976, 9946, 9904, 9850, 9785, 9708, 9619, 9520, 9410, 9289, 9157, 9016, 8865, 8705, 8536, 8358, 8172, 7978, 7778, 7571, 7357, 7138, 6913, 6684, 6451, 6215, 5975, 5734, 5490, 5245, 5000, 4755, 4510, 4266, 4025, 3785, 3549, 3316, 3087, 2862, 2643, 2429, 2222, 2022, 1828, 1642, 1464, 1295, 1135, 984, 843, 711, 590, 480, 381, 292, 215, 150, 96, 54, 24, 6, 0, 6, 24, 54, 96, 150, 215, 292, 381, 480, 590, 711, 843, 984, 1135, 1295, 1464, 1642, 1828, 2022, 2222, 2429, 2643, 2862, 3087, 3316, 3549, 3785, 4025, 4266, 4510, 4755, 5000, 5245, 5490, 5734, 5975, 6215, 6451, 6684, 6913, 7138, 7357, 7571, 7778, 7978, 8172, 8358, 8536, 8705, 8865, 9016, 9157, 9289, 9410, 9520, 9619, 9708, 9785, 9850, 9904, 9946, 9976, 9994, 10000]
+    let ctr: int = zeros(4)
+    let ctl: int = zeros(4)
+    let i: int = 0
+    let acc: int = 0
+    while i < 200000 {
+      inc(ctr, ctl, 0, 1024, 10)
+      let s: QStats = q_seed(table, ctr, ctl, 0, 8, 42 + i)
+      acc += s.ones
+      i += 1
+    }
+    print_int(acc)
+    print("\n")
+    return 0
+  }
+}

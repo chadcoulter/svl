@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Test 4</title></head>
+<body>
+  <h1>Test 4</h1>
+  <p><a href="#sec">Jump to section</a></p>
+  <h2 id="sec">Section</h2>
+  <p>Section content here.</p>
+
+  <h2>POST form</h2>
+  <form action="http://127.0.0.1:8001/echo" method="post">
+    <label for="a">Alpha</label>
+    <input id="a" name="a" value="one">
+    <label for="b">Beta</label>
+    <input id="b" name="b" value="two">
+    <button type="submit">Send POST</button>
+  </form>
+
+  <h2>File input</h2>
+  <form>
+    <label for="f">Pick</label>
+    <input id="f" type="file" name="f">
+    <button type="submit">Upload</button>
+  </form>
+
+  <h2>New target</h2>
+  <p><a href="/testpage.html" target="_blank">Open test page in new target</a></p>
+</body>
+</html>

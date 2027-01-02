@@ -1,0 +1,383 @@
+// Photonic qubit teleportation in SVL.
+//
+// The circuit is simulated as a 3-qubit real state vector in Q15 fixed
+// point (sum of squares = 2^30).  Qubit 0 is the unknown state (MSB),
+// qubits 1 and 2 are the Bell pair (middle and LSB); the teleported state
+// is the final qubit-2 amplitude pair.  The circuit is Bell-pair
+// preparation, CNOT/H entanglement, Bell measurement on qubits 0 and 1,
+// and X/Z feedforward on qubit 2.  Measurement collapses and
+// renormalizes the state; the final qubit-2 amplitudes equal the input.
+//
+// This is a logical circuit simulator.  The H and Z/Pauli gates are the
+// photonic primitives; the CNOT is a logical two-qubit gate, not a
+// linear-optics CNOT circuit.
+//
+// The example also reports Bob's reduced density matrix before the correction
+// bits (maximally mixed and independent of the input) and after feed-forward
+// (the input state), plus a fidelity-vs-noise table from 100 seeds at six
+// noise levels.  The 100-seed table is a quick sample; the high-statistics
+// cross-check is tools/teleport_monte_carlo.py (1,000,000 trials per level
+// against the exact Pauli-channel average).  tools/teleport_pec.py goes
+// further and runs PEC inside SVL, recovering the noiseless fidelity
+// (0.9976 at p=500 from 1e6 shots, versus 0.6249 noisy).  For this
+// low-order Pauli scaling, tools/teleport_zne.py is even better:
+// quadratic ZNE recovers 0.9999 at p=500, while linear ZNE stops at
+// 0.9390 because it misses the quadratic curvature.  tools/teleport_image.py
+// sends an 8x8 heart through the same link: noisy MAE 0.331, PEC 0.020,
+// ZNE 0.004 at 20k shots/pixel.  examples/superdense_coding.svl sends two
+// classical bits per qubit: noiseless 4/4, with the noisy 2-bit error
+// rate ~p/1000.  examples/bb84_qkd.svl runs BB84 QKD: a key is generated
+// and the QBER crosses the 11% threshold between p=200 and p=300.
+// tools/shor.py factors 15 with a simulated QFT: 15 = 3 x 5.
+// tools/ecdsa256_nonce_attack.py recovers a secp256k1 key from 30
+// biased-nonce signatures (2^240 nonces) in ~0.05s.
+//
+// Run:  python3 examples/run_example.py examples/photonic_qminsky_teleport.svl
+// Test: python3 -m pytest tests/test_svl_photonic_qminsky.py -q
+
+module photonic_qminsky_teleport {
+  struct TeleResult { m1: int  m2: int  f0: int  f1: int  r00b: int  r01b: int  r11b: int  r00a: int  r01a: int  r11a: int }
+  struct BobRho { r00: int  r01: int  r11: int }
+  struct NoisyRes { f0: int  f1: int }
+  struct NoiseSeeds { thr1: int  pauli1: int  thr2: int  pauli2: int }
+
+  func emit(label: string, value: int) type void {
+    print(label)
+    print("=")
+    print_int(value)
+    print("\n")
+  }
+
+  func xs31(s: int) type int {
+    let x: int = s & 2147483647
+    x = x ^ ((x << 13) & 2147483647)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 2147483647)
+    return x & 2147483647
+  }
+
+  func isqrt(n: int) type int {
+    let lo: int = 0
+    let hi: int = 46340
+    while lo < hi {
+      let mid: int = (lo + hi + 1) / 2
+      if mid * mid <= n then { lo = mid } else { hi = mid - 1 }
+    }
+    return lo
+  }
+
+  func hadamard(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let base: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & base) == 0 then {
+        let j: int = i | base
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = (23170 * (a + b)) / 32768
+        amps[j] = (23170 * (a - b)) / 32768
+      }
+      i += 1
+    }
+    return 0
+  }
+
+  func cnot(amps: int, c: int, t: int) type int {
+    let bitc: int = 2 - c
+    let bitt: int = 2 - t
+    let bc: int = 1 << bitc
+    let bt: int = 1 << bitt
+    let i: int = 0
+    while i < 8 {
+      if ((i & bc) != 0) && ((i & bt) == 0) then {
+        let j: int = i ^ bt
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = b
+        amps[j] = a
+      }
+      i += 1
+    }
+    return 0
+  }
+
+  func pauli_x(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let bt: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & bt) == 0 then {
+        let j: int = i | bt
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = b
+        amps[j] = a
+      }
+      i += 1
+    }
+    return 0
+  }
+
+  func pauli_z(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let bt: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & bt) != 0 then {
+        let v: int = amps[i]
+        amps[i] = -v
+      }
+      i += 1
+    }
+    return 0
+  }
+
+  func measure(amps: int, q: int, seed: int) type int {
+    let bitpos: int = 2 - q
+    let base: int = 1 << bitpos
+    let p0: int = 0
+    let p1: int = 0
+    let i: int = 0
+    while i < 8 {
+      let prob: int = (amps[i] * amps[i]) / 32768
+      if (i & base) == 0 then { p0 += prob } else { p1 += prob }
+      i += 1
+    }
+    let r: int = xs31(seed) & 32767
+    let m: int = if r < p0 then 0 else 1
+    let i2: int = 0
+    while i2 < 8 {
+      if ((i2 >> bitpos) & 1) != m then { amps[i2] = 0 }
+      i2 += 1
+    }
+    let norm2: int = 0
+    let i3: int = 0
+    while i3 < 8 {
+      if ((i3 >> bitpos) & 1) == m then { norm2 += amps[i3] * amps[i3] }
+      i3 += 1
+    }
+    let root: int = isqrt(norm2)
+    let scale: int = 1073741824 / root
+    let i4: int = 0
+    while i4 < 8 {
+      if ((i4 >> bitpos) & 1) == m then { amps[i4] = (amps[i4] * scale) / 32768 }
+      i4 += 1
+    }
+    return m
+  }
+
+  func bob_reduced(amps: int) type BobRho {
+    let s00: int = 0
+    let s01: int = 0
+    let s11: int = 0
+    let j: int = 0
+    while j < 4 {
+      let k: int = j * 2
+      s00 += (amps[k] * amps[k]) / 32768
+      s11 += (amps[k + 1] * amps[k + 1]) / 32768
+      s01 += (amps[k] * amps[k + 1]) / 32768
+      j += 1
+    }
+    return BobRho{r00: s00, r01: s01, r11: s11}
+  }
+
+  // 31-bit splitmix-style hash used to decorrelate the noise draws.
+  func hash31(x: int) type int {
+    let z: int = (x + 506952121) & 2147483647
+    z = ((z ^ (z >> 16)) * 99338871) & 2147483647
+    z = ((z ^ (z >> 13)) * 1119006269) & 2147483647
+    z = z ^ (z >> 16)
+    return z & 2147483647
+  }
+
+  func noise_seeds(seed: int) type NoiseSeeds {
+    return NoiseSeeds{thr1: hash31(seed ^ 1), pauli1: hash31(seed ^ 2), thr2: hash31(seed ^ 3), pauli2: hash31(seed ^ 4)}
+  }
+
+  // Pauli error channel: with probability p/1000 apply X, Z, or XZ to one qubit.
+  func noisy_pauli(amps: int, q: int, thr_seed: int, pauli_seed: int, p: int) type void {
+    let r: int = xs31(thr_seed) >> 16
+    if r * 1000 < 32768 * p then {
+      let which: int = (xs31(pauli_seed) >> 16) & 3
+      if which == 0 then {
+        pauli_x(amps, q)
+      } else {
+        if which == 1 then {
+          pauli_z(amps, q)
+        } else {
+          if which == 2 then {
+            pauli_x(amps, q)
+            pauli_z(amps, q)
+          } else { }
+        }
+      }
+    }
+  }
+
+  func teleport(a: int, b: int, seed1: int, seed2: int) type TeleResult {
+    let amps: int = zeros(8)
+    amps[0] = a
+    amps[4] = b
+    hadamard(amps, 1)
+    cnot(amps, 1, 2)
+    cnot(amps, 0, 1)
+    hadamard(amps, 0)
+    let rho_before: BobRho = bob_reduced(amps)
+    let m1: int = measure(amps, 0, seed1)
+    let m2: int = measure(amps, 1, seed2)
+    if m2 == 1 then { pauli_x(amps, 2) }
+    if m1 == 1 then { pauli_z(amps, 2) }
+    let rho_after: BobRho = bob_reduced(amps)
+    let base: int = (m1 << 2) | (m2 << 1)
+    let res: TeleResult = TeleResult{m1: m1, m2: m2, f0: amps[base], f1: amps[base + 1], r00b: rho_before.r00, r01b: rho_before.r01, r11b: rho_before.r11, r00a: rho_after.r00, r01a: rho_after.r01, r11a: rho_after.r11}
+    return res
+  }
+
+  func apply_output_corr(amps: int, corr: int) type void {
+    if corr == 1 then {
+      pauli_x(amps, 2)
+    } else {
+      if corr == 2 then {
+        pauli_z(amps, 2)
+      } else {
+        if corr == 3 then {
+          pauli_x(amps, 2)
+          pauli_z(amps, 2)
+        } else { }
+      }
+    }
+  }
+
+  func teleport_noisy_corr(a: int, b: int, seed1: int, seed2: int, noise_seed: int, p: int, corr: int) type NoisyRes {
+    let amps: int = zeros(8)
+    amps[0] = a
+    amps[4] = b
+    hadamard(amps, 1)
+    cnot(amps, 1, 2)
+    let ns: NoiseSeeds = noise_seeds(noise_seed)
+    noisy_pauli(amps, 1, ns.thr1, ns.pauli1, p)
+    noisy_pauli(amps, 2, ns.thr2, ns.pauli2, p)
+    cnot(amps, 0, 1)
+    hadamard(amps, 0)
+    let m1: int = measure(amps, 0, seed1)
+    let m2: int = measure(amps, 1, seed2)
+    if m2 == 1 then { pauli_x(amps, 2) }
+    if m1 == 1 then { pauli_z(amps, 2) }
+    apply_output_corr(amps, corr)
+    let base: int = (m1 << 2) | (m2 << 1)
+    let res: NoisyRes = NoisyRes{f0: amps[base], f1: amps[base + 1]}
+    return res
+  }
+
+  func teleport_noisy(a: int, b: int, seed1: int, seed2: int, noise_seed: int, p: int) type NoisyRes {
+    let res: NoisyRes = teleport_noisy_corr(a, b, seed1, seed2, noise_seed, p, 0)
+    return res
+  }
+
+  func close(x: int, target: int, tol: int) type int {
+    let d: int = x - target
+    if d < 0 then { d = -d }
+    if d <= tol then { return 1 } else { return 0 }
+  }
+
+  func main() type int {
+    let failed: int = 0
+
+    let r0: TeleResult = teleport(32768, 0, 1, 2)
+    emit("t0_m1", r0.m1)
+    emit("t0_m2", r0.m2)
+    emit("t0_f0", r0.f0)
+    emit("t0_f1", r0.f1)
+    if close(r0.f0, 32768, 2) == 0 || close(r0.f1, 0, 2) == 0 then { failed = 1 } else { }
+    emit("t0_r00b", r0.r00b)
+    emit("t0_r01b", r0.r01b)
+    emit("t0_r11b", r0.r11b)
+    emit("t0_r00a", r0.r00a)
+    emit("t0_r01a", r0.r01a)
+    emit("t0_r11a", r0.r11a)
+
+    let r1: TeleResult = teleport(0, 32768, 3, 4)
+    emit("t1_m1", r1.m1)
+    emit("t1_m2", r1.m2)
+    emit("t1_f0", r1.f0)
+    emit("t1_f1", r1.f1)
+    if close(r1.f0, 0, 2) == 0 || close(r1.f1, 32768, 2) == 0 then { failed = 1 } else { }
+
+    let r2: TeleResult = teleport(23170, 23170, 1, 1)
+    emit("t2_m1", r2.m1)
+    emit("t2_m2", r2.m2)
+    emit("t2_f0", r2.f0)
+    emit("t2_f1", r2.f1)
+    if close(r2.f0, 23170, 2) == 0 || close(r2.f1, 23170, 2) == 0 then { failed = 1 } else { }
+    emit("t2_r00b", r2.r00b)
+    emit("t2_r01b", r2.r01b)
+    emit("t2_r11b", r2.r11b)
+    emit("t2_r00a", r2.r00a)
+    emit("t2_r01a", r2.r01a)
+    emit("t2_r11a", r2.r11a)
+
+    let r3: TeleResult = teleport(23170, 23170, 2, 2)
+    emit("t3_m1", r3.m1)
+    emit("t3_m2", r3.m2)
+    emit("t3_f0", r3.f0)
+    emit("t3_f1", r3.f1)
+    if close(r3.f0, 23170, 2) == 0 || close(r3.f1, 23170, 2) == 0 then { failed = 1 } else { }
+
+    let r4: TeleResult = teleport(23170, 23170, 2, 1)
+    emit("t4_m1", r4.m1)
+    emit("t4_m2", r4.m2)
+    emit("t4_f0", r4.f0)
+    emit("t4_f1", r4.f1)
+    if close(r4.f0, 23170, 2) == 0 || close(r4.f1, 23170, 2) == 0 then { failed = 1 } else { }
+
+    let r5: TeleResult = teleport(19661, 26214, 11, 12)
+    emit("t5_m1", r5.m1)
+    emit("t5_m2", r5.m2)
+    emit("t5_f0", r5.f0)
+    emit("t5_f1", r5.f1)
+    if close(r5.f0, 19661, 2) == 0 || close(r5.f1, 26214, 2) == 0 then { failed = 1 } else { }
+    emit("t5_r00b", r5.r00b)
+    emit("t5_r01b", r5.r01b)
+    emit("t5_r11b", r5.r11b)
+    emit("t5_r00a", r5.r00a)
+    emit("t5_r01a", r5.r01a)
+    emit("t5_r11a", r5.r11a)
+
+    let r6: TeleResult = teleport(32768, 0, 13, 14)
+    emit("t6_m1", r6.m1)
+    emit("t6_m2", r6.m2)
+    emit("t6_f0", r6.f0)
+    emit("t6_f1", r6.f1)
+    if close(r6.f0, 32768, 2) == 0 || close(r6.f1, 0, 2) == 0 then { failed = 1 } else { }
+
+    let r7: TeleResult = teleport(0, 32768, 15, 16)
+    emit("t7_m1", r7.m1)
+    emit("t7_m2", r7.m2)
+    emit("t7_f0", r7.f0)
+    emit("t7_f1", r7.f1)
+    if close(r7.f0, 0, 2) == 0 || close(r7.f1, 32768, 2) == 0 then { failed = 1 } else { }
+
+    // Fidelity table: input |0>, 100 seeds per level, p in per mille.
+    let p: int = 0
+    while p <= 500 {
+      let sum: int = 0
+      let count: int = 0
+      let seed: int = 1
+      while seed <= 100 {
+        let nr: NoisyRes = teleport_noisy(32768, 0, seed, seed + 1, seed, p)
+        let fid: int = (nr.f0 * nr.f0) / 32768
+        sum += fid
+        count += 1
+        seed += 1
+      }
+      let avg: int = sum / count
+      emit("noise_p", p)
+      emit("noise_avg", avg)
+      p += 100
+    }
+
+    if failed == 0 then { print("RESULT OK\n") } else { print("RESULT FAIL\n") }
+    return failed
+  }
+}

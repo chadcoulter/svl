@@ -1,0 +1,18 @@
+<!doctype html><meta charset="utf-8"><title>probe</title>
+<body><pre id="out"></pre>
+<script>
+const keys = Object.keys(localStorage);
+const lines = ['KEYS: ' + keys.join('\n')];
+for (const k of keys) {
+  const v = localStorage.getItem(k);
+  lines.push('--- ' + k + ' len=' + v.length);
+  try {
+    const o = JSON.parse(v);
+    lines.push('keys=' + Object.keys(o).join(','));
+    lines.push('v=' + o.v + ' steps=' + o.steps + ' corpusLen=' + (o.corpus ? o.corpus.length : 0) + ' config=' + JSON.stringify(o.config));
+    if (o.weights) lines.push('weights=' + Object.keys(o.weights).length + ' names=' + Object.keys(o.weights).slice(0,5).join(','));
+    lines.push('corpusHead=' + (o.corpus ? o.corpus.slice(0, 300) : ''));
+  } catch (e) { lines.push('notjson ' + e.message + ' head=' + v.slice(0, 200)); }
+}
+document.getElementById('out').textContent = lines.join('\n');
+</script>

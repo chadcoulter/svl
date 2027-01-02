@@ -1,0 +1,28 @@
+Nmap scan report for 10.0.0.20
+Host is up (0.001s latency).
+MAC Address: 00:11:22:33:44:55
+Device type: printer
+Running: Linux 4.19
+OS details: Linux 4.19.0
+Not shown: 65534 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+631/tcp open  ipp        CUPS 2.2
+9100/tcp open  jetdirect
+
+Nmap scan report for 10.0.0.21
+Host seems down.
+
+Nmap scan report for 10.0.0.22
+Host is up (0.002s latency).
+MAC Address: 00:11:22:33:44:55 (espressif)
+Device type: photodiode
+Not shown: 65535 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+80/tcp open  http        Apache httpd 2.4
+
+Nmap scan report for 10.0.0.23
+Host is up (0.001s latency).
+Not shown: 65535 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+161/udp open  snmp        NET-SNMP v5.7
+5000/udp open  upnp

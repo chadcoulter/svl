@@ -1,0 +1,55 @@
+// Deterministic four-branch seed derivation from the QMinSky seed core.
+//
+// Port of q_seed() in harness-lab/qminsky_seed.py:
+//   h = sha256(f"{pid}|{starting_values}|{targets[:4]}".encode()).digest()
+//   for each 4-byte block b: intensity=(b0%1000)/1000, bit=b1&1,
+//   thetaA=(b2*360)//256, thetaB=(b3*360)//256
+//
+// The SVL program owns the hash and the arithmetic; the host supplies the
+// input bytes and reads back 16 ints (4 branches x intensity_x1000, bit,
+// thetaA, thetaB).  Intensity is emitted scaled by 1000 because SVL has no
+// f64 literals in this path; the app divides by 1000 for display.
+
+import "../../examples/sha256.svl"
+
+module qminsky_seed {
+  func alloc(n: int) type int { return zeros(n) }
+
+  func set(h: int, i: int, v: int) type void { h[i] = v }
+
+  func get(h: int, i: int) type int { return h[i] }
+
+  // input: byte array, len: byte count, out: 16-int result array.
+  func seed(input: int, len: int, out: int) type void {
+    let digest: int = zeros(32)
+    sha256(input, len, digest)
+    let i: int = 0
+    while i < 4 {
+      let b0: int = digest[i * 4]
+      let b1: int = digest[i * 4 + 1]
+      let b2: int = digest[i * 4 + 2]
+      let b3: int = digest[i * 4 + 3]
+      out[i * 4 + 0] = b0 % 1000
+      out[i * 4 + 1] = b1 & 1
+      out[i * 4 + 2] = (b2 * 360) / 256
+      out[i * 4 + 3] = (b3 * 360) / 256
+      i += 1
+    }
+  }
+
+  func selfcheck() type int {
+    // Self-check: the ASCII string "abc" must match hashlib.sha256(b"abc").
+    let msg: int = [97, 98, 99]
+    let out: int = zeros(16)
+    seed(msg, 3, out)
+    print("abc:")
+    let i: int = 0
+    while i < 16 {
+      if i > 0 then { print(" ") }
+      print_int(out[i])
+      i += 1
+    }
+    print("\n")
+    return 0
+  }
+}

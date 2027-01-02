@@ -1,6 +1,20 @@
 // Game Physics Engine — SVL Specification (Executable, Correct Syntax)
 
 module game_physics {
+extern "c" func qminsky_init(nx: u32, ny: u32) type u64
+extern "c" func qminsky_set_field(h: u64, field: vec<f64, 2701>) type void
+extern "c" func qminsky_step(h: u64, dt: f64, learning_rate: f64) type void
+extern "c" func qminsky_cinc(h: u64, alpha: f64) type void
+extern "c" func qminsky_measure(h: u64) type vec<f64, 5>  // [mag, sus, corr_x, corr_y, corr]
+extern "c" func qminsky_get_field(h: u64) type vec<f64, 2701>
+extern "c" func gaussian_kernel(lat_x: f64, lat_y: f64, weight: f64) type vec<f64, 2701>
+extern "c" func add_arrays(a: vec<f64, 2701>, b: vec<f64, 2701>) type vec<f64, 2701>
+extern "c" func build_field(bodies: vec<RigidBody, 100>, count: u32) type vec<f64, 2701>
+extern "c" func fast_observables(field: vec<f64, 2701>) type vec<f64, 5>
+extern "c" func pack_uniform(obs: vec<f64, 5>) type vec<f64, 4>
+extern "c" func ai_threat(obs: vec<f64, 5>) type vec<f64, 8>
+    extern "c" func zero_field() type vec<f64, 2701>
+    extern "c" func zero_bodies() type vec<RigidBody, 100>
 
 // Lattice constants
 const LATTICE_NX: u32 = 37
@@ -55,17 +69,11 @@ struct GamePhysicsEngine {
 
 // ─── Extern: Q-Minsky lattice operations ───
 
-extern "c" func qminsky_init(nx: u32, ny: u32) type u64
 
-extern "c" func qminsky_set_field(h: u64, field: vec<f64, 2701>) type void
 
-extern "c" func qminsky_step(h: u64, dt: f64, learning_rate: f64) type void
 
-extern "c" func qminsky_cinc(h: u64, alpha: f64) type void
 
-extern "c" func qminsky_measure(h: u64) type vec<f64, 5>  // [mag, sus, corr_x, corr_y, corr]
 
-extern "c" func qminsky_get_field(h: u64) type vec<f64, 2701>
 
 // ─── Vector operations ───
 
@@ -114,20 +122,17 @@ func lattice_to_world(lat: Vec2) type Vec2 {
 
 // ─── Field operations (via extern for array operations) ───
 
-extern "c" func gaussian_kernel(lat_x: f64, lat_y: f64, weight: f64) type vec<f64, 2701>
 
 func gaussian_field(center: Vec2, weight: f64) type vec<f64, 2701> {
     let lat = world_to_lattice(center)
     return gaussian_kernel(lat.x, lat.y, weight)
 }
 
-extern "c" func add_arrays(a: vec<f64, 2701>, b: vec<f64, 2701>) type vec<f64, 2701>
 
 func add_fields(a: vec<f64, 2701>, b: vec<f64, 2701>) type vec<f64, 2701> {
     return add_arrays(a, b)
 }
 
-extern "c" func build_field(bodies: vec<RigidBody, 100>, count: u32) type vec<f64, 2701>
 
 func field_from_bodies(bodies: vec<RigidBody, 100>, count: u32) type vec<f64, 2701> {
     return build_field(bodies, count)
@@ -135,13 +140,11 @@ func field_from_bodies(bodies: vec<RigidBody, 100>, count: u32) type vec<f64, 27
 
 // ─── Fast observables ───
 
-extern "c" func fast_observables(field: vec<f64, 2701>) type vec<f64, 5>
 
 func compute_observables(field: vec<f64, 2701>) type vec<f64, 5> {
     return fast_observables(field)
 }
 
-extern "c" func pack_uniform(obs: vec<f64, 5>) type vec<f64, 4>
 
 func pack_shader_uniform(obs: vec<f64, 5>) type vec<f64, 4> {
     return pack_uniform(obs)
@@ -167,7 +170,7 @@ func apply_gravity(body: RigidBody, dt: f64, gravity: Vec2) type RigidBody {
     }
 }
 
-func detect_collision(a: RigidBody, b: RigidBody) type Option<Contact> {
+func detect_collision(a: RigidBody, b: RigidBody) type Contact {
     let delta = vec2_sub(b.position, a.position)
     let dist = vec2_norm(delta)
     let min_dist = a.radius + b.radius
@@ -184,7 +187,13 @@ func detect_collision(a: RigidBody, b: RigidBody) type Option<Contact> {
             penetration: penetration
         }
     } else {
-        return None
+        return Contact {
+            body_a: 0,
+            body_b: 1,
+            point: Vec2 { x: 0.0, y: 0.0 },
+            normal: Vec2 { x: 0.0, y: 0.0 },
+            penetration: 0.0
+        }
     }
 }
 
@@ -288,7 +297,6 @@ func get_shader_uniform(h: u64) type vec<f64, 4> {
     return pack_shader_uniform(obs)
 }
 
-extern "c" func ai_threat(obs: vec<f64, 5>) type vec<f64, 8>
 
 func get_ai_threat(obs: vec<f64, 5>) type vec<f64, 8> {
     return ai_threat(obs)
@@ -301,7 +309,6 @@ func main() type i32 {
     let h = qminsky_init(LATTICE_NX, LATTICE_NY)
     
     // Extern for zero field
-    extern "c" func zero_field() type vec<f64, 2701>
     
     // Create engine
     let engine = GamePhysicsEngine {
@@ -315,7 +322,6 @@ func main() type i32 {
     qminsky_set_field(h, zero_field())
     
     // Extern for zero-initialized bodies array
-    extern "c" func zero_bodies() type vec<RigidBody, 100>
     
     // Run simulation loop
     let current_engine = engine

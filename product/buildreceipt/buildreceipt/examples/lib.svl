@@ -1,0 +1,4 @@
+module mathx {
+  func add(a: int, b: int) type int { return a + b }
+  func twice(a: int) type int { return a * 2 }
+}

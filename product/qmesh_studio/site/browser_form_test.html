@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Browser form test</title>
+</head>
+<body>
+  <h1>Browser form test</h1>
+  <p>Submit each form and check the echo endpoint for the method and field values.</p>
+
+  <form action="http://127.0.0.1:8766/echo" method="get">
+    <label>Alpha <input name="a" value="get-default"></label>
+    <button type="submit">Default GET</button>
+  </form>
+
+  <form action="http://127.0.0.1:8766/echo" method="get">
+    <label>Beta <input name="b" value="post-override"></label>
+    <button type="submit" formaction="http://127.0.0.1:8766/echo" formmethod="post">Override POST</button>
+  </form>
+
+  <form action="http://127.0.0.1:8766/echo" method="post">
+    <label>Gamma <input name="c" value="post-default"></label>
+    <button type="submit">Default POST</button>
+  </form>
+</body>
+</html>

@@ -1,0 +1,322 @@
+// Quantum-Ry Q-Minsky Q-seeding, implemented in SVL.
+//
+// This is the same register machine as photonic_qminsky.svl (register phase,
+// 31-bit xorshift, threshold branch, inc/dec) except that the cos^2(pi*u)
+// gate is a REAL quantum Ry(2*pi*u) rotation on an f32 statevector instead of
+// the 129-node table plus linear interpolation:
+//
+//     u = (ps + (sh << 24) & M) >> 14          // u/131072 in [0,1)
+//     Ry(2*pi*u) applied to |0> gives [cos(pi*u), sin(pi*u)]
+//     p = cos^2(pi*u)  ->  Q10000
+//
+// The only host-side pieces are the two transcendentals cos_pi_u/sin_pi_u
+// (extern "c", f32); the statevector rotation, the register phase, the
+// xorshift stream and the threshold branch all run in SVL.
+//
+// Run:  python3 examples/run_example.py examples/photonic_qminsky_qsim.svl
+// Test: python3 -m pytest tests/test_svl_photonic_qminsky.py -q -k qsim
+
+module photonic_qminsky_qsim {
+  extern "c" func cos_pi_u(u: int) type f32
+  extern "c" func sin_pi_u(u: int) type f32
+
+  struct QStats { count: int  ones: int  sump: int  minp: int  maxp: int }
+
+  // 31-bit xorshift.  The low bit is invariant for this tap set, so all
+  // threshold uses are taken from the high bits.
+  func xs31(s: int) type int {
+    let x: int = s & 2147483647
+    x = x ^ ((x << 13) & 2147483647)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 2147483647)
+    return x & 2147483647
+  }
+
+  // Apply Ry(2*pi*u) to |0> and return the resulting amplitudes [a0, a1].
+  // Ry(2*pi*u)|0> = [cos(pi*u), sin(pi*u)]; the |0> probability is a0^2 and
+  // unitarity requires a0^2 + a1^2 = 1.  The f32 statevector starts at |0>
+  // and the Ry(2*pi*u) matrix [[c, -s], [s, c]] with c = cos(pi*u),
+  // s = sin(pi*u) is applied in SVL.
+  func ry_amps(ps: int, sh: int) type [f32] {
+    let s2: int = (ps + ((sh << 24) & 2147483647)) & 2147483647
+    let u: int = s2 >> 14
+    let amps: [f32] = zeros_f32(2)
+    amps[0] = 1.0
+    amps[1] = 0.0
+    let c: f32 = cos_pi_u(u)
+    let s: f32 = sin_pi_u(u)
+    let a0: f32 = amps[0]
+    let a1: f32 = amps[1]
+    amps[0] = a0 * c - a1 * s
+    amps[1] = a0 * s + a1 * c
+    return amps
+  }
+
+  // The cos^2 gate as a real Ry rotation.  Ry(2*pi*u)|0> = [cos(pi*u),
+  // sin(pi*u)]; the |0> probability is cos^2(pi*u), rounded to Q10000.
+  func qsim_p(ps: int, sh: int) type int {
+    let amps: [f32] = ry_amps(ps, sh)
+    let p0: f32 = amps[0] * amps[0]
+    return f32_to_i32(p0 * f32(10000.0) + f32(0.5))
+  }
+
+  // Unitarity of the Ry rotation: |a0|^2 + |a1|^2 must be 1 (Q10000).
+  // Returns the deviation from 10000, so 0 means the gate preserves norm --
+  // i.e. it is a valid rotation, not just a cos^2 formula.
+  func qsim_norm_dev(ps: int, sh: int) type int {
+    let amps: [f32] = ry_amps(ps, sh)
+    let p0: f32 = amps[0] * amps[0] * f32(10000.0)
+    let p1: f32 = amps[1] * amps[1] * f32(10000.0)
+    let total: f32 = p0 + p1
+    let target: f32 = f32(10000.0)
+    let d: f32 = total - target
+    if d < f32(0.0) then { d = -d } else { }
+    return f32_to_i32(d)
+  }
+
+  // Register phase offset 0.173*low + 0.419*control radians, in table steps.
+  // (Kept identical to the table version so the two runs use the same shift.)
+  func shift_i(low: int, ctl: int) type int {
+    let mrad: int = 173 * low + 419 * ctl
+    return (mrad * 128) / 6283
+  }
+
+  // Reference: the table + linear-interpolation cos^2 gate.
+  func gate(table: int, ps: int, shift_i: int) type int {
+    let s2: int = (ps + (shift_i << 24)) & 2147483647
+    let i: int = s2 >> 24
+    let frac: int = (s2 >> 14) & 1023
+    let t0: int = table[i]
+    let t1: int = table[i + 1]
+    return t0 + ((t1 - t0) * frac) / 1024
+  }
+
+  // Table-seeded QStats (the reference machine).
+  func q_seed(table: int, ctr: int, ctl: int, reg: int, bp: int, seed: int) type QStats {
+    let sh: int = shift_i(ctr[reg], ctl[reg])
+    let ps: int = xs31(seed + 19088743)
+    let ts: int = xs31(seed + 165559113)
+    let ones: int = 0
+    let sump: int = 0
+    let minp: int = 10000
+    let maxp: int = 0
+    let i: int = 0
+    while i < bp {
+      ps = xs31(ps)
+      ts = xs31(ts)
+      let p: int = gate(table, ps, sh)
+      let thr: int = (ts >> 20) & 4095
+      if thr * 10000 < p * 4096 then { ones += 1 } else { }
+      sump += p
+      if p < minp then { minp = p } else { }
+      if p > maxp then { maxp = p } else { }
+      i += 1
+    }
+    let st: QStats = QStats{count: bp, ones: ones, sump: sump, minp: minp, maxp: maxp}
+    return st
+  }
+
+  // The same machine, but the cos^2 gate is the Ry rotation above.
+  func q_seed_qsim(ctr: int, ctl: int, reg: int, bp: int, seed: int) type QStats {
+    let sh: int = shift_i(ctr[reg], ctl[reg])
+    let ps: int = xs31(seed + 19088743)
+    let ts: int = xs31(seed + 165559113)
+    let ones: int = 0
+    let sump: int = 0
+    let minp: int = 10000
+    let maxp: int = 0
+    let i: int = 0
+    while i < bp {
+      ps = xs31(ps)
+      ts = xs31(ts)
+      let p: int = qsim_p(ps, sh)
+      let thr: int = (ts >> 20) & 4095
+      if thr * 10000 < p * 4096 then { ones += 1 } else { }
+      sump += p
+      if p < minp then { minp = p } else { }
+      if p > maxp then { maxp = p } else { }
+      i += 1
+    }
+    let st: QStats = QStats{count: bp, ones: ones, sump: sump, minp: minp, maxp: maxp}
+    return st
+  }
+
+  func inc(ctr: int, ctl: int, reg: int, n: int, bits: int) type int {
+    let old: int = ctr[reg]
+    let new: int = (old + 1) % n
+    ctr[reg] = new
+    if old == n - 1 then {
+      let mask: int = (1 << bits) - 1
+      ctl[reg] = (ctl[reg] + 1) & mask
+    } else { }
+    return new
+  }
+
+  func dec_to(ctr: int, ctl: int, reg: int, n: int, bits: int, target: int, max_iter: int) type int {
+    let mask: int = (1 << bits) - 1
+    let iters: int = 0
+    while !((ctl[reg] == 0) && (ctr[reg] == target)) && iters < max_iter {
+      if ctr[reg] == 0 then {
+        ctl[reg] = (ctl[reg] - 1) & mask
+        ctr[reg] = n - 1
+      } else {
+        ctr[reg] = ctr[reg] - 1
+      }
+      iters += 1
+    }
+    if (ctl[reg] == 0) && (ctr[reg] == target) then { return iters } else { return -1 }
+  }
+
+  func checksum(a: int, n: int) type int {
+    let s: int = 0
+    let i: int = 0
+    while i < n {
+      s += a[i] * (i + 1)
+      i += 1
+    }
+    return s
+  }
+
+  func emit(label: string, value: int) type void {
+    print(label)
+    print("=")
+    print_int(value)
+    print("\n")
+  }
+
+  func main() type int {
+    let table: int = [10000, 9994, 9976, 9946, 9904, 9850, 9785, 9708, 9619, 9520, 9410, 9289, 9157, 9016, 8865, 8705, 8536, 8358, 8172, 7978, 7778, 7571, 7357, 7138, 6913, 6684, 6451, 6215, 5975, 5734, 5490, 5245, 5000, 4755, 4510, 4266, 4025, 3785, 3549, 3316, 3087, 2862, 2643, 2429, 2222, 2022, 1828, 1642, 1464, 1295, 1135, 984, 843, 711, 590, 480, 381, 292, 215, 150, 96, 54, 24, 6, 0, 6, 24, 54, 96, 150, 215, 292, 381, 480, 590, 711, 843, 984, 1135, 1295, 1464, 1642, 1828, 2022, 2222, 2429, 2643, 2862, 3087, 3316, 3549, 3785, 4025, 4266, 4510, 4755, 5000, 5245, 5490, 5734, 5975, 6215, 6451, 6684, 6913, 7138, 7357, 7571, 7778, 7978, 8172, 8358, 8536, 8705, 8865, 9016, 9157, 9289, 9410, 9520, 9619, 9708, 9785, 9850, 9904, 9946, 9976, 9994, 10000]
+
+    // C config: register 2 at counter 5, control 2, 8 branches, seed 42.
+    let ctr_c: int = zeros(4)
+    let ctl_c: int = zeros(4)
+    ctr_c[2] = 5
+    ctl_c[2] = 2
+
+    let s_table: QStats = q_seed(table, ctr_c, ctl_c, 2, 8, 42)
+    let s_qsim: QStats = q_seed_qsim(ctr_c, ctl_c, 2, 8, 42)
+
+    // Sweep seeds 42..49 on the same register config, comparing the qsim and
+    // table gate streams sample-by-sample on each xorshift trajectory, and
+    // track the worst per-sample deviation and the total branch flips.
+    let sh: int = shift_i(5, 2)
+    let worst_dev: int = 0
+    let total_flips: int = 0
+    let worst_norm: int = 0
+    let seed: int = 42
+    while seed < 50 {
+      let ps_t: int = xs31(seed + 19088743)
+      let ts_t: int = xs31(seed + 165559113)
+      let ps_q: int = xs31(seed + 19088743)
+      let ts_q: int = xs31(seed + 165559113)
+      let dev: int = 0
+      let flips: int = 0
+      let k: int = 0
+      while k < 8 {
+        ps_t = xs31(ps_t)
+        ts_t = xs31(ts_t)
+        ps_q = xs31(ps_q)
+        ts_q = xs31(ts_q)
+        let pt: int = gate(table, ps_t, sh)
+        let pq: int = qsim_p(ps_q, sh)
+        let nd: int = qsim_norm_dev(ps_q, sh)
+        if nd > worst_norm then { worst_norm = nd } else { }
+        let d: int = pq - pt
+        if d < 0 then { d = -d } else { }
+        if d > dev then { dev = d } else { }
+        let thr_t: int = (ts_t >> 20) & 4095
+        let bit_t: int = if thr_t * 10000 < pt * 4096 then 1 else 0
+        let thr_q: int = (ts_q >> 20) & 4095
+        let bit_q: int = if thr_q * 10000 < pq * 4096 then 1 else 0
+        if bit_t != bit_q then { flips = flips + 1 } else { }
+        k += 1
+      }
+      if dev > worst_dev then { worst_dev = dev } else { }
+      total_flips += flips
+      seed += 1
+    }
+
+    // ---- Full register machine through the qsim gate (sections A-E of the
+    // table spec).  A/B exercise the register phase (inc/dec/checksum) which
+    // is gate-independent; C/D exercise the gate on register 2 with the
+    // register-untouched, determinism and sensitivity invariants, and compare
+    // the qsim vs table per-seed aggregates; E folds it all into the result.
+    // (Reuses ctr_c/ctl_c, the register-2 config, for the C section.)
+
+    // A: five increments on register 0 (mod 4, 2-bit control), then dec to 0.
+    let ctr_a: int = zeros(4)
+    let ctl_a: int = zeros(4)
+    let a0: int = inc(ctr_a, ctl_a, 0, 4, 2)
+    let a1: int = inc(ctr_a, ctl_a, 0, 4, 2)
+    let a2: int = inc(ctr_a, ctl_a, 0, 4, 2)
+    let a3: int = inc(ctr_a, ctl_a, 0, 4, 2)
+    let a4: int = inc(ctr_a, ctl_a, 0, 4, 2)
+    let a_dec: int = dec_to(ctr_a, ctl_a, 0, 4, 2, 0, 100)
+    let a_ok: int = if (a0 == 1) && (a1 == 2) && (a2 == 3) && (a3 == 0) && (a4 == 1)
+      && (a_dec == 5) && (ctr_a[0] == 0) && (ctl_a[0] == 0) then 1 else 0
+
+    // B: twenty increments on register 1 (mod 7, 3-bit control), then dec to 3.
+    let ctr_b: int = zeros(4)
+    let ctl_b: int = zeros(4)
+    let bi: int = 0
+    while bi < 20 {
+      inc(ctr_b, ctl_b, 1, 7, 3)
+      bi += 1
+    }
+    let b_dec: int = dec_to(ctr_b, ctl_b, 1, 7, 3, 3, 100)
+    let b_ok: int = if (b_dec == 17) && (ctr_b[1] == 3) && (ctl_b[1] == 0) then 1 else 0
+
+    // C/D: full seed on register 2 for the qsim gate, checking the register is
+    // untouched, that the result is deterministic and seed-sensitive, and that
+    // the qsim vs table per-seed aggregates agree across seeds 42..49.
+    let m_before: int = checksum(ctr_c, 4) + checksum(ctl_c, 4) * 1000003
+    let ms: QStats = q_seed_qsim(ctr_c, ctl_c, 2, 8, 42)
+    let m_after: int = checksum(ctr_c, 4) + checksum(ctl_c, 4) * 1000003
+    let m_unchanged: int = if m_before == m_after then 1 else 0
+    let m2: QStats = q_seed_qsim(ctr_c, ctl_c, 2, 8, 42)
+    let m3: QStats = q_seed_qsim(ctr_c, ctl_c, 2, 8, 43)
+    let m_det: int = if (m2.ones == ms.ones) && (m2.sump == ms.sump) then 1 else 0
+    let m_sens: int = if m3.ones != ms.ones then 1 else 0
+    let fm_worst: int = 0
+    let fm_flips: int = 0
+    let fs: int = 42
+    while fs < 50 {
+      let qt: QStats = q_seed(table, ctr_c, ctl_c, 2, 8, fs)
+      let qq: QStats = q_seed_qsim(ctr_c, ctl_c, 2, 8, fs)
+      let d1: int = if qt.ones > qq.ones then qt.ones - qq.ones else qq.ones - qt.ones
+      let d2: int = if qt.sump > qq.sump then qt.sump - qq.sump else qq.sump - qt.sump
+      if d1 > fm_worst then { fm_worst = d1 } else { }
+      if d2 > fm_worst then { fm_worst = d2 } else { }
+      if qt.ones != qq.ones then { fm_flips += 1 } else { }
+      fs += 1
+    }
+    let fm_ok: int = if (m_unchanged == 1) && (m_det == 1) && (m_sens == 1)
+      && (fm_flips == 0) && (fm_worst <= 32) then 1 else 0
+
+    emit("Q_ones", s_qsim.ones)
+    emit("Q_sump", s_qsim.sump)
+    emit("Q_min", s_qsim.minp)
+    emit("Q_max", s_qsim.maxp)
+    emit("T_ones", s_table.ones)
+    emit("T_sump", s_table.sump)
+    emit("T_min", s_table.minp)
+    emit("T_max", s_table.maxp)
+    emit("Q_worstdev", worst_dev)
+    emit("Q_flips", total_flips)
+    emit("Q_normdev", worst_norm)
+    emit("F_reg_ok", a_ok + b_ok)
+    emit("F_full_ok", fm_ok)
+
+    let failed: int = 0
+    if s_qsim.ones != s_table.ones then { failed = 1 } else { }
+    if worst_dev > 4 then { failed = 1 } else { }
+    if total_flips != 0 then { failed = 1 } else { }
+    if worst_norm > 2 then { failed = 1 } else { }
+    if s_qsim.count != 8 then { failed = 1 } else { }
+    if a_ok != 1 then { failed = 1 } else { }
+    if b_ok != 1 then { failed = 1 } else { }
+    if fm_ok != 1 then { failed = 1 } else { }
+    if failed == 0 then { print("RESULT OK\n") } else { print("RESULT FAIL\n") }
+    return failed
+  }
+}

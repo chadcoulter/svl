@@ -1,0 +1,96 @@
+// qminsky_gates.svl — a small unitary gate layer for the QMinSky
+// control-plane register.
+//
+// The many-body kernel can only prepare Ry + CNOT-ring states and measure
+// the marginals.  This kernel adds the gates a protocol needs: H, X, Z and
+// arbitrary CNOT(i, j).  Amplitudes are real f32, so H, X, Z and CNOT are
+// exact up to fp32 rounding.  Measurement stays in the host: it reads the
+// amplitudes, picks a bit from a uniform sample and collapses + renormalises
+// the buffer, which keeps a random source out of the kernel.
+//
+// The state is a flat array of 2^n amplitudes, qubit q = bit q (LSB first),
+// matching the NumPy oracle used by the harness.
+//
+// Build: python3 product/qmesh_studio/build_kernels.py
+// Test:  python3 examples/gates_harness.py
+
+module qminsky_gates {
+  // |0...0>
+  func init0(amps: [f32], n: int) type void {
+    let i: int = 0
+    while i < n {
+      amps[i] = 0.0
+      i += 1
+    }
+    amps[0] = 1.0
+  }
+
+  // Hadamard on qubit q.
+  func h(amps: [f32], n: int, q: int) type void {
+    let step: int = 1 << q
+    let hc: f32 = f32(0.70710678118654752440)
+    let i: int = 0
+    while i < n {
+      let j: int = i ^ step
+      if i < j then {
+        let a: f32 = amps[i]
+        let b: f32 = amps[j]
+        amps[i] = (a + b) * hc
+        amps[j] = (a - b) * hc
+      }
+      i += 1
+    }
+  }
+
+  // Pauli X on qubit q (a permutation of the amplitude pairs).
+  func x(amps: [f32], n: int, q: int) type void {
+    let step: int = 1 << q
+    let i: int = 0
+    while i < n {
+      let j: int = i ^ step
+      if i < j then {
+        let a: f32 = amps[i]
+        let b: f32 = amps[j]
+        amps[i] = b
+        amps[j] = a
+      }
+      i += 1
+    }
+  }
+
+  // Pauli Z on qubit q (negate every amplitude whose q bit is set).
+  func z(amps: [f32], n: int, q: int) type void {
+    let step: int = 1 << q
+    let i: int = 0
+    while i < n {
+      if (i & step) != 0 then {
+        amps[i] = 0.0 - amps[i]
+      }
+      i += 1
+    }
+  }
+
+  // CNOT: flip target t on every basis state whose control c is set.
+  func cnot(amps: [f32], n: int, c: int, t: int) type void {
+    if c == t then { return }
+    let cs: int = 1 << c
+    let ts: int = 1 << t
+    let i: int = 0
+    while i < n {
+      if (i & cs) != 0 then {
+        let j: int = i ^ ts
+        if i < j then {
+          let a: f32 = amps[i]
+          let b: f32 = amps[j]
+          amps[i] = b
+          amps[j] = a
+        }
+      }
+      i += 1
+    }
+  }
+
+  func main() type int {
+    return 0
+  }
+}

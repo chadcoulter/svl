@@ -1,0 +1,5 @@
+{
+  "status": 200,
+  "headers": { "Content-Type": "text/html; charset=utf-8" },
+  "body": "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>DOM &amp; entities</title>\n  <style>body { color: red; }</style>\n  <script>alert('x')</script>\n</head>\n<body class=\"main\" data-x=\"1\">\n  <h1 id=\"top\">Hello <b>bold</b> &amp; <i>ital</i></h1>\n  <p title=\"t1\">First paragraph with a <a href=\"/x?y=1&amp;z=2\">link one</a> and <a href=\"https://example.com/a\">link two</a>.</p>\n  <br><br>\n  <img src=\"pic.png\" alt=\"an image\">\n  <input type=\"text\" value=\"hi\" disabled>\n  <div class=\"wrap\"><ul><li>one</li><li>two</li></ul></div>\n  <!-- a comment -->\n  <pre>  line1\n    line2  </pre>\n</body>\n</html>"
+}

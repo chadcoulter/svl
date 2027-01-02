@@ -1,0 +1,25 @@
+// Diagnostic: is the header detected via starts_with literal?
+module diag {
+  extern "c" func input() type string
+  extern "c" func in_ptr() type int
+  extern "c" func in_len() type int
+  extern "c" func print_w(p: int, n: int) type int
+  extern "c" func starts_with(soff: int, slen: int, needle: string) type int
+
+  func main() type int {
+    let txt: string = input()
+    let n: int = len(txt)
+    print("len="); print_int(n); print("\n")
+    print("first40:"); print_w(in_ptr() + 4, 40); print("\n")
+    // first line length
+    let pos: int = 0
+    let nl: int = pos
+    while nl < n && (txt[nl] & 255) != 10 {
+      nl += 1
+    }
+    print("firstline_len="); print_int(nl); print("\n")
+    print("hdr_sw="); print_int(starts_with(pos, nl, "Nmap scan report for")); print("\n")
+    print("hdr_sw21="); print_int(starts_with(pos, nl, "Nmap scan report for ")); print("\n")
+    return 0
+  }
+}

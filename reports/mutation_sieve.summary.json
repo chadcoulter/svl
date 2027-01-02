@@ -1,0 +1,45 @@
+{
+  "bases": [
+    "examples/sieve.svl"
+  ],
+  "behavior_changed": 36,
+  "by_base": {
+    "examples/sieve.svl": {
+      "classifications": {
+        "CAUGHT": 36,
+        "EXEC_ERROR": 8,
+        "NO_EFFECT": 7,
+        "TIMEOUT": 10
+      },
+      "mutations": 61
+    }
+  },
+  "caught": 36,
+  "classifications": {
+    "CAUGHT": 36,
+    "EXEC_ERROR": 8,
+    "NO_EFFECT": 7,
+    "TIMEOUT": 10
+  },
+  "errors": 0,
+  "exec_error": 8,
+  "false_alarm": 0,
+  "gate_passed_on_behavior_change": 36,
+  "gate_refused": 0,
+  "generated_utc": "2026-12-08T02:13:10-0600",
+  "limit_per_base": 0,
+  "missed": 0,
+  "mutations": 61,
+  "no_effect": 7,
+  "notes": "Mutation testing, not a sample of real AI-generated patches. CAUGHT = gate passed and the receipt refused a behavior-changing edit. MISSED = gate passed, behavior changed, and the receipt emitted (a hole). NO_EFFECT = behavior unchanged; a refusal here is a false alarm. EXEC_ERROR = the mutated program did not run on both backends. TIMEOUT = the receipt did not return before the per-mutation watchdog, which is how non-terminating edits surface; ERROR = a worker failure. A production audit must apply the same watchdog because the receipt itself has no built-in execution timeout.",
+  "schema": "svl.mutation_audit/1",
+  "seed": 20261208,
+  "timeout": 10,
+  "verdict_counts": {
+    "None": 10,
+    "emits": 7,
+    "refuse_behavior_change": 36,
+    "refuse_execution_error": 8
+  },
+  "workers": 8
+}

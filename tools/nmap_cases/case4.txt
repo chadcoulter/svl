@@ -1,0 +1,19 @@
+Nmap scan report for myhost.lan
+Host is up (0.002s latency).
+Device type: router
+
+Nmap scan report for 10.0.0.5
+Host is up (0.001s latency).
+MAC Address: 00:11:22:33:44:55 (Cisco)
+Not shown: 65533 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+22/tcp open  ssh         OpenSSH 8.2p1 Ubuntu
+80/tcp open  http        nginx 1.18
+
+Nmap scan report for 10.0.0.5
+Host is up (0.001s latency).
+MAC Address: 00:11:22:33:44:55 (Cisco)
+Not shown: 65533 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+22/tcp open  ssh         OpenSSH 8.2p1 Ubuntu
+8080/tcp open  http-proxy  muddled

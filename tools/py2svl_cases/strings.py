@@ -1,0 +1,5 @@
+print("hello")
+print("hello", "world")
+print("")
+print("a", "", "b")
+print("multi", "line", sep="\n")

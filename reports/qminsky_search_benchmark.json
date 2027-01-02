@@ -1,0 +1,1587 @@
+{
+  "unstructured": {
+    "n": 270,
+    "seeds": 30,
+    "rows": [
+      {
+        "method": "linear_scan",
+        "seed": 0,
+        "queries": 40,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 0,
+        "queries": 40,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 0,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 1,
+        "queries": 89,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 1,
+        "queries": 89,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 1,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 2,
+        "queries": 215,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 2,
+        "queries": 215,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 2,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 3,
+        "queries": 173,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 3,
+        "queries": 173,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 3,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 4,
+        "queries": 26,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 4,
+        "queries": 26,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 4,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 5,
+        "queries": 119,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 5,
+        "queries": 119,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 5,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 6,
+        "queries": 135,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 6,
+        "queries": 135,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 6,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 7,
+        "queries": 210,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 7,
+        "queries": 210,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 7,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 8,
+        "queries": 83,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 8,
+        "queries": 83,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 8,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 9,
+        "queries": 206,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 9,
+        "queries": 206,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 9,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 10,
+        "queries": 70,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 10,
+        "queries": 70,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 10,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 11,
+        "queries": 260,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 11,
+        "queries": 260,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 11,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 12,
+        "queries": 213,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 12,
+        "queries": 213,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 12,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 13,
+        "queries": 3,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 13,
+        "queries": 3,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 13,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 14,
+        "queries": 177,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 14,
+        "queries": 177,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 14,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 15,
+        "queries": 121,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 15,
+        "queries": 121,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 15,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 16,
+        "queries": 42,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 16,
+        "queries": 42,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 16,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 17,
+        "queries": 219,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 17,
+        "queries": 219,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 17,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 18,
+        "queries": 205,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 18,
+        "queries": 205,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 18,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 19,
+        "queries": 169,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 19,
+        "queries": 169,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 19,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 20,
+        "queries": 110,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 20,
+        "queries": 110,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 20,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 21,
+        "queries": 213,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 21,
+        "queries": 213,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 21,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 22,
+        "queries": 230,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 22,
+        "queries": 230,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 22,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 23,
+        "queries": 10,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 23,
+        "queries": 10,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 23,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 24,
+        "queries": 238,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 24,
+        "queries": 238,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 24,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 25,
+        "queries": 88,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 25,
+        "queries": 88,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 25,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 26,
+        "queries": 1,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 26,
+        "queries": 1,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 26,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 27,
+        "queries": 110,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 27,
+        "queries": 110,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 27,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 28,
+        "queries": 157,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 28,
+        "queries": 157,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 28,
+        "queries": 13,
+        "found": true
+      },
+      {
+        "method": "linear_scan",
+        "seed": 29,
+        "queries": 209,
+        "found": true
+      },
+      {
+        "method": "qminsky_literal",
+        "seed": 29,
+        "queries": 209,
+        "found": true
+      },
+      {
+        "method": "grovers_reference",
+        "seed": 29,
+        "queries": 13,
+        "found": true
+      }
+    ],
+    "summary": {
+      "linear_scan": {
+        "median": 146.0,
+        "mean": 138.03333333333333,
+        "min": 1.0,
+        "max": 260.0,
+        "success_rate": 1.0
+      },
+      "qminsky_literal": {
+        "median": 146.0,
+        "mean": 138.03333333333333,
+        "min": 1.0,
+        "max": 260.0,
+        "success_rate": 1.0
+      },
+      "grovers_reference": {
+        "median": 13.0,
+        "mean": 13.0,
+        "min": 13.0,
+        "max": 13.0,
+        "success_rate": 1.0
+      },
+      "median_diff_qminsky_minus_linear": {
+        "median": 0.0,
+        "ci95": [
+          0.0,
+          0.0
+        ]
+      }
+    }
+  },
+  "route": {
+    "instance": {
+      "nodes": 270,
+      "edges": 331,
+      "threshold": 7,
+      "cheap_path": [
+        10,
+        46,
+        73,
+        136,
+        208,
+        240
+      ]
+    },
+    "budget": 5000,
+    "rows": [
+      {
+        "method": "classical_bb",
+        "seed": -1,
+        "found": true,
+        "evals": 20,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 0,
+        "found": true,
+        "evals": 368,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 0,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 1,
+        "found": true,
+        "evals": 371,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 1,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 2,
+        "found": true,
+        "evals": 415,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 2,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 3,
+        "found": true,
+        "evals": 401,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 3,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 4,
+        "found": true,
+        "evals": 365,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 4,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 5,
+        "found": true,
+        "evals": 365,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 5,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 6,
+        "found": true,
+        "evals": 371,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 6,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 7,
+        "found": true,
+        "evals": 415,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 7,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 8,
+        "found": true,
+        "evals": 365,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 8,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 9,
+        "found": true,
+        "evals": 365,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 9,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 10,
+        "found": true,
+        "evals": 412,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 10,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 11,
+        "found": true,
+        "evals": 403,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 11,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 12,
+        "found": true,
+        "evals": 366,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 12,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 13,
+        "found": true,
+        "evals": 362,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 13,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 14,
+        "found": true,
+        "evals": 368,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 14,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 15,
+        "found": true,
+        "evals": 368,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 15,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 16,
+        "found": true,
+        "evals": 368,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 16,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 17,
+        "found": true,
+        "evals": 368,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 17,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 18,
+        "found": true,
+        "evals": 415,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 18,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 19,
+        "found": true,
+        "evals": 401,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 19,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 20,
+        "found": true,
+        "evals": 368,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 20,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 21,
+        "found": true,
+        "evals": 371,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 21,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 22,
+        "found": true,
+        "evals": 371,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 22,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 23,
+        "found": true,
+        "evals": 415,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 23,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 24,
+        "found": true,
+        "evals": 362,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 24,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 25,
+        "found": true,
+        "evals": 365,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 25,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 26,
+        "found": true,
+        "evals": 412,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 26,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 27,
+        "found": true,
+        "evals": 403,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 27,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 28,
+        "found": true,
+        "evals": 362,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 28,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route",
+        "seed": 29,
+        "found": true,
+        "evals": 362,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      },
+      {
+        "method": "qminsky_route_bounded",
+        "seed": 29,
+        "found": true,
+        "evals": 16,
+        "cost": 7,
+        "path": [
+          10,
+          46,
+          73,
+          136,
+          208,
+          240
+        ],
+        "budget": 5000
+      }
+    ],
+    "classical_bb": {
+      "success_rate": 1.0,
+      "median_evals_success": 20.0,
+      "max_evals": 20
+    },
+    "qminsky_route": {
+      "success_rate": 1.0,
+      "median_evals_success": 368.0,
+      "max_evals": 415
+    },
+    "qminsky_route_bounded": {
+      "success_rate": 1.0,
+      "median_evals_success": 16.0,
+      "max_evals": 16
+    }
+  }
+}

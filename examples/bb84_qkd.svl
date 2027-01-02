@@ -1,0 +1,197 @@
+// BB84 quantum key distribution in SVL.
+//
+// Alice prepares a qubit in the Z or X basis with a random bit; Bob
+// measures in a random basis.  Matching bases are sifted, and the error
+// rate among sifted bits is the QBER.  The table runs five noise levels:
+// the noiseless link gives a perfect key, and the noisy link crosses the
+// standard 11% one-way BB84 security threshold as p grows.
+//
+// The link is logical and single-qubit: the state lives on qubit 0;
+// qubits 1 and 2 are idle.  The Pauli channel is the same noise model as
+// the teleportation example.
+//
+// Run:  python3 examples/run_example.py examples/bb84_qkd.svl
+// Test: python3 -m pytest tests/test_svl_bb84_qkd.py -q
+
+module bb84_qkd {
+  struct NoiseSeeds { thr1: int  pauli1: int  thr2: int  pauli2: int }
+
+  func xs31(s: int) type int {
+    let x: int = s & 2147483647
+    x = x ^ ((x << 13) & 2147483647)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 2147483647)
+    return x & 2147483647
+  }
+  func isqrt(n: int) type int {
+    let lo: int = 0
+    let hi: int = 46340
+    while lo < hi {
+      let mid: int = (lo + hi + 1) / 2
+      if mid * mid <= n then { lo = mid } else { hi = mid - 1 }
+    }
+    return lo
+  }
+  func hadamard(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let base: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & base) == 0 then {
+        let j: int = i | base
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = (23170 * (a + b)) / 32768
+        amps[j] = (23170 * (a - b)) / 32768
+      }
+      i += 1
+    }
+    return 0
+  }
+  func pauli_x(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let bt: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & bt) == 0 then {
+        let j: int = i | bt
+        let a: int = amps[i]
+        let b: int = amps[j]
+        amps[i] = b
+        amps[j] = a
+      }
+      i += 1
+    }
+    return 0
+  }
+  func pauli_z(amps: int, q: int) type int {
+    let bitpos: int = 2 - q
+    let bt: int = 1 << bitpos
+    let i: int = 0
+    while i < 8 {
+      if (i & bt) != 0 then {
+        let v: int = amps[i]
+        amps[i] = -v
+      }
+      i += 1
+    }
+    return 0
+  }
+  func measure(amps: int, q: int, seed: int) type int {
+    let bitpos: int = 2 - q
+    let base: int = 1 << bitpos
+    let p0: int = 0
+    let p1: int = 0
+    let i: int = 0
+    while i < 8 {
+      let prob: int = (amps[i] * amps[i]) / 32768
+      if (i & base) == 0 then { p0 += prob } else { p1 += prob }
+      i += 1
+    }
+    let r: int = xs31(seed) & 32767
+    let m: int = if r < p0 then 0 else 1
+    let i2: int = 0
+    while i2 < 8 {
+      if ((i2 >> bitpos) & 1) != m then { amps[i2] = 0 }
+      i2 += 1
+    }
+    let norm2: int = 0
+    let i3: int = 0
+    while i3 < 8 {
+      if ((i3 >> bitpos) & 1) == m then { norm2 += amps[i3] * amps[i3] }
+      i3 += 1
+    }
+    let root: int = isqrt(norm2)
+    let scale: int = 1073741824 / root
+    let i4: int = 0
+    while i4 < 8 {
+      if ((i4 >> bitpos) & 1) == m then { amps[i4] = (amps[i4] * scale) / 32768 }
+      i4 += 1
+    }
+    return m
+  }
+  func hash31(x: int) type int {
+    let z: int = (x + 506952121) & 2147483647
+    z = ((z ^ (z >> 16)) * 99338871) & 2147483647
+    z = ((z ^ (z >> 13)) * 1119006269) & 2147483647
+    z = z ^ (z >> 16)
+    return z & 2147483647
+  }
+  func noise_seeds(seed: int) type NoiseSeeds {
+    return NoiseSeeds{thr1: hash31(seed ^ 1), pauli1: hash31(seed ^ 2), thr2: hash31(seed ^ 3), pauli2: hash31(seed ^ 4)}
+  }
+  func noisy_pauli(amps: int, q: int, thr_seed: int, pauli_seed: int, p: int) type void {
+    let r: int = xs31(thr_seed) >> 16
+    if r * 1000 < 32768 * p then {
+      let which: int = (xs31(pauli_seed) >> 16) & 3
+      if which == 0 then {
+        pauli_x(amps, q)
+      } else {
+        if which == 1 then {
+          pauli_z(amps, q)
+        } else {
+          if which == 2 then {
+            pauli_x(amps, q)
+            pauli_z(amps, q)
+          } else { }
+        }
+      }
+    }
+  }
+
+  
+
+  func main() type int {
+    let p: int = 0
+    while p <= 400 {
+      let sifted: int = 0
+      let errors: int = 0
+      let key: int = 0
+      let r: int = 0
+      while r < 64 {
+        let a: int = hash31(1000 + r) & 1
+        let ab: int = (hash31(2000 + r) >> 16) & 1
+        let bb: int = (hash31(3000 + r) >> 16) & 1
+        let amps: int = zeros(8)
+        amps[0] = 32768
+        if a == 1 then { pauli_x(amps, 0) }
+        if ab == 1 then { hadamard(amps, 0) }
+        let ns: NoiseSeeds = noise_seeds(10000 + r)
+        noisy_pauli(amps, 0, ns.thr1, ns.pauli1, p)
+        if bb == 1 then { hadamard(amps, 0) }
+        let m: int = measure(amps, 0, r)
+        if ab == bb then {
+          sifted += 1
+          if m != a then { errors += 1 } else { }
+          key = ((key << 1) | m) & 2147483647
+        }
+        r += 1
+      }
+      print("p=")
+      print_int(p)
+      print("/1000 sifted=")
+      print_int(sifted)
+      print(" errors=")
+      print_int(errors)
+      let qber: int = 0
+      let rem: int = errors * 1000
+      while rem >= sifted {
+        qber += 1
+        rem -= sifted
+      }
+      print(" qber=")
+      print_int(qber)
+      print("/1000")
+      let ok: int = 0
+      if errors * 1000 < sifted * 110 then { ok = 1 } else { }
+      print(" threshold_ok=")
+      print_int(ok)
+      print("\n")
+      print("key=")
+      print_int(key)
+      print("\n")
+      p += 100
+    }
+    return 0
+  }
+}

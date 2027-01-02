@@ -1,0 +1,46 @@
+d->Q d=12345 return=0 match=True
+d->Q d=84725416084526465931747577440828168274047143166256556896014364578875712602637 return=0 match=True
+
+target d=13 bound=20 return=0 time=0.27s
+FOUND 13
+ATTEMPTS 13
+
+target d=1 bound=1 return=0 time=0.18s
+FOUND 1
+ATTEMPTS 1
+
+target d=16 bound=16 return=0 time=0.29s
+FOUND 16
+ATTEMPTS 16
+
+target d=20 bound=20 return=0 time=0.31s
+FOUND 20
+ATTEMPTS 20
+
+target d=17 bound=16 return=0 time=0.29s
+NOT FOUND
+ATTEMPTS 16
+
+target d=65535 bound=1 return=0 time=0.19s
+FOUND 65535
+ATTEMPTS 1
+
+target d=65536 bound=2 return=0 time=0.20s
+FOUND 65536
+ATTEMPTS 2
+
+target d=100 bound=16 return=0 time=0.31s
+NOT FOUND
+ATTEMPTS 16
+
+target d=100 bound=32 return=0 time=0.46s
+NOT FOUND
+ATTEMPTS 32
+
+target d=100 bound=64 return=0 time=0.71s
+NOT FOUND
+ATTEMPTS 64
+
+target d=84725416084526465931747577440828168274047143166256556896014364578875712602637 bound=32 return=0 time=0.48s
+NOT FOUND
+ATTEMPTS 32

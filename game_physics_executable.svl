@@ -176,15 +176,15 @@ func detect_collision(a: RigidBody, b: RigidBody) type Option<Contact> {
         let normal = vec2_normalized(delta)
         let penetration = min_dist - dist
         let point = vec2_add(a.position, vec2_mul_scalar(normal, a.radius))
-        return Contact {
+        return Some(Contact {
             body_a: 0,
             body_b: 1,
             point: point,
             normal: normal,
             penetration: penetration
-        }
+        })
     } else {
-        return None
+        return None()
     }
 }
 

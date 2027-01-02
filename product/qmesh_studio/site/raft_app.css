@@ -1,0 +1,551 @@
+/* QMinSky OS — Raft consensus lab
+   Reuses the OS/cluster design tokens; adds the node/log/topology view. */
+
+.raft-app {
+  --raft-cyan: #4dd0e1;
+  --raft-green: #63e6a2;
+  --raft-amber: #ffb86b;
+  --raft-red: #ff6b8a;
+}
+
+.raft-consensus {
+  height: 100%;
+  min-height: 0;
+  box-sizing: border-box;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: auto;
+}
+
+.raft-nodes {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(215px, 1fr));
+  gap: 8px;
+  flex: 0 0 auto;
+}
+
+.raft-node-card {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: linear-gradient(180deg, rgba(12, 27, 35, 0.92), rgba(7, 17, 23, 0.92));
+  padding: 9px 10px 8px;
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.025) inset;
+}
+
+.raft-node-card.is-me {
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.raft-node-card.is-leader {
+  border-color: rgba(77, 208, 225, 0.62);
+  background: linear-gradient(180deg, rgba(15, 43, 52, 0.96), rgba(7, 20, 26, 0.96));
+  box-shadow: 0 0 0 1px rgba(77, 208, 225, 0.12), 0 6px 24px rgba(77, 208, 225, 0.06);
+}
+
+.raft-node-card.is-candidate {
+  border-color: rgba(255, 184, 107, 0.52);
+  background: linear-gradient(180deg, rgba(42, 31, 19, 0.94), rgba(18, 15, 11, 0.94));
+}
+
+.raft-node-card.is-dead {
+  opacity: 0.55;
+  border-color: rgba(255, 107, 138, 0.34);
+  filter: saturate(0.4);
+}
+
+.raft-node-card.is-partitioned {
+  border-style: dashed;
+  border-color: rgba(255, 184, 107, 0.6);
+}
+
+.raft-node-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.raft-node-id {
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.raft-role {
+  flex: 0 0 auto;
+  height: 19px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  font-size: 9px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  font-family: var(--mono);
+}
+
+.raft-role.leader {
+  color: var(--cyan-2);
+  border-color: rgba(77, 208, 225, 0.45);
+  background: rgba(77, 208, 225, 0.1);
+}
+
+.raft-role.candidate {
+  color: var(--amber);
+  border-color: rgba(255, 184, 107, 0.4);
+  background: rgba(255, 184, 107, 0.09);
+}
+
+.raft-role.follower {
+  color: var(--green);
+  border-color: rgba(99, 230, 162, 0.32);
+  background: rgba(99, 230, 162, 0.07);
+}
+
+.raft-role.dead {
+  color: var(--red);
+  border-color: rgba(255, 107, 138, 0.4);
+  background: rgba(255, 107, 138, 0.08);
+}
+
+.raft-node-meta {
+  margin-top: 6px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.raft-node-bar {
+  height: 5px;
+  margin: 7px 0 6px;
+  border-radius: 999px;
+  background: #07131a;
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.raft-node-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--cyan), var(--violet));
+  transition: width 0.2s ease;
+}
+
+.raft-node-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--dim);
+  font-size: 9.5px;
+  font-family: var(--mono);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.raft-lower {
+  flex: 1 1 auto;
+  min-height: 260px;
+  display: grid;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.raft-panel {
+  min-height: 0;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(8, 19, 26, 0.55);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.raft-topo {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 178px;
+  gap: 10px;
+}
+
+.raft-topo-svg {
+  width: 100%;
+  height: auto;
+  max-height: 320px;
+  min-height: 220px;
+  overflow: visible;
+}
+
+.raft-edge {
+  fill: none;
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.raft-edge.live {
+  stroke: rgba(77, 208, 225, 0.62);
+}
+
+.raft-edge.stale {
+  stroke: rgba(120, 110, 120, 0.4);
+  stroke-dasharray: 3 4;
+}
+
+.raft-edge.partition {
+  stroke: rgba(255, 184, 107, 0.8);
+  stroke-dasharray: 7 5;
+}
+
+.raft-node-label {
+  fill: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.raft-node-sub {
+  fill: var(--muted);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.raft-peer-list {
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-right: 2px;
+}
+
+.raft-peer {
+  display: grid;
+  grid-template-columns: 8px minmax(0, 1fr) auto;
+  grid-template-rows: auto auto;
+  column-gap: 6px;
+  align-items: center;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(7, 17, 23, 0.55);
+  padding: 5px 6px;
+  font-size: 10px;
+}
+
+.raft-peer.is-dead {
+  opacity: 0.55;
+}
+
+.raft-dot {
+  grid-row: 1 / 3;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 8px rgba(99, 230, 162, 0.4);
+}
+
+.raft-dot.leader {
+  background: var(--cyan);
+  box-shadow: 0 0 8px rgba(77, 208, 225, 0.45);
+}
+
+.raft-dot.candidate {
+  background: var(--amber);
+  box-shadow: 0 0 8px rgba(255, 184, 107, 0.4);
+}
+
+.raft-peer-id {
+  font-family: var(--mono);
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.raft-peer-state {
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.raft-peer-meta {
+  grid-column: 2 / 4;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.raft-legend {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  color: var(--dim);
+  font-size: 9.5px;
+}
+
+.raft-legend span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.raft-line {
+  display: inline-block;
+  width: 18px;
+  height: 0;
+  border-top: 2px solid var(--cyan);
+}
+
+.raft-line.stale {
+  border-top-style: dashed;
+  border-top-color: #786e78;
+}
+
+.raft-line.partition {
+  border-top-style: dashed;
+  border-top-color: var(--amber);
+}
+
+.raft-log-table {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  margin: 0 -2px;
+}
+
+.raft-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 10.5px;
+}
+
+.raft-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: #08131a;
+  color: var(--dim);
+  text-align: left;
+  font-weight: 500;
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  padding: 5px 6px;
+  border-bottom: 1px solid var(--line);
+}
+
+.raft-table td {
+  padding: 5px 6px;
+  border-bottom: 1px solid rgba(120, 160, 175, 0.08);
+  vertical-align: top;
+}
+
+.raft-table tr.is-committed td {
+  background: rgba(99, 230, 162, 0.025);
+}
+
+.raft-table tr.is-uncommitted td {
+  background: rgba(255, 184, 107, 0.018);
+}
+
+.raft-table .raft-cmd {
+  font-family: var(--mono);
+  color: var(--text);
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.raft-table .raft-reps {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  white-space: nowrap;
+}
+
+.raft-state {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.raft-state.ok {
+  color: var(--green);
+  border-color: rgba(99, 230, 162, 0.34);
+}
+
+.raft-state.warn {
+  color: var(--amber);
+  border-color: rgba(255, 184, 107, 0.34);
+}
+
+.raft-kv-head {
+  flex: 0 0 auto;
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  align-items: center;
+  margin: 9px 0 5px;
+  color: var(--dim);
+  font-size: 9.5px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.raft-kv {
+  flex: 0 0 auto;
+  min-height: 0;
+}
+
+.raft-kv-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.raft-kv-col {
+  min-width: 0;
+  border: 1px solid rgba(120, 160, 175, 0.12);
+  border-radius: 8px;
+  background: rgba(5, 13, 19, 0.55);
+  padding: 7px 8px;
+}
+
+.raft-mini-k {
+  color: var(--dim);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 4px;
+}
+
+.raft-kv-list div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  padding: 1px 0;
+}
+
+.raft-kv-list span {
+  color: var(--muted);
+}
+
+.raft-kv-list b {
+  color: var(--text);
+  font-weight: 500;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.raft-progress-text {
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.raft-raw-log {
+  margin-top: 6px;
+  max-height: 70px;
+  overflow: auto;
+  color: var(--dim);
+  font-family: var(--mono);
+  font-size: 9.5px;
+  white-space: pre-wrap;
+}
+
+.raft-empty {
+  color: var(--dim);
+  font-size: 11px;
+  line-height: 1.5;
+  padding: 12px 2px;
+}
+
+.raft-client-bar {
+  flex: 0 0 auto;
+  border-top: 1px solid var(--line);
+  background: rgba(7, 16, 22, 0.9);
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.raft-client-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.raft-client-k {
+  color: var(--dim);
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-family: var(--mono);
+}
+
+.raft-client-form .input {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.raft-client-status {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+  min-height: 15px;
+}
+
+.raft-client-status.ok { color: var(--green); }
+.raft-client-status.warn { color: var(--amber); }
+.raft-client-status.bad { color: var(--red); }
+.raft-client-status.idle { color: var(--dim); }
+
+.raft-app .cluster-actions .btn {
+  height: 27px;
+  padding: 0 8px;
+  font-size: 10px;
+}
+
+.raft-app .cluster-actions .btn.warn {
+  color: var(--amber);
+  border-color: rgba(255, 184, 107, 0.34);
+}
+
+.raft-app .cluster-actions .btn.danger {
+  color: var(--red);
+  border-color: rgba(255, 107, 138, 0.34);
+}
+
+.raft-app .cluster-actions .btn:disabled {
+  opacity: 0.4;
+}
+
+@media (max-width: 920px) {
+  .raft-lower { grid-template-columns: 1fr; }
+  .raft-topo { grid-template-columns: 1fr; }
+  .raft-topo-svg { max-height: 260px; }
+  .raft-nodes { grid-template-columns: 1fr; }
+  .raft-kv-grid { grid-template-columns: 1fr; }
+}

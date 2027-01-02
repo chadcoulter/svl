@@ -1,0 +1,2815 @@
+// Deferred-log small-number primitives in SVL.
+//
+// A magnitude is stored as a signed base-10 logarithm in fixed point:
+//     Log{neg, mag}   value = (-1)^neg * (mag / 2^224)
+// where mag is an unsigned 256-bit little-endian 16-bit-limb array.  The
+// integer part of log10 occupies the top 32 bits; the low 224 bits are
+// fractional (about 67 decimal digits).  1e-500 is just log10 = -500, exactly
+// as in AAN's tiny_math; no float64 is involved.
+//
+// this module is the SVL port of the AAN Tiny core (tiny_math.py).  It covers
+// construction, multiply/divide/power by integer, invert, compare, add and
+// subtract.  Sum/difference of two magnitudes uses log1p/log1m on the integer
+// log gap; the correction table lives in tiny_svl_corr.svl.
+
+module tiny_svl_lib {
+  func copy16(a: int, out: int) type void {
+    let i: int = 0
+    while i < 16 {
+      out[i] = a[i]
+      i += 1
+    }
+  }
+
+  func is_zero16(a: int) type int {
+    let i: int = 0
+    while i < 16 {
+      if a[i] == 0 then { } else { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  func cmp16(a: int, b: int) type int {
+    let i: int = 15
+    while i >= 0 {
+      if a[i] > b[i] then { return 1 } else { }
+      if a[i] < b[i] then { return -1 } else { }
+      i -= 1
+    }
+    return 0
+  }
+
+  func add16(a: int, b: int, out: int) type void {
+    let carry: int = 0
+    let i: int = 0
+    while i < 16 {
+      let s: int = a[i] + b[i] + carry
+      out[i] = s & 65535
+      carry = s >> 16
+      i += 1
+    }
+  }
+
+  func sub16(a: int, b: int, out: int) type void {
+    let borrow: int = 0
+    let i: int = 0
+    while i < 16 {
+      let t: int = a[i] - b[i] - borrow
+      if t < 0 then {
+        out[i] = t + 65536
+        borrow = 1
+      } else {
+        out[i] = t
+        borrow = 0
+      }
+      i += 1
+    }
+  }
+
+  func shl1(a: int, out: int) type void {
+    let carry: int = 0
+    let i: int = 0
+    while i < 16 {
+      let v: int = (a[i] << 1) | carry
+      out[i] = v & 65535
+      carry = v >> 16
+      i += 1
+    }
+  }
+
+  func shr1(a: int, out: int) type void {
+    let carry: int = 0
+    let i: int = 15
+    while i >= 0 {
+      let v: int = (a[i] >> 1) | (carry << 15)
+      out[i] = v
+      carry = a[i] & 1
+      i -= 1
+    }
+  }
+
+  func shl_const(a: int, k: int, out: int) type void {
+    // Shift a into out without mutating a: the caller may still need the input
+    // (log_to_k did this in place and silently corrupted its argument).
+    let src: int = zeros(16)
+    copy16(a, src)
+    let i: int = 0
+    while i < k {
+      shl1(src, out)
+      copy16(out, src)
+      i += 1
+    }
+  }
+
+  func shr_const(a: int, k: int, out: int) type void {
+    let src: int = zeros(16)
+    copy16(a, src)
+    let i: int = 0
+    while i < k {
+      shr1(src, out)
+      copy16(out, src)
+      i += 1
+    }
+  }
+
+  func set_i32(n: int) type int {
+    let out: int = zeros(16)
+    out[0] = n
+    return out
+  }
+
+  struct Log { neg: int, mag: int }
+
+  func log_zero() type Log {
+    let z: int = zeros(16)
+    return Log{neg: 0, mag: z}
+  }
+
+  // mag is an unscaled 256-bit integer; the caller must have set all 16 limbs.
+  func log_from_parts(neg: int, mag: int) type Log {
+    let scaled: int = zeros(16)
+    shl_const(mag, 224, scaled)
+    return Log{neg: neg, mag: scaled}
+  }
+
+  // Fixed-point value already scaled by 2^224 (e.g. a generated log10 constant).
+  func log_from_fixed(neg: int, fixed: int) type Log {
+    return Log{neg: neg, mag: fixed}
+  }
+
+  func log_is_zero(a: Log) type int {
+    // Zero has no sign: a mag of 0 is zero even if a stale neg bit is set.
+    return is_zero16(a.mag)
+  }
+
+  func log_cmp_mag(a: int, b: int) type int {
+    return cmp16(a, b)
+  }
+
+  func log_cmp(a: Log, b: Log) type int {
+    if a.neg == b.neg then {
+      let c: int = cmp16(a.mag, b.mag)
+      if a.neg == 1 then { return -c } else { return c }
+    } else {
+      if a.neg == 1 then { return -1 } else { return 1 }
+    }
+  }
+
+  func log_neg(a: Log) type Log {
+    if log_is_zero(a) == 1 then { return log_zero() } else { }
+    return Log{neg: 1 - a.neg, mag: a.mag}
+  }
+
+  func log_add(a: Log, b: Log) type Log {
+    if log_is_zero(a) == 1 then {
+      if log_is_zero(b) == 1 then { return log_zero() } else { return b }
+    } else { }
+    if log_is_zero(b) == 1 then { return a } else { }
+    if a.neg == b.neg then {
+      let s: int = zeros(16)
+      add16(a.mag, b.mag, s)
+      return Log{neg: a.neg, mag: s}
+    } else {
+      let c: int = cmp16(a.mag, b.mag)
+      if c == 0 then { return log_zero() } else { }
+      if c > 0 then {
+        let d: int = zeros(16)
+        sub16(a.mag, b.mag, d)
+        return Log{neg: a.neg, mag: d}
+      } else {
+        let d: int = zeros(16)
+        sub16(b.mag, a.mag, d)
+        return Log{neg: b.neg, mag: d}
+      }
+    }
+  }
+
+  func log_sub(a: Log, b: Log) type Log {
+    return log_add(a, log_neg(b))
+  }
+
+  // 256-bit multiply by a small nonnegative integer k (double-and-add).
+  // k is passed as a full 256-bit scalar; only its low bits are used.
+  func mul_mag_i(a: int, k: int, out: int) type void {
+    let result: int = zeros(16)
+    let base: int = zeros(16)
+    let kk: int = zeros(16)
+    copy16(a, base)
+    copy16(k, kk)
+    let i: int = 0
+    while i < 256 {
+      let bit: int = kk[0] & 1
+      if bit == 1 then {
+        let t: int = zeros(16)
+        add16(result, base, t)
+        copy16(t, result)
+      }
+      let nb: int = zeros(16)
+      shl1(base, nb)
+      copy16(nb, base)
+      let nk: int = zeros(16)
+      shr1(kk, nk)
+      copy16(nk, kk)
+      i += 1
+    }
+    copy16(result, out)
+  }
+
+  // a^k for nonnegative integer k (k is a 256-bit scalar).  Negative powers
+  // are invert(log_pow_i(a, -k)) at the call site.
+  // NOTE: k is a 256-bit int. Construct it with zeros(16) and limb
+  // assignments; a bare int literal may not be zeroed by this toolchain when
+  // passed as an argument.
+  func log_pow_i(a: Log, k: int) type Log {
+    if log_is_zero(a) == 1 then {
+      let z: int = zeros(16)
+      if is_zero16(k) == 0 then { return Log{neg: 0, mag: z} } else { }
+      // 0^0 is the multiplicative identity; the AAN convention is 1.
+      let one: int = zeros(16)
+      one[0] = 1
+      let one_scaled: int = zeros(16)
+      shl_const(one, 224, one_scaled)
+      return Log{neg: 0, mag: one_scaled}
+    } else { }
+    let p: int = zeros(16)
+    mul_mag_i(a.mag, k, p)
+    return Log{neg: a.neg, mag: p}
+  }
+
+  func log_invert(a: Log) type Log {
+    assert log_is_zero(a) == 0
+    return log_neg(a)
+  }
+
+  func is_low224_zero(a: int) type int {
+    let i: int = 0
+    while i < 14 {
+      if a[i] == 0 then { } else { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  func is_integer_log(a: Log) type int {
+    return is_low224_zero(a.mag)
+  }
+
+  // Integer log10 gap between two integer logs with a > b: k = a - b.
+  // The mags hold |a| and |b|, so the signs decide whether they add or
+  // subtract.  Requires log_cmp(a, b) > 0 and integer logs (no fraction).
+  func log_gap_k(a: Log, b: Log) type int {
+    let d: int = zeros(16)
+    if a.neg == 1 then {
+      if b.neg == 1 then {
+        sub16(b.mag, a.mag, d)
+      } else {
+        add16(a.mag, b.mag, d)
+      }
+    } else {
+      if b.neg == 1 then {
+        add16(a.mag, b.mag, d)
+      } else {
+        sub16(a.mag, b.mag, d)
+      }
+    }
+    assert is_low224_zero(d) == 1
+    let out: int = zeros(16)
+    shr_const(d, 224, out)
+    return out[0]
+  }
+
+  // Integer part of a log (kept for callers that need it; shr_const no
+  // longer mutates its input).
+  func log_to_k(a: Log) type int {
+    let out: int = zeros(16)
+    shr_const(a.mag, 224, out)
+    return out[0]
+  }
+
+  // tiny_sum_ge(a, b) assumes log_cmp(a, b) >= 0, i.e. 10^a >= 10^b.
+  // Both operands are positive real values, so the correction
+  // log10(1 + 10^-k) is positive and comes from pos_corr_fixed.
+  func tiny_sum_ge(a: Log, b: Log) type Log {
+    let k: int = log_gap_k(a, b)
+    let c: int = zeros(16)
+    pos_corr_fixed(k, c)
+    // log_add routes the correction by sign: a positive log increases its
+    // magnitude, a negative log moves toward zero.
+    let corr: Log = log_from_fixed(0, c)
+    return log_add(a, corr)
+  }
+
+  func tiny_sum(a: Log, b: Log) type Log {
+    if log_cmp(a, b) >= 0 then {
+      return tiny_sum_ge(a, b)
+    } else {
+      return tiny_sum_ge(b, a)
+    }
+  }
+
+  // tiny_difference_gt(a, b) assumes log_cmp(a, b) > 0.  The correction
+  // log10(1 - 10^-k) is negative, so neg_corr_fixed supplies its magnitude
+  // and it is subtracted from a.mag.
+  func tiny_difference_gt(a: Log, b: Log) type Log {
+    let k: int = log_gap_k(a, b)
+    let c: int = zeros(16)
+    neg_corr_fixed(k, c)
+    // Negative correction: for a negative log this grows the magnitude.
+    let corr: Log = log_from_fixed(1, c)
+    return log_add(a, corr)
+  }
+
+  func tiny_difference(a: Log, b: Log) type Log {
+    assert log_cmp(a, b) > 0
+    return tiny_difference_gt(a, b)
+  }
+
+  func pos_corr_fixed(k: int, out: int) type void {
+    out[0] = 0
+    out[1] = 0
+    out[2] = 0
+    out[3] = 0
+    out[4] = 0
+    out[5] = 0
+    out[6] = 0
+    out[7] = 0
+    out[8] = 0
+    out[9] = 0
+    out[10] = 0
+    out[11] = 0
+    out[12] = 0
+    out[13] = 0
+    out[14] = 0
+    out[15] = 0
+    if k == 0 then {
+      out[0] = 14227
+      out[1] = 50479
+      out[2] = 63908
+      out[3] = 41448
+      out[4] = 39010
+      out[5] = 4950
+      out[6] = 18620
+      out[7] = 1470
+      out[8] = 44246
+      out[9] = 18372
+      out[10] = 64460
+      out[11] = 32231
+      out[12] = 19778
+      out[13] = 19728
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 1 then {
+      out[0] = 29678
+      out[1] = 36171
+      out[2] = 56786
+      out[3] = 8061
+      out[4] = 7179
+      out[5] = 53640
+      out[6] = 29391
+      out[7] = 4223
+      out[8] = 20420
+      out[9] = 19892
+      out[10] = 59612
+      out[11] = 3158
+      out[12] = 46597
+      out[13] = 2712
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 2 then {
+      out[0] = 60606
+      out[1] = 47841
+      out[2] = 26322
+      out[3] = 58052
+      out[4] = 53247
+      out[5] = 10684
+      out[6] = 7183
+      out[7] = 10669
+      out[8] = 46606
+      out[9] = 2562
+      out[10] = 23463
+      out[11] = 4603
+      out[12] = 13471
+      out[13] = 283
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 3 then {
+      out[0] = 19645
+      out[1] = 60490
+      out[2] = 23942
+      out[3] = 35584
+      out[4] = 47886
+      out[5] = 42358
+      out[6] = 26263
+      out[7] = 20322
+      out[8] = 42589
+      out[9] = 14074
+      out[10] = 54699
+      out[11] = 37853
+      out[12] = 29340
+      out[13] = 28
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 4 then {
+      out[0] = 25780
+      out[1] = 48213
+      out[2] = 4938
+      out[3] = 33977
+      out[4] = 6183
+      out[5] = 19746
+      out[6] = 49187
+      out[7] = 55581
+      out[8] = 34638
+      out[9] = 4033
+      out[10] = 34547
+      out[11] = 48095
+      out[12] = 55446
+      out[13] = 2
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 5 then {
+      out[0] = 62175
+      out[1] = 27738
+      out[2] = 41304
+      out[3] = 17539
+      out[4] = 20879
+      out[5] = 11125
+      out[6] = 49449
+      out[7] = 64342
+      out[8] = 61598
+      out[9] = 7381
+      out[10] = 44704
+      out[11] = 46707
+      out[12] = 18652
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 6 then {
+      out[0] = 5082
+      out[1] = 884
+      out[2] = 13141
+      out[3] = 17779
+      out[4] = 36618
+      out[5] = 54868
+      out[6] = 19159
+      out[7] = 30740
+      out[8] = 52726
+      out[9] = 43322
+      out[10] = 3788
+      out[11] = 18328
+      out[12] = 1865
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 7 then {
+      out[0] = 46990
+      out[1] = 6188
+      out[2] = 9557
+      out[3] = 12838
+      out[4] = 38137
+      out[5] = 899
+      out[6] = 59600
+      out[7] = 49213
+      out[8] = 59947
+      out[9] = 50065
+      out[10] = 20100
+      out[11] = 34606
+      out[12] = 186
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 8 then {
+      out[0] = 50889
+      out[1] = 12797
+      out[2] = 53586
+      out[3] = 42772
+      out[4] = 31189
+      out[5] = 37103
+      out[6] = 6889
+      out[7] = 63347
+      out[8] = 5605
+      out[9] = 24232
+      out[10] = 18722
+      out[11] = 42782
+      out[12] = 18
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 9 then {
+      out[0] = 46258
+      out[1] = 38973
+      out[2] = 2483
+      out[3] = 50098
+      out[4] = 13494
+      out[5] = 54388
+      out[6] = 25293
+      out[7] = 18140
+      out[8] = 35876
+      out[9] = 18868
+      out[10] = 1908
+      out[11] = 56707
+      out[12] = 1
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 10 then {
+      out[0] = 59175
+      out[1] = 38322
+      out[2] = 18444
+      out[3] = 42560
+      out[4] = 52258
+      out[5] = 54611
+      out[6] = 28204
+      out[7] = 32752
+      out[8] = 52185
+      out[9] = 64834
+      out[10] = 19851
+      out[11] = 12224
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 11 then {
+      out[0] = 17844
+      out[1] = 40050
+      out[2] = 5222
+      out[3] = 47091
+      out[4] = 18882
+      out[5] = 47932
+      out[6] = 39174
+      out[7] = 10152
+      out[8] = 48696
+      out[9] = 39487
+      out[10] = 28199
+      out[11] = 1222
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 12 then {
+      out[0] = 30581
+      out[1] = 49857
+      out[2] = 9549
+      out[3] = 26583
+      out[4] = 58324
+      out[5] = 44408
+      out[6] = 57609
+      out[7] = 494
+      out[8] = 48296
+      out[9] = 10504
+      out[10] = 15927
+      out[11] = 122
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 13 then {
+      out[0] = 27480
+      out[1] = 18950
+      out[2] = 19607
+      out[3] = 45745
+      out[4] = 1864
+      out[5] = 16075
+      out[6] = 14468
+      out[7] = 50900
+      out[8] = 58806
+      out[9] = 60032
+      out[10] = 14699
+      out[11] = 12
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 14 then {
+      out[0] = 49890
+      out[1] = 35254
+      out[2] = 58223
+      out[3] = 6466
+      out[4] = 39593
+      out[5] = 29700
+      out[6] = 4286
+      out[7] = 63008
+      out[8] = 58324
+      out[9] = 12556
+      out[10] = 14577
+      out[11] = 1
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 15 then {
+      out[0] = 44519
+      out[1] = 20915
+      out[2] = 13298
+      out[3] = 58116
+      out[4] = 15459
+      out[5] = 22128
+      out[6] = 2816
+      out[7] = 3341
+      out[8] = 32047
+      out[9] = 20916
+      out[10] = 8011
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 16 then {
+      out[0] = 23054
+      out[1] = 27917
+      out[2] = 17440
+      out[3] = 28502
+      out[4] = 50870
+      out[5] = 37662
+      out[6] = 64137
+      out[7] = 59417
+      out[8] = 16311
+      out[9] = 8645
+      out[10] = 801
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 17 then {
+      out[0] = 5681
+      out[1] = 52009
+      out[2] = 39178
+      out[3] = 16545
+      out[4] = 52504
+      out[5] = 26009
+      out[6] = 826
+      out[7] = 51818
+      out[8] = 8184
+      out[9] = 7418
+      out[10] = 80
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 18 then {
+      out[0] = 6076
+      out[1] = 26787
+      out[2] = 35379
+      out[3] = 41256
+      out[4] = 13064
+      out[5] = 43390
+      out[6] = 747
+      out[7] = 18289
+      out[8] = 53247
+      out[9] = 741
+      out[10] = 8
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 19 then {
+      out[0] = 5673
+      out[1] = 59443
+      out[2] = 25043
+      out[3] = 327
+      out[4] = 19407
+      out[5] = 27291
+      out[6] = 32849
+      out[7] = 8382
+      out[8] = 64307
+      out[9] = 52502
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 20 then {
+      out[0] = 7698
+      out[1] = 30672
+      out[2] = 1278
+      out[3] = 44166
+      out[4] = 27549
+      out[5] = 39855
+      out[6] = 42606
+      out[7] = 59820
+      out[8] = 19537
+      out[9] = 5250
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 21 then {
+      out[0] = 56582
+      out[1] = 17588
+      out[2] = 443
+      out[3] = 13181
+      out[4] = 60617
+      out[5] = 56457
+      out[6] = 17367
+      out[7] = 51857
+      out[8] = 1953
+      out[9] = 525
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 22 then {
+      out[0] = 43248
+      out[1] = 51973
+      out[2] = 38844
+      out[3] = 40268
+      out[4] = 28070
+      out[5] = 51521
+      out[6] = 34504
+      out[7] = 24846
+      out[8] = 32963
+      out[9] = 52
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 23 then {
+      out[0] = 31050
+      out[1] = 37484
+      out[2] = 49033
+      out[3] = 18768
+      out[4] = 9646
+      out[5] = 5152
+      out[6] = 42772
+      out[7] = 35252
+      out[8] = 16403
+      out[9] = 5
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 24 then {
+      out[0] = 38696
+      out[1] = 17309
+      out[2] = 2471
+      out[3] = 57992
+      out[4] = 27181
+      out[5] = 13622
+      out[6] = 4277
+      out[7] = 23186
+      out[8] = 34408
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 25 then {
+      out[0] = 49445
+      out[1] = 52263
+      out[2] = 31155
+      out[3] = 1117
+      out[4] = 55147
+      out[5] = 7915
+      out[6] = 26642
+      out[7] = 54747
+      out[8] = 3440
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 26 then {
+      out[0] = 12544
+      out[1] = 11171
+      out[2] = 4342
+      out[3] = 6684
+      out[4] = 64497
+      out[5] = 27005
+      out[6] = 48539
+      out[7] = 5474
+      out[8] = 344
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 27 then {
+      out[0] = 62869
+      out[1] = 33747
+      out[2] = 65130
+      out[3] = 59650
+      out[4] = 52324
+      out[5] = 48575
+      out[6] = 57282
+      out[7] = 26761
+      out[8] = 34
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 28 then {
+      out[0] = 54023
+      out[1] = 21395
+      out[2] = 45957
+      out[3] = 45286
+      out[4] = 51107
+      out[5] = 17964
+      out[6] = 38496
+      out[7] = 28890
+      out[8] = 3
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 29 then {
+      out[0] = 43039
+      out[1] = 36660
+      out[2] = 43918
+      out[3] = 37296
+      out[4] = 57539
+      out[5] = 28010
+      out[6] = 56278
+      out[7] = 22549
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 30 then {
+      out[0] = 1862
+      out[1] = 4470
+      out[2] = 17499
+      out[3] = 10283
+      out[4] = 18861
+      out[5] = 15908
+      out[6] = 64610
+      out[7] = 2254
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 31 then {
+      out[0] = 2783
+      out[1] = 33223
+      out[2] = 8303
+      out[3] = 20689
+      out[4] = 14993
+      out[5] = 27805
+      out[6] = 32675
+      out[7] = 225
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 32 then {
+      out[0] = 25208
+      out[1] = 36090
+      out[2] = 46705
+      out[3] = 21729
+      out[4] = 34267
+      out[5] = 35548
+      out[6] = 36035
+      out[7] = 22
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 33 then {
+      out[0] = 41895
+      out[1] = 10162
+      out[2] = 11224
+      out[3] = 48048
+      out[4] = 3426
+      out[5] = 49430
+      out[6] = 16710
+      out[7] = 2
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 34 then {
+      out[0] = 17297
+      out[1] = 1016
+      out[2] = 40444
+      out[3] = 57233
+      out[4] = 13449
+      out[5] = 18050
+      out[6] = 14778
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 35 then {
+      out[0] = 1730
+      out[1] = 26316
+      out[2] = 36812
+      out[3] = 51598
+      out[4] = 53773
+      out[5] = 54233
+      out[6] = 1477
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 36 then {
+      out[0] = 26387
+      out[1] = 55060
+      out[2] = 43002
+      out[3] = 24820
+      out[4] = 38145
+      out[5] = 51298
+      out[6] = 147
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 37 then {
+      out[0] = 15746
+      out[1] = 18613
+      out[2] = 4300
+      out[3] = 35250
+      out[4] = 3814
+      out[5] = 51005
+      out[6] = 14
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 38 then {
+      out[0] = 8128
+      out[1] = 54290
+      out[2] = 52858
+      out[3] = 55953
+      out[4] = 59363
+      out[5] = 31314
+      out[6] = 1
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 39 then {
+      out[0] = 27027
+      out[1] = 31643
+      out[2] = 11839
+      out[3] = 25256
+      out[4] = 5936
+      out[5] = 9685
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 40 then {
+      out[0] = 61685
+      out[1] = 9717
+      out[2] = 14291
+      out[3] = 41847
+      out[4] = 33361
+      out[5] = 968
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 41 then {
+      out[0] = 65151
+      out[1] = 46846
+      out[2] = 7982
+      out[3] = 63167
+      out[4] = 55764
+      out[5] = 96
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 42 then {
+      out[0] = 6515
+      out[1] = 30899
+      out[2] = 46673
+      out[3] = 6316
+      out[4] = 44898
+      out[5] = 9
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 43 then {
+      out[0] = 33420
+      out[1] = 9643
+      out[2] = 57096
+      out[3] = 13738
+      out[4] = 63472
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 44 then {
+      out[0] = 62324
+      out[1] = 40285
+      out[2] = 5709
+      out[3] = 14481
+      out[4] = 6347
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 45 then {
+      out[0] = 52108
+      out[1] = 49903
+      out[2] = 20231
+      out[3] = 47323
+      out[4] = 634
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 46 then {
+      out[0] = 11764
+      out[1] = 24651
+      out[2] = 47898
+      out[3] = 30946
+      out[4] = 63
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 47 then {
+      out[0] = 20837
+      out[1] = 15572
+      out[2] = 31004
+      out[3] = 22755
+      out[4] = 6
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 48 then {
+      out[0] = 15191
+      out[1] = 1557
+      out[2] = 9654
+      out[3] = 41597
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 49 then {
+      out[0] = 21180
+      out[1] = 39477
+      out[2] = 46840
+      out[3] = 4159
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 50 then {
+      out[0] = 8672
+      out[1] = 30162
+      out[2] = 63666
+      out[3] = 415
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 51 then {
+      out[0] = 53296
+      out[1] = 42337
+      out[2] = 39134
+      out[3] = 41
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 52 then {
+      out[0] = 51205
+      out[1] = 4233
+      out[2] = 10467
+      out[3] = 4
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 53 then {
+      out[0] = 64103
+      out[1] = 6976
+      out[2] = 27261
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 54 then {
+      out[0] = 19517
+      out[1] = 7251
+      out[2] = 2726
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 55 then {
+      out[0] = 47827
+      out[1] = 40046
+      out[2] = 272
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 56 then {
+      out[0] = 57211
+      out[1] = 17111
+      out[2] = 27
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 57 then {
+      out[0] = 25382
+      out[1] = 47586
+      out[2] = 2
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 58 then {
+      out[0] = 54967
+      out[1] = 17865
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 59 then {
+      out[0] = 38265
+      out[1] = 1786
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 60 then {
+      out[0] = 43148
+      out[1] = 178
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 61 then {
+      out[0] = 56744
+      out[1] = 17
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 62 then {
+      out[0] = 51550
+      out[1] = 1
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 63 then {
+      out[0] = 11709
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 64 then {
+      out[0] = 1171
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 65 then {
+      out[0] = 117
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 66 then {
+      out[0] = 12
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 67 then {
+      out[0] = 1
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+  }
+
+
+  func neg_corr_fixed(k: int, out: int) type void {
+    out[0] = 0
+    out[1] = 0
+    out[2] = 0
+    out[3] = 0
+    out[4] = 0
+    out[5] = 0
+    out[6] = 0
+    out[7] = 0
+    out[8] = 0
+    out[9] = 0
+    out[10] = 0
+    out[11] = 0
+    out[12] = 0
+    out[13] = 0
+    out[14] = 0
+    out[15] = 0
+    if k == 1 then {
+      out[0] = 19778
+      out[1] = 12424
+      out[2] = 9172
+      out[3] = 62024
+      out[4] = 51865
+      out[5] = 63313
+      out[6] = 61752
+      out[7] = 62189
+      out[8] = 58046
+      out[9] = 59365
+      out[10] = 6073
+      out[11] = 33104
+      out[12] = 49997
+      out[13] = 2998
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 2 then {
+      out[0] = 55636
+      out[1] = 41788
+      out[2] = 17921
+      out[3] = 53962
+      out[4] = 44686
+      out[5] = 9673
+      out[6] = 32361
+      out[7] = 57966
+      out[8] = 37626
+      out[9] = 39473
+      out[10] = 11997
+      out[11] = 29945
+      out[12] = 3400
+      out[13] = 286
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 3 then {
+      out[0] = 43659
+      out[1] = 64562
+      out[2] = 58758
+      out[3] = 48463
+      out[4] = 38939
+      out[5] = 24186
+      out[6] = 41774
+      out[7] = 9207
+      out[8] = 46948
+      out[9] = 2366
+      out[10] = 8879
+      out[11] = 56304
+      out[12] = 31205
+      out[13] = 28
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 4 then {
+      out[0] = 60566
+      out[1] = 59482
+      out[2] = 57134
+      out[3] = 61445
+      out[4] = 56974
+      out[5] = 64524
+      out[6] = 25177
+      out[7] = 47297
+      out[8] = 56556
+      out[9] = 36910
+      out[10] = 54070
+      out[11] = 25341
+      out[12] = 55465
+      out[13] = 2
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 5 then {
+      out[0] = 59661
+      out[1] = 40915
+      out[2] = 9782
+      out[3] = 15041
+      out[4] = 2977
+      out[5] = 41025
+      out[6] = 54724
+      out[7] = 25843
+      out[8] = 2250
+      out[9] = 11931
+      out[10] = 64556
+      out[11] = 58931
+      out[12] = 18652
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 6 then {
+      out[0] = 24014
+      out[1] = 4072
+      out[2] = 34816
+      out[3] = 12879
+      out[4] = 56589
+      out[5] = 47363
+      out[6] = 15510
+      out[7] = 54421
+      out[8] = 4358
+      out[9] = 53828
+      out[10] = 19715
+      out[11] = 18450
+      out[12] = 1865
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 7 then {
+      out[0] = 11507
+      out[1] = 14415
+      out[2] = 48229
+      out[3] = 64591
+      out[4] = 63301
+      out[5] = 48564
+      out[6] = 36846
+      out[7] = 10040
+      out[8] = 52740
+      out[9] = 62622
+      out[10] = 34677
+      out[11] = 34607
+      out[12] = 186
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 8 then {
+      out[0] = 34786
+      out[1] = 11269
+      out[2] = 52196
+      out[3] = 27468
+      out[4] = 50791
+      out[5] = 44778
+      out[6] = 41526
+      out[7] = 57251
+      out[8] = 21917
+      out[9] = 32877
+      out[10] = 19523
+      out[11] = 42782
+      out[12] = 18
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 9 then {
+      out[0] = 13185
+      out[1] = 55285
+      out[2] = 15329
+      out[3] = 50639
+      out[4] = 64704
+      out[5] = 18004
+      out[6] = 26189
+      out[7] = 36429
+      out[8] = 23587
+      out[9] = 19610
+      out[10] = 1916
+      out[11] = 56707
+      out[12] = 1
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 10 then {
+      out[0] = 63022
+      out[1] = 13176
+      out[2] = 34014
+      out[3] = 63037
+      out[4] = 47633
+      out[5] = 29899
+      out[6] = 5275
+      out[7] = 27037
+      out[8] = 6187
+      out[9] = 4549
+      out[10] = 19852
+      out[11] = 12224
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 11 then {
+      out[0] = 57881
+      out[1] = 1237
+      out[2] = 49777
+      out[3] = 36304
+      out[4] = 53300
+      out[5] = 33917
+      out[6] = 8143
+      out[7] = 34999
+      out[8] = 16123
+      out[9] = 39540
+      out[10] = 28199
+      out[11] = 1222
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 12 then {
+      out[0] = 18932
+      out[1] = 3188
+      out[2] = 21675
+      out[3] = 60636
+      out[4] = 19970
+      out[5] = 58031
+      out[6] = 61886
+      out[7] = 23680
+      out[8] = 17168
+      out[9] = 10505
+      out[10] = 15927
+      out[11] = 122
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 13 then {
+      out[0] = 25693
+      out[1] = 34355
+      out[2] = 34416
+      out[3] = 52433
+      out[4] = 825
+      out[5] = 43081
+      out[6] = 63007
+      out[7] = 56374
+      out[8] = 59150
+      out[9] = 60032
+      out[10] = 14699
+      out[11] = 12
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 14 then {
+      out[0] = 30053
+      out[1] = 8226
+      out[2] = 38672
+      out[3] = 51753
+      out[4] = 25164
+      out[5] = 47665
+      out[6] = 42782
+      out[7] = 26362
+      out[8] = 58328
+      out[9] = 12556
+      out[10] = 14577
+      out[11] = 1
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 15 then {
+      out[0] = 23994
+      out[1] = 25564
+      out[2] = 30797
+      out[3] = 2863
+      out[4] = 34321
+      out[5] = 38036
+      out[6] = 1890
+      out[7] = 5596
+      out[8] = 32047
+      out[9] = 20916
+      out[10] = 8011
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 16 then {
+      out[0] = 49433
+      out[1] = 64007
+      out[2] = 64145
+      out[3] = 50231
+      out[4] = 19601
+      out[5] = 7675
+      out[6] = 34637
+      out[7] = 59440
+      out[8] = 16311
+      out[9] = 8645
+      out[10] = 801
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 17 then {
+      out[0] = 22978
+      out[1] = 53025
+      out[2] = 14086
+      out[3] = 8243
+      out[4] = 418
+      out[5] = 44060
+      out[6] = 15604
+      out[7] = 51818
+      out[8] = 8184
+      out[9] = 7418
+      out[10] = 80
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 18 then {
+      out[0] = 32463
+      out[1] = 16311
+      out[2] = 12846
+      out[3] = 541
+      out[4] = 51210
+      out[5] = 29152
+      out[6] = 895
+      out[7] = 18289
+      out[8] = 53247
+      out[9] = 741
+      out[10] = 8
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 19 then {
+      out[0] = 13801
+      out[1] = 48197
+      out[2] = 12366
+      out[3] = 56281
+      out[4] = 13234
+      out[5] = 58606
+      out[6] = 32850
+      out[7] = 8382
+      out[8] = 64307
+      out[9] = 52502
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 20 then {
+      out[0] = 3847
+      out[1] = 40390
+      out[2] = 15569
+      out[3] = 20477
+      out[4] = 60911
+      out[5] = 40823
+      out[6] = 42606
+      out[7] = 59820
+      out[8] = 19537
+      out[9] = 5250
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 21 then {
+      out[0] = 63097
+      out[1] = 48487
+      out[2] = 47116
+      out[3] = 19497
+      out[4] = 39979
+      out[5] = 56467
+      out[6] = 17367
+      out[7] = 51857
+      out[8] = 1953
+      out[9] = 525
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 22 then {
+      out[0] = 40037
+      out[1] = 26723
+      out[2] = 44554
+      out[3] = 54749
+      out[4] = 34417
+      out[5] = 51521
+      out[6] = 34504
+      out[7] = 24846
+      out[8] = 32963
+      out[9] = 52
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 23 then {
+      out[0] = 42814
+      out[1] = 62135
+      out[2] = 31395
+      out[3] = 49715
+      out[4] = 9709
+      out[5] = 5152
+      out[6] = 42772
+      out[7] = 35252
+      out[8] = 16403
+      out[9] = 5
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 24 then {
+      out[0] = 53887
+      out[1] = 18866
+      out[2] = 12125
+      out[3] = 34053
+      out[4] = 27182
+      out[5] = 13622
+      out[6] = 4277
+      out[7] = 23186
+      out[8] = 34408
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 25 then {
+      out[0] = 58117
+      out[1] = 16889
+      out[2] = 29286
+      out[3] = 1533
+      out[4] = 55147
+      out[5] = 7915
+      out[6] = 26642
+      out[7] = 54747
+      out[8] = 3440
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 26 then {
+      out[0] = 63749
+      out[1] = 15404
+      out[2] = 14809
+      out[3] = 6688
+      out[4] = 64497
+      out[5] = 27005
+      out[6] = 48539
+      out[7] = 5474
+      out[8] = 344
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 27 then {
+      out[0] = 16850
+      out[1] = 40999
+      out[2] = 2320
+      out[3] = 59651
+      out[4] = 52324
+      out[5] = 48575
+      out[6] = 57282
+      out[7] = 26761
+      out[8] = 34
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 28 then {
+      out[0] = 45699
+      out[1] = 38507
+      out[2] = 45984
+      out[3] = 45286
+      out[4] = 51107
+      out[5] = 17964
+      out[6] = 38496
+      out[7] = 28890
+      out[8] = 3
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 29 then {
+      out[0] = 32470
+      out[1] = 54526
+      out[2] = 43918
+      out[3] = 37296
+      out[4] = 57539
+      out[5] = 28010
+      out[6] = 56278
+      out[7] = 22549
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 30 then {
+      out[0] = 45010
+      out[1] = 4648
+      out[2] = 17499
+      out[3] = 10283
+      out[4] = 18861
+      out[5] = 15908
+      out[6] = 64610
+      out[7] = 2254
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 31 then {
+      out[0] = 54333
+      out[1] = 33224
+      out[2] = 8303
+      out[3] = 20689
+      out[4] = 14993
+      out[5] = 27805
+      out[6] = 32675
+      out[7] = 225
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 32 then {
+      out[0] = 26379
+      out[1] = 36090
+      out[2] = 46705
+      out[3] = 21729
+      out[4] = 34267
+      out[5] = 35548
+      out[6] = 36035
+      out[7] = 22
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 33 then {
+      out[0] = 41907
+      out[1] = 10162
+      out[2] = 11224
+      out[3] = 48048
+      out[4] = 3426
+      out[5] = 49430
+      out[6] = 16710
+      out[7] = 2
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 34 then {
+      out[0] = 17297
+      out[1] = 1016
+      out[2] = 40444
+      out[3] = 57233
+      out[4] = 13449
+      out[5] = 18050
+      out[6] = 14778
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 35 then {
+      out[0] = 1730
+      out[1] = 26316
+      out[2] = 36812
+      out[3] = 51598
+      out[4] = 53773
+      out[5] = 54233
+      out[6] = 1477
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 36 then {
+      out[0] = 26387
+      out[1] = 55060
+      out[2] = 43002
+      out[3] = 24820
+      out[4] = 38145
+      out[5] = 51298
+      out[6] = 147
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 37 then {
+      out[0] = 15746
+      out[1] = 18613
+      out[2] = 4300
+      out[3] = 35250
+      out[4] = 3814
+      out[5] = 51005
+      out[6] = 14
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 38 then {
+      out[0] = 8128
+      out[1] = 54290
+      out[2] = 52858
+      out[3] = 55953
+      out[4] = 59363
+      out[5] = 31314
+      out[6] = 1
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 39 then {
+      out[0] = 27027
+      out[1] = 31643
+      out[2] = 11839
+      out[3] = 25256
+      out[4] = 5936
+      out[5] = 9685
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 40 then {
+      out[0] = 61685
+      out[1] = 9717
+      out[2] = 14291
+      out[3] = 41847
+      out[4] = 33361
+      out[5] = 968
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 41 then {
+      out[0] = 65151
+      out[1] = 46846
+      out[2] = 7982
+      out[3] = 63167
+      out[4] = 55764
+      out[5] = 96
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 42 then {
+      out[0] = 6515
+      out[1] = 30899
+      out[2] = 46673
+      out[3] = 6316
+      out[4] = 44898
+      out[5] = 9
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 43 then {
+      out[0] = 33420
+      out[1] = 9643
+      out[2] = 57096
+      out[3] = 13738
+      out[4] = 63472
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 44 then {
+      out[0] = 62324
+      out[1] = 40285
+      out[2] = 5709
+      out[3] = 14481
+      out[4] = 6347
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 45 then {
+      out[0] = 52108
+      out[1] = 49903
+      out[2] = 20231
+      out[3] = 47323
+      out[4] = 634
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 46 then {
+      out[0] = 11764
+      out[1] = 24651
+      out[2] = 47898
+      out[3] = 30946
+      out[4] = 63
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 47 then {
+      out[0] = 20837
+      out[1] = 15572
+      out[2] = 31004
+      out[3] = 22755
+      out[4] = 6
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 48 then {
+      out[0] = 15191
+      out[1] = 1557
+      out[2] = 9654
+      out[3] = 41597
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 49 then {
+      out[0] = 21180
+      out[1] = 39477
+      out[2] = 46840
+      out[3] = 4159
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 50 then {
+      out[0] = 8672
+      out[1] = 30162
+      out[2] = 63666
+      out[3] = 415
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 51 then {
+      out[0] = 53296
+      out[1] = 42337
+      out[2] = 39134
+      out[3] = 41
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 52 then {
+      out[0] = 51205
+      out[1] = 4233
+      out[2] = 10467
+      out[3] = 4
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 53 then {
+      out[0] = 64103
+      out[1] = 6976
+      out[2] = 27261
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 54 then {
+      out[0] = 19517
+      out[1] = 7251
+      out[2] = 2726
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 55 then {
+      out[0] = 47827
+      out[1] = 40046
+      out[2] = 272
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 56 then {
+      out[0] = 57211
+      out[1] = 17111
+      out[2] = 27
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 57 then {
+      out[0] = 25382
+      out[1] = 47586
+      out[2] = 2
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 58 then {
+      out[0] = 54967
+      out[1] = 17865
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 59 then {
+      out[0] = 38265
+      out[1] = 1786
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 60 then {
+      out[0] = 43148
+      out[1] = 178
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 61 then {
+      out[0] = 56744
+      out[1] = 17
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 62 then {
+      out[0] = 51550
+      out[1] = 1
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 63 then {
+      out[0] = 11709
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 64 then {
+      out[0] = 1171
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 65 then {
+      out[0] = 117
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 66 then {
+      out[0] = 12
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+    if k == 67 then {
+      out[0] = 1
+      out[1] = 0
+      out[2] = 0
+      out[3] = 0
+      out[4] = 0
+      out[5] = 0
+      out[6] = 0
+      out[7] = 0
+      out[8] = 0
+      out[9] = 0
+      out[10] = 0
+      out[11] = 0
+      out[12] = 0
+      out[13] = 0
+      out[14] = 0
+      out[15] = 0
+    }
+  }
+
+
+  func print16(a: int) type void {
+    let i: int = 0
+    while i < 16 {
+      print_int(a[i])
+      print(" ")
+      i += 1
+    }
+    print("\n")
+  }
+
+  func print_log(tag: string, a: Log) type void {
+    print(tag)
+    print(" neg=")
+    print_int(a.neg)
+    print(" mag=")
+    print16(a.mag)
+  }
+}

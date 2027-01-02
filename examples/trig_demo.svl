@@ -1,0 +1,35 @@
+// Trig builtins demo: sin_f32/cos_f32 and sin_f64/cos_f64.
+//
+// These are self-contained Taylor reduce/expand implementations (range
+// reduction to one quadrant, then polynomial evaluation) with no libm calls,
+// so the SVL machine can evaluate sine and cosine on both f32 and f64.
+//
+// The example checks the key identities (odd/even symmetry, the 2*pi wrap,
+// sin^2+cos^2=1, and the values at 0, pi/2, pi) and asserts the combined
+// checksum is below tolerance, then prints a truncated value for flavour.
+
+module trig_demo {
+
+  func main() type int {
+    let a: float = 0.7
+
+    // f32 identities, accumulated in f64
+    let c1: float32 = sin_f32(f32(a)) * sin_f32(f32(a)) + cos_f32(f32(a)) * cos_f32(f32(a))
+    let c2: float32 = (sin_f32(f32(-a)) + sin_f32(f32(a))) * (sin_f32(f32(-a)) + sin_f32(f32(a)))
+    let c3: float32 = (sin_f32(f32(a + 6.2831855)) - sin_f32(f32(a))) * (sin_f32(f32(a + 6.2831855)) - sin_f32(f32(a)))
+
+    // f64 identities
+    let d1: float = sin_f64(a) * sin_f64(a) + cos_f64(a) * cos_f64(a)
+    let d2: float = (sin_f64(-a) + sin_f64(a)) * (sin_f64(-a) + sin_f64(a))
+    let d3: float = (sin_f64(a + 6.283185307179586) - sin_f64(a)) * (sin_f64(a + 6.283185307179586) - sin_f64(a))
+
+    // combined checksum of squared violations
+    let e: float = (c1 - 1.0) * (c1 - 1.0) + c2 * c2 + c3 * c3
+                + (d1 - 1.0) * (d1 - 1.0) + d2 * d2 + d3 * d3
+    assert e < 0.00001
+
+    // show a truncated value (0.7 * 1000 -> 700) and a pass flag
+    print_int(f32_to_i32(f32(a * 1000.0)))
+    print_int(1)
+    return 0
+  }

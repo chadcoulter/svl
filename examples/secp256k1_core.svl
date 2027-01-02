@@ -1,0 +1,163 @@
+// secp256k1 self-test for the SVL EC library.
+//
+// The implementation lives in secp256k1_lib.svl; this file imports it and
+// runs the public-key and fixed-nonce ECDSA vectors, including a tampered
+// signature rejection.  See secp256k1_core_harness.py for the independent
+// cryptography oracle and negative control.
+//
+// SVL quirk: assign all 16 limbs of every 256-bit scalar (see the lib).
+import "secp256k1_lib.svl"
+
+module secp256k1_core {
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let two: int = zeros(16)
+    two[0] = 2
+    let exp: int = zeros(16)
+    sub16(p, two, exp)
+
+    let d: int = zeros(16)
+    let px: int = zeros(16)
+    let py: int = zeros(16)
+    let pz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+
+
+
+    d[0] = 1
+    scalar_mul(d, gx, gy, px, py, pz, p)
+    to_affine(px, py, pz, ax, ay, p, exp)
+    print("d=1 X: ")
+    print16(ax)
+    print("d=1 Y: ")
+    print16(ay)
+    assert cmp16(ax, gx) == 0
+    assert cmp16(ay, gy) == 0
+
+
+    // identity conversion test: 2G affine with Z=1
+    let twox: int = [40677, 23664, 2489, 43948, 15527, 36079, 36427, 23671, 31960, 38336, 16494, 12357, 32109, 16877, 32660, 50692]
+    let twoy: int = [58666, 20687, 12713, 9060, 53473, 12902, 12901, 63478, 60142, 18028, 33817, 41925, 49977, 42557, 26878, 6881]
+    copy16(twox, px)
+    copy16(twoy, py)
+    pz[0] = 1
+    to_affine(px, py, pz, ax, ay, p, exp)
+    print("id Z=1 X: "); print16(ax)
+    print("id Z=1 Y: "); print16(ay)
+    assert cmp16(ax, twox) == 0
+    assert cmp16(ay, twoy) == 0
+
+    let d3x: int = [14073, 48352, 61715, 34305, 39344, 33647, 51269, 46385, 21033, 63645, 20357, 18740, 49936, 37464, 35329, 63792]
+    let d3y: int = [58994, 33976, 64885, 27833, 8987, 13506, 43417, 25856, 62294, 10807, 14310, 4067, 59412, 25389, 31503, 14479]
+
+    d[0] = 2
+    scalar_mul(d, gx, gy, px, py, pz, p)
+    to_affine(px, py, pz, ax, ay, p, exp)
+    assert cmp16(ax, twox) == 0
+    assert cmp16(ay, twoy) == 0
+    print("d=2 X: ")
+    print16(ax)
+    print("d=2 Y: ")
+    print16(ay)
+
+    d[0] = 3
+    scalar_mul(d, gx, gy, px, py, pz, p)
+    to_affine(px, py, pz, ax, ay, p, exp)
+    assert cmp16(ax, d3x) == 0
+    assert cmp16(ay, d3y) == 0
+    print("d=3 X: ")
+    print16(ax)
+    print("d=3 Y: ")
+    print16(ay)
+
+    d[0] = 525
+    d[1] = 52974
+    d[2] = 52057
+    d[3] = 14694
+    d[4] = 10051
+    d[5] = 6050
+    d[6] = 57452
+    d[7] = 39875
+    d[8] = 44363
+    d[9] = 40928
+    d[10] = 32869
+    d[11] = 25552
+    d[12] = 55046
+    d[13] = 39502
+    d[14] = 58072
+    d[15] = 47952
+    let rx: int = [36200, 51870, 28871, 33939, 51057, 59124, 2615, 43122, 3187, 28418, 36041, 44167, 38916, 8842, 20364, 61084]
+    let ry: int = [64437, 19762, 60226, 20703, 28118, 11707, 13604, 62294, 16924, 57434, 63730, 28624, 64564, 50955, 21201, 46468]
+    scalar_mul(d, gx, gy, px, py, pz, p)
+    to_affine(px, py, pz, ax, ay, p, exp)
+    assert cmp16(ax, rx) == 0
+    assert cmp16(ay, ry) == 0
+    print("d=random X: ")
+    print16(ax)
+    print("d=random Y: ")
+    print16(ay)
+
+    let dn: int = [16704, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let qx: int = zeros(16)
+    let qy: int = zeros(16)
+    let qz: int = zeros(16)
+    let nx: int = zeros(16)
+    let ny: int = zeros(16)
+    scalar_mul(dn, gx, gy, qx, qy, qz, p)
+    to_affine(qx, qy, qz, nx, ny, p, exp)
+    print("d=N-1 X: ")
+    print16(nx)
+    print("d=N-1 Y: ")
+    print16(ny)
+
+    let n: int = [16705, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let expn: int = zeros(16)
+    sub16(n, two, expn)
+    let k: int = zeros(16)
+    k[0] = 723
+    k[1] = 38402
+    k[2] = 18838
+    k[3] = 10
+    k[4] = 11
+    k[5] = 12
+    k[6] = 13
+    k[7] = 14
+    k[8] = 15
+    k[9] = 16
+    k[10] = 17
+    k[11] = 18
+    k[12] = 19
+    k[13] = 20
+    k[14] = 21
+    k[15] = 22
+    let z: int = [55426, 12654, 58737, 52324, 28877, 36176, 22157, 10204, 30379, 16626, 29622, 38441, 52093, 47314, 10583, 23858]
+    let r: int = zeros(16)
+    let s: int = zeros(16)
+    let ok: int = zeros(16)
+    let one: int = zeros(16)
+    let zero: int = zeros(16)
+    one[0] = 1
+    sign_ecdsa(d, k, z, gx, gy, p, n, exp, expn, r, s)
+    print("sign r: ")
+    print16(r)
+    print("sign s: ")
+    print16(s)
+    verify_ecdsa(gx, gy, ax, ay, z, r, s, n, expn, p, exp, ok)
+    assert cmp16(ok, one) == 0
+    print("VERIFY OK\n")
+
+    let sbad: int = zeros(16)
+    copy16(s, sbad)
+    sbad[0] = s[0] + 1
+    let okbad: int = zeros(16)
+    verify_ecdsa(gx, gy, ax, ay, z, r, sbad, n, expn, p, exp, okbad)
+    assert cmp16(okbad, zero) == 0
+    print("TAMPER REJECTED\n")
+
+    print("RESULT OK\n")
+    return 0
+  }
+}

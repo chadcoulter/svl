@@ -1,0 +1,1 @@
+{"status": 200, "headers": {"Content-Type": "text/html; charset=utf-8"}, "body": "<!doctype html><html><head><title>Test &amp; Benchmark</title><style>body{color:red}</style></head><body><h1>Hello</h1><p>First paragraph with a <a href=\"/x?y=1\">link one</a> and <a href=\"https://example.com/a\">link two</a>.</p><script>alert(1)</script><p>Second &amp; last</p></body></html>"}

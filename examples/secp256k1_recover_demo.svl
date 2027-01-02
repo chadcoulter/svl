@@ -1,0 +1,50 @@
+// ECDSA public-key recovery demo for secp256k1 in SVL.
+//
+// This program has only the signature (r, s) and the message hash z.  It
+// computes Q = r^-1 (sR - zG) for the four R candidates (x = r or r+n,
+// y = +/-sqrt(x^3+7)) and keeps a candidate that verifies.  ECDSA recovery
+// is ambiguous between the two y-parities of the correct R: both keys verify
+// because ECDSA checks only the x-coordinate.  The demo accepts either;
+// the harness checks membership in the independent valid-key set.  See
+// secp256k1_recover.svl for the implementation.
+import "secp256k1_recover.svl"
+
+module secp256k1_recover_demo {
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let n: int = [16705, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let two: int = zeros(16)
+    two[0] = 2
+    let exp_p: int = zeros(16)
+    sub16(p, two, exp_p)
+    let exp_n: int = zeros(16)
+    sub16(n, two, exp_n)
+    let exp4: int = [65292, 49151, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 16383]
+    let z: int = [55426, 12654, 58737, 52324, 28877, 36176, 22157, 10204, 30379, 16626, 29622, 38441, 52093, 47314, 10583, 23858]
+    let r: int = [25803, 45833, 52128, 59845, 20984, 34340, 30888, 53692, 61131, 30207, 48323, 14442, 1843, 10639, 7998, 23969]
+    let s: int = [8849, 26946, 26332, 13914, 33368, 3855, 30681, 15959, 6106, 38485, 22258, 24137, 30485, 44782, 60393, 57211]
+    let qx: int = zeros(16)
+    let qy: int = zeros(16)
+    let ok: int = recover_pubkey(gx, gy, z, r, s, n, exp_p, exp_n, p, exp4, qx, qy)
+    print("RECOVER OK: ")
+    print_int(ok)
+    print("\n")
+    print("Q X: ")
+    print16(qx)
+    print("Q Y: ")
+    print16(qy)
+    let v: int = zeros(16)
+    verify_ecdsa(gx, gy, qx, qy, z, r, s, n, exp_n, p, exp_p, v)
+    print("SIG VERIFY: ")
+    print_int(v[0])
+    print("\n")
+    if ok == 1 && v[0] == 1 then {
+      print("RESULT OK\n")
+    } else {
+      print("RECOVERY FAILED\n")
+    }
+    return 0
+  }
+}

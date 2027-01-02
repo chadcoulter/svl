@@ -1,0 +1,363 @@
+// http_client.svl — a minimal HTTP/1.1 client in SVL.
+//
+// SVL owns: request construction, connection call sequence, response framing
+// (Content-Length and chunked), header lookup, status parsing, body copying
+// and comparison.  The host owns the byte stream (net_connect/read/write/close)
+// and, in --url mode, DNS, TCP, TLS and the upstream HTTP exchange.  There is
+// no TLS, DNS, or socket logic in SVL.
+//
+// Modes:
+//   python3 host.py http_client.svl
+//     Local test server on 127.0.0.1:18080; six cases (Content-Length,
+//     chunked, JSON, 404, empty, no Content-Length).
+//   python3 host.py http_client.svl --url https://example.com/
+//     Host-side HTTPS proxy; SVL fetches "/" through it and prints status,
+//     length, and body.
+//   Browser (product/qmesh_studio): site/svl_fetch.js feeds the wasm the raw
+//     response from the host proxy's /proxy?url=... endpoint (proxy_server.py);
+//     the OS shell command is `fetch <url>`.
+//
+// Buffer note: zeros(n) returns a handle with a header before the data, so
+// out(body + 4, n) prints the body.  Header/needle handles are passed to
+// find_header/contains_ci with a -4 offset, which is what this compiler build
+// expects for those buffers.
+
+module http_client {
+  const PORT: int = 18080
+  const MAX_REQ: int = 2048
+  const MAX_RESP: int = 65536
+  const MAX_BODY: int = 65536
+  const MAX_HDR: int = 512
+
+  extern "c" func append_lit(dst: int, dlen: int, lit: string, cap: int) type int
+extern "c" func internet_mode() type int
+  extern "c" func net_connect(port: int) type int
+  extern "c" func net_write(fd: int, buf: int, len: int) type int
+  extern "c" func net_read(fd: int, buf: int, max_len: int) type int
+  extern "c" func net_close(fd: int) type int
+  extern "c" func out(p: int, n: int) type int
+  extern "c" func eq_lit(p: int, n: int, lit: string) type int
+
+  func lower(c: int) type int {
+    if c >= 65 && c <= 90 then { return c + 32 } else { return c }
+  }
+
+  func find_crlf(hay: int, haylen: int, start: int) type int {
+    let i: int = start
+    while i + 1 < haylen {
+      if hay[i] == 13 && hay[i + 1] == 10 then { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  func find_crlfcrlf(hay: int, haylen: int, start: int) type int {
+    let i: int = start
+    while i + 3 < haylen {
+      if hay[i] == 13 && hay[i + 1] == 10 && hay[i + 2] == 13 && hay[i + 3] == 10 then { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  func copy_range(dst: int, dlen: int, src: int, soff: int, slen: int, src_len: int, cap: int) type int {
+    if dlen < 0 || slen < 0 || soff < 0 || dlen + slen > cap || soff + slen > src_len then { return -1 }
+    let i: int = 0
+    while i < slen {
+      dst[dlen + i] = src[soff + i]
+      i += 1
+    }
+    return dlen + slen
+  }
+
+  func starts_with_ci(hay: int, haylen: int, start: int, needle: int, needlelen: int) type int {
+    if start < 0 || needlelen < 0 || start + needlelen > haylen then { return 0 }
+    let j: int = 0
+    while j < needlelen {
+      if lower(hay[start + j]) != lower(needle[j]) then { return 0 }
+      j += 1
+    }
+    return 1
+  }
+
+  // Scan headers from `start` (first header line, after the blank line) for a
+  // case-insensitive name including the colon.  Returns the copied value length
+  // or -1.  A blank line means no such header.
+  func find_header(hay: int, haylen: int, start: int, name: int, namelen: int,
+                  value: int, vcap: int) type int {
+    let p: int = start
+    while p < haylen {
+      let eol: int = find_crlf(hay, haylen, p)
+      if eol < 0 then { return -1 }
+      if eol == p then { return 0 }
+      if starts_with_ci(hay, haylen, p, name, namelen) == 1 then {
+        let q: int = p + namelen
+        if q < eol && hay[q] == 58 then {
+          q += 1
+          while q < eol && hay[q] == 32 { q += 1 }
+          return copy_range(value, 0, hay, q, eol - q, haylen, vcap)
+        }
+      }
+      p = eol + 2
+    }
+    return -1
+  }
+
+  func parse_dec(v: int, vlen: int) type int {
+    if vlen <= 0 then { return -1 }
+    let x: int = 0
+    let i: int = 0
+    while i < vlen {
+      if v[i] < 48 || v[i] > 57 then { return -1 }
+      x = x * 10 + (v[i] - 48)
+      i += 1
+    }
+    return x
+  }
+
+  func contains_ci(hay: int, haylen: int, needle: int, needlelen: int) type int {
+    if needlelen == 0 then { return 1 }
+    let i: int = 0
+    while i + needlelen <= haylen {
+      if starts_with_ci(hay, haylen, i, needle, needlelen) == 1 then { return 1 }
+      i += 1
+    }
+    return 0
+  }
+
+  func parse_status(hay: int, haylen: int, code_out: int) type int {
+    let eol: int = find_crlf(hay, haylen, 0)
+    if eol < 14 then { return -1 }
+    if hay[0] != 72 || hay[1] != 84 || hay[2] != 84 || hay[3] != 80 || hay[4] != 47
+       || hay[5] != 49 || hay[6] != 46 || hay[7] != 49 || hay[8] != 32 then { return -1 }
+    let code: int = 0
+    let k: int = 0
+    while k < 3 {
+      let c: int = hay[9 + k]
+      if c < 48 || c > 57 then { return -1 }
+      code = code * 10 + (c - 48)
+      k += 1
+    }
+    code_out[0] = code
+    return 0
+  }
+
+  // Decode HTTP/1.1 chunked body from src[start..end) into dst.  Returns the
+  // decoded length or a negative error.  Trailer parsing is intentionally not
+  // full: the zero chunk ends the body, which is sufficient for this slice.
+  func decode_chunked(src: int, start: int, end: int, dst: int, cap: int) type int {
+    let p: int = start
+    let o: int = 0
+    while p < end {
+      let eol: int = find_crlf(src, end, p)
+      if eol < 0 then { return -1 }
+      let size: int = 0
+      let i: int = p
+      let done: int = 0
+      while i < eol {
+        let c: int = src[i]
+        let d: int = -1
+        if c >= 48 && c <= 57 then { d = c - 48 }
+        else {
+          if c >= 97 && c <= 102 then { d = c - 87 }
+          else {
+            if c >= 65 && c <= 70 then { d = c - 55 }
+            else {
+              if c == 59 then { done = 1 } else { return -1 }
+            }
+          }
+        }
+        if done == 0 then { size = size * 16 + d; i += 1 } else { i = eol }
+      }
+      if size == 0 then { return o }
+      if o + size > cap then { return -1 }
+      let data_start: int = eol + 2
+      if data_start + size > end then { return -1 }
+      let nc: int = copy_range(dst, o, src, data_start, size, end, cap)
+      if nc < 0 then { return -1 }
+      o += size
+      let after: int = data_start + size
+      if after + 1 >= end then { return -1 }
+      if src[after] != 13 || src[after + 1] != 10 then { return -1 }
+      p = after + 2
+    }
+    return -1
+  }
+
+  func dump(p: int, n: int) type int {
+    let i: int = 0
+    while i < n {
+      print_int(p[i]); print(" ")
+      i += 1
+    }
+    print("\n")
+    return 0
+  }
+
+  // Returns 0 on success; negative on framing/parse error.  Writes status to
+  // st[0] and decoded body length to bl[0].
+  func http_get(port: int,
+              req: int, resp: int, body: int, body_cap: int,
+              cl_val: int, te_val: int, ct_val: int,
+              cl_name: int, te_name: int, ct_name: int,
+              chunk_needle: int, chunk_len: int,
+              st: int, bl: int,
+              path: string) type int {
+    let n: int = 0
+    n = append_lit(req, n, "GET ", MAX_REQ)
+    if n < 0 then { return -1 }
+    n = append_lit(req, n, path, MAX_REQ)
+    if n < 0 then { return -2 }
+    n = append_lit(req, n, " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", MAX_REQ)
+    if n < 0 then { return -3 }
+    let fd: int = net_connect(port)
+    if fd < 0 then { return -4 }
+    let w: int = net_write(fd, req, n)
+    if w < 0 then { net_close(fd); return -5 }
+    if w != n then { net_close(fd); return -6 }
+    let total: int = 0
+    let done: int = 0
+    while total < MAX_RESP && done == 0 {
+      let r: int = net_read(fd, resp + total, MAX_RESP - total)
+      if r < 0 then { net_close(fd); return -7 }
+      if r == 0 then { done = 1 } else { total += r }
+    }
+    net_close(fd)
+    if total == 0 then { return -8 }
+    let rc: int = parse_status(resp, total, st)
+    if rc < 0 then { return -9 }
+    let hend: int = find_crlfcrlf(resp, total, 0)
+    if hend < 0 then { return -10 }
+    let hv: int = hend + 4
+    let cln: int = find_header(resp, hv, 0, cl_name - 4, 14, cl_val, MAX_HDR)
+    let ten: int = find_header(resp, hv, 0, te_name - 4, 17, te_val, MAX_HDR)
+    let ctlen: int = find_header(resp, hv, 0, ct_name - 4, 12, ct_val, MAX_HDR)
+    let is_chunked: int = 0
+    if ten >= 0 then { is_chunked = contains_ci(te_val, ten, chunk_needle - 4, chunk_len) }
+    let blen: int = 0
+    if is_chunked == 1 then {
+      blen = decode_chunked(resp, hv, total, body, body_cap)
+      if blen < 0 then { return -11 }
+    } else {
+      let clen: int = -1
+      if cln >= 0 then { clen = parse_dec(cl_val, cln) }
+      if clen < 0 then {
+        blen = total - hv
+        if blen > body_cap then { return -12 }
+        let ci: int = 0
+        while ci < blen {
+          body[ci] = resp[hv + ci]
+          ci += 1
+        }
+      } else {
+        if total - hv < clen then { return -13 }
+        blen = clen
+        let ci: int = 0
+        while ci < blen {
+          body[ci] = resp[hv + ci]
+          ci += 1
+        }
+      }
+    }
+    bl[0] = blen
+    return 0
+  }
+
+  func run_case(port: int, want_status: int, want_len: int,
+                req: int, resp: int, body: int, body_cap: int,
+                cl_val: int, te_val: int, ct_val: int,
+                cl_name: int, te_name: int, ct_name: int,
+                chunk_needle: int, chunk_len: int,
+                st: int, bl: int,
+                path: string, want_lit: string) type int {
+      let rc: int = http_get(port, req, resp, body, body_cap,
+                            cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                            chunk_needle, chunk_len, st, bl, path)
+    if rc < 0 then {
+      print("FAIL rc="); print_int(rc); print(" path="); print("path"); print("\n")
+      return 1
+    }
+    if st[0] != want_status then {
+      print("FAIL status got="); print_int(st[0]); print(" want="); print_int(want_status)
+      print(" path="); print("path"); print("\n")
+      return 1
+    }
+    if eq_lit(body, bl[0], want_lit) == 0 then {
+      print("FAIL body path="); print("path"); print(" gotlen="); print_int(bl[0])
+      print(" wantlen="); print_int(want_len); print("\n")
+      print("got:"); out(body, bl[0]); print("\n")
+      print("want="); print(want_lit); print("\n")
+      return 1
+    }
+    print("OK "); print("path"); print(" status="); print_int(st[0]); print(" body_len="); print_int(bl[0]); print("\n")
+    return 0
+  }
+
+  func main() type int {
+    let req: int = zeros(MAX_REQ)
+    let resp: int = zeros(MAX_RESP)
+    let body: int = zeros(MAX_BODY)
+    let cl_val: int = zeros(MAX_HDR)
+    let te_val: int = zeros(MAX_HDR)
+    let ct_val: int = zeros(MAX_HDR)
+    let cl_name: int = zeros(64)
+    let te_name: int = zeros(64)
+    let ct_name: int = zeros(64)
+    let chunk_needle: int = zeros(16)
+    let st: int = zeros(1)
+    let bl: int = zeros(1)
+    let fails: int = 0
+
+    append_lit(cl_name, 0, "content-length", 64)
+    append_lit(te_name, 0, "transfer-encoding", 64)
+    append_lit(ct_name, 0, "content-type", 64)
+    append_lit(chunk_needle, 0, "chunked", 16)
+    let chunk_len: int = 7
+
+    if internet_mode() == 1 then {
+      let rc: int = http_get(PORT, req, resp, body, MAX_BODY,
+                            cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                            chunk_needle, chunk_len, st, bl, "/")
+      if rc < 0 then {
+        print("FETCH FAIL rc="); print_int(rc); print("\n")
+        free(req); free(resp); free(body); free(cl_val); free(te_val); free(ct_val)
+        free(cl_name); free(te_name); free(ct_name); free(chunk_needle); free(st); free(bl)
+        return 1
+      }
+      print("STATUS "); print_int(st[0]); print(" LEN "); print_int(bl[0]); print("\n")
+      print("BODY:"); out(body + 4, bl[0]); print("\n")
+      free(req); free(resp); free(body); free(cl_val); free(te_val); free(ct_val)
+      free(cl_name); free(te_name); free(ct_name); free(chunk_needle); free(st); free(bl)
+      return 0
+    }
+
+    fails += run_case(PORT, 200, 5, req, resp, body, MAX_BODY,
+                      cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                      chunk_needle, chunk_len, st, bl, "/", "hello")
+
+    fails += run_case(PORT, 200, 11, req, resp, body, MAX_BODY,
+                      cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                      chunk_needle, chunk_len, st, bl, "/chunked", "hello world")
+
+    fails += run_case(PORT, 200, 11, req, resp, body, MAX_BODY,
+                      cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                      chunk_needle, chunk_len, st, bl, "/json", "{\"ok\":true}")
+
+    fails += run_case(PORT, 404, 7, req, resp, body, MAX_BODY,
+                      cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                      chunk_needle, chunk_len, st, bl, "/404", "missing")
+
+    fails += run_case(PORT, 200, 0, req, resp, body, MAX_BODY,
+                      cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                      chunk_needle, chunk_len, st, bl, "/empty", "")
+
+    fails += run_case(PORT, 200, 9, req, resp, body, MAX_BODY,
+                      cl_val, te_val, ct_val, cl_name, te_name, ct_name,
+                      chunk_needle, chunk_len, st, bl, "/nonl", "no length")
+
+    if fails == 0 then { print("RESULT OK\n") } else { print("RESULT FAIL\n") }
+    free(req); free(resp); free(body); free(cl_val); free(te_val); free(ct_val)
+    free(cl_name); free(te_name); free(ct_name); free(chunk_needle); free(st); free(bl)
+    if fails == 0 then { return 0 } else { return 1 }
+  }
+}

@@ -1,0 +1,698 @@
+// secp256k1 EC library in SVL.
+//
+// A 256-bit unsigned integer is 16 x 16-bit little-endian limbs (0..65535).
+// The curve is y^2 = x^3 + 7 mod p, p = 2^256 - 2^32 - 977.  Point arithmetic
+// uses Jacobian coordinates (X:Y:Z) with x = X/Z^2, y = Y/Z^3; the point at
+// infinity is Z = 0.  Field multiplication uses a 512-bit schoolbook
+// product and the secp256k1 special-form reduction 2^256 = 2^32 + 977;
+// a generic double-and-add fallback handles other moduli (the group
+// order N used by ECDSA).  There is no 64-bit product type: 16x16-bit
+// products are split into 16-bit halves.
+//
+// Public API used by the scanner/attack tooling:
+//   scalar_mul(d, gx, gy, ox, oy, oz, p)  -> Jacobian d*G
+//   to_affine(x, y, z, ax, ay, p, exp)    -> affine X/Y
+//   sign_ecdsa(d, k, z, gx, gy, p, n, exp_p, exp_n, r_out, s_out)
+//   verify_ecdsa(gx, gy, qx, qy, z, r, s, n, exp_n, p, exp_p, out)
+//
+// The lattice nonce-recovery attack is not ported: it needs fpylll, which is
+// not an SVL primitive.  The Python oracle in secp256k1_core_harness.py checks
+// every vector and the ECDSA signature against cryptography.
+//
+// SVL quirk worked around here: a 256-bit scalar whose high 16-bit limbs
+// were never explicitly assigned was truncated to its low limb by the
+// array-argument path (a nonce with limbs 3..15 zero produced 723G).
+// Every 256-bit scalar in this file assigns all 16 limbs, explicit zeros
+// included.  Keep that rule when adding scalars.
+//
+// Heap discipline: every array allocated by a helper must be freed before the
+// helper returns.  The SVL bump allocator only reuses blocks on an explicit
+// free, and the qminsky loop calls jacobian_double/add and mod_mul thousands
+// of times per scalar_mul.  Without these frees the heap grows ~1.5 MB per
+// EC attempt, hits the 4 GiB wasm ceiling (the allocator's 'unreachable'
+// trap) or the process OOM limit.  The dist sweep needs the flat-heap path.
+module secp256k1_lib {
+  func copy16(a: int, out: int) type void {
+    let i: int = 0
+    while i < 16 {
+      out[i] = a[i]
+      i += 1
+    }
+  }
+
+  func is_zero16(a: int) type int {
+    let i: int = 0
+    while i < 16 {
+      if a[i] != 0 then { return 0 } else { }
+      i += 1
+    }
+    return 1
+  }
+
+  func cmp16(a: int, b: int) type int {
+    let i: int = 15
+    while i >= 0 {
+      if a[i] > b[i] then { return 1 } else { }
+      if a[i] < b[i] then { return -1 } else { }
+      i -= 1
+    }
+    return 0
+  }
+
+  func add16(a: int, b: int, out: int) type void {
+    let carry: int = 0
+    let i: int = 0
+    while i < 16 {
+      let s: int = a[i] + b[i] + carry
+      out[i] = s & 65535
+      carry = s >> 16
+      i += 1
+    }
+  }
+
+  func sub16(a: int, b: int, out: int) type void {
+    let borrow: int = 0
+    let i: int = 0
+    while i < 16 {
+      let t: int = a[i] - b[i] - borrow
+      if t < 0 then {
+        out[i] = t + 65536
+        borrow = 1
+      } else {
+        out[i] = t
+        borrow = 0
+      }
+      i += 1
+    }
+  }
+
+  // (a + b) mod p, for a,b < p.  out may alias a or b.
+  func mod_add(a: int, b: int, p: int, out: int) type void {
+    let carry: int = 0
+    let i: int = 0
+    while i < 16 {
+      let s: int = a[i] + b[i] + carry
+      out[i] = s & 65535
+      carry = s >> 16
+      i += 1
+    }
+    if carry == 1 then {
+      // The low 256 bits are the 16-limb sum; subtract p modulo 2^256.
+      // The final borrow is the discarded 2^256 bit.
+      let borrow: int = 0
+      let j: int = 0
+      while j < 16 {
+        let t: int = out[j] - p[j] - borrow
+        if t < 0 then {
+          out[j] = t + 65536
+          borrow = 1
+        } else {
+          out[j] = t
+          borrow = 0
+        }
+        j += 1
+      }
+    } else {
+      if cmp16(out, p) >= 0 then {
+        sub16(out, p, out)
+      } else { }
+    }
+  }
+
+  // (a - b) mod p; works when a < b by adding p-b.
+  func mod_sub_mod(a: int, b: int, p: int, out: int) type void {
+    if cmp16(a, b) >= 0 then {
+      sub16(a, b, out)
+    } else {
+      let t: int = zeros(16)
+      sub16(p, b, t)
+      add16(a, t, out)
+      free(t)
+    }
+  }
+
+  // Fast modular multiplication: 512-bit schoolbook product (16x16-bit
+  // limbs, 32-bit products split without a 64-bit type) reduced with the
+  // secp256k1 special form 2^256 = 2^32 + 977.  This replaces the old
+  // 256-step double-and-add mod_mul; warm benchmarks show ~11.5x vs the
+  // old naive and ~1.35x a same-runtime 16-bit-limb Montgomery.
+  // The folded
+  // value can be 289 bits, so the top carry is kept as a separate term;
+  // the two high limbs are never combined into a 32-bit i32 (that would
+  // go negative once hi >= 2^31).
+  func prod32(a: int, b: int, prod: int) type void {
+    let c0: int = 0
+    let c1: int = 0
+    let ah: int = 0
+    let k: int = 0
+    while k < 32 {
+      let i: int = 0
+      while i < 16 {
+        let j: int = k - i
+        if j >= 0 && j < 16 then {
+          let pv: int = a[i] * b[j]
+          let lo: int = pv & 65535
+          let hi: int = ((pv - lo) / 65536) & 65535
+          let s: int = c0 + lo
+          c0 = s & 65535
+          let carry: int = s / 65536
+          let s2: int = c1 + hi + carry
+          c1 = s2 & 65535
+          ah = ah + (s2 / 65536)
+        } else { }
+        i += 1
+      }
+      prod[k] = c0
+      let nc0: int = c1
+      let nc1: int = ah
+      c0 = nc0
+      c1 = nc1
+      ah = 0
+      k += 1
+    }
+  }
+
+  // add val (< 2^32) to acc[pos], propagate; return carry out of limb 15
+  func add_small(acc: int, pos: int, val: int) type int {
+    let i: int = pos
+    let carry: int = val
+    while i < 16 {
+      let s: int = acc[i] + carry
+      acc[i] = s & 65535
+      carry = s / 65536
+      i += 1
+    }
+    return carry
+  }
+
+  // Generic fallback for moduli other than the secp256k1 field prime
+  // (e.g. the group order N used by ECDSA).  The fast path above is
+  // specific to P = 2^256 - 2^32 - 977.  Double-and-add over the 256
+  // bits of b; valid for a,b < p.
+  func mod_mul_generic(a: int, b: int, p: int, out: int) type void {
+    let r: int = zeros(16)
+    let t: int = zeros(16)
+    copy16(a, t)
+    let limb: int = 0
+    while limb < 16 {
+      let bv: int = b[limb]
+      let bit: int = 0
+      while bit < 16 {
+        if ((bv >> bit) & 1) == 1 then {
+          mod_add(r, t, p, r)
+        } else { }
+        mod_add(t, t, p, t)
+        bit += 1
+      }
+      limb += 1
+    }
+    copy16(r, out)
+    free(r)
+    free(t)
+  }
+
+  // Dispatch: fast special-form reduction for the field prime, generic
+  // double-and-add for any other modulus.
+  func mod_mul(a: int, b: int, p: int, out: int) type void {
+    if (p[0] == 64559) && (p[1] == 65535) && (p[2] == 65534) &&
+       (p[3] == 65535) && (p[4] == 65535) && (p[5] == 65535) &&
+       (p[6] == 65535) && (p[7] == 65535) && (p[8] == 65535) &&
+       (p[9] == 65535) && (p[10] == 65535) && (p[11] == 65535) &&
+       (p[12] == 65535) && (p[13] == 65535) && (p[14] == 65535) &&
+       (p[15] == 65535) then {
+      mod_mul_fast(a, b, p, out)
+    } else {
+      mod_mul_generic(a, b, p, out)
+    }
+  }
+
+  func mod_mul_fast(a: int, b: int, p: int, out: int) type void {
+    let prod: int = zeros(32)
+    let acc: int = zeros(18)
+    let H: int = zeros(16)
+    let low: int = zeros(16)
+    let hi: int = 0
+    let hi2: int = 0
+    let c: int = 0
+    let carry: int = 0
+    let t: int = 0
+    let s: int = 0
+    let i: int = 0
+    let h0: int = 0
+    let h1: int = 0
+
+    prod32(a, b, prod)
+    i = 0
+    while i < 16 {
+      acc[i] = prod[i]
+      H[i] = prod[16 + i]
+      i += 1
+    }
+    // acc += H << 2 limbs
+    carry = 0
+    i = 0
+    while i < 16 {
+      s = acc[i + 2] + H[i] + carry
+      acc[i + 2] = s & 65535
+      carry = s / 65536
+      i += 1
+    }
+    // acc += 977 * H
+    carry = 0
+    i = 0
+    while i < 16 {
+      t = 977 * H[i]
+      s = acc[i] + t + carry
+      acc[i] = s & 65535
+      carry = s / 65536
+      i += 1
+    }
+    // carry into limb 16, propagate to 17
+    s = acc[16] + carry
+    acc[16] = s & 65535
+    carry = s / 65536
+    s = acc[17] + carry
+    acc[17] = s & 65535
+    carry = s / 65536
+    c = carry
+    // high part above 2^256: keep the two 16-bit limbs separate.
+    // Forming a 32-bit hi in an i32 breaks whenever hi >= 2^31.
+    h0 = acc[16]
+    h1 = acc[17]
+    acc[16] = 0
+    acc[17] = 0
+    carry = add_small(acc, 0, h0 * 977)
+    hi2 = carry
+    carry = add_small(acc, 1, h1 * 977)
+    hi2 = hi2 + carry
+    carry = add_small(acc, 2, h0)
+    hi2 = hi2 + carry
+    carry = add_small(acc, 3, h1)
+    hi2 = hi2 + carry
+    // the folded value can be 289 bits; the final carry is c*2^288
+    carry = add_small(acc, 2, c * 977)
+    hi2 = hi2 + carry
+    carry = add_small(acc, 4, c)
+    hi2 = hi2 + carry
+    if hi2 != 0 then {
+      carry = add_small(acc, 0, hi2 * 977)
+      carry = add_small(acc, 2, hi2)
+    } else { }
+    // copy low 16 limbs
+    i = 0
+    while i < 16 {
+      low[i] = acc[i]
+      i += 1
+    }
+    if cmp16(low, p) >= 0 then {
+      sub16(low, p, low)
+    } else { }
+    copy16(low, out)
+    free(prod)
+    free(acc)
+    free(H)
+    free(low)
+  }
+
+  func bit_get(a: int, bit: int) type int {
+    let limb: int = bit / 16
+    let shift: int = bit % 16
+    return (a[limb] >> shift) & 1
+  }
+
+  // base^exp mod p, square-and-multiply over 256 bits.
+  func mod_pow(base: int, exp: int, p: int, out: int) type void {
+    let one: int = zeros(16)
+    one[0] = 1
+    let result: int = zeros(16)
+    let b2: int = zeros(16)
+    let tmp: int = zeros(16)
+    copy16(one, result)
+    copy16(base, b2)
+    let bit: int = 0
+    while bit < 256 {
+      if bit_get(exp, bit) == 1 then {
+        mod_mul(result, b2, p, tmp)
+        copy16(tmp, result)
+      } else { }
+      mod_mul(b2, b2, p, tmp)
+      copy16(tmp, b2)
+      bit += 1
+    }
+    copy16(result, out)
+    free(one)
+    free(result)
+    free(b2)
+    free(tmp)
+  }
+
+  func mod_inv(a: int, p: int, exp: int, out: int) type void {
+    mod_pow(a, exp, p, out)
+  }
+
+  // Jacobian doubling for y^2 = x^3 + 7 (a = 0).
+  func jacobian_double(x1: int, y1: int, z1: int,
+                       x3: int, y3: int, z3: int, p: int) type void {
+    if is_zero16(z1) == 1 then {
+      copy16(x1, x3)
+      copy16(y1, y3)
+      copy16(z1, z3)
+      return
+    }
+    let xx: int = zeros(16)
+    let yy: int = zeros(16)
+    let zz: int = zeros(16)
+    let t: int = zeros(16)
+    let t2: int = zeros(16)
+    let t3: int = zeros(16)
+    let t4: int = zeros(16)
+    let s: int = zeros(16)
+    let m: int = zeros(16)
+    let m2: int = zeros(16)
+    let x3t: int = zeros(16)
+    let y3t: int = zeros(16)
+    let z3t: int = zeros(16)
+    let two_s: int = zeros(16)
+    let eight: int = zeros(16)
+    let yy2: int = zeros(16)
+
+    mod_mul(x1, x1, p, xx)
+    mod_mul(y1, y1, p, yy)
+    mod_mul(z1, z1, p, zz)
+    mod_add(x1, yy, p, t)
+    mod_mul(t, t, p, t2)
+    mod_sub_mod(t2, xx, p, t3)
+    mod_mul(yy, yy, p, yy2)
+    mod_sub_mod(t3, yy2, p, t3)
+    mod_add(t3, t3, p, s)
+    mod_add(xx, xx, p, m2)
+    mod_add(m2, xx, p, m)
+    mod_mul(m, m, p, x3t)
+    mod_add(s, s, p, two_s)
+    mod_sub_mod(x3t, two_s, p, x3t)
+    mod_sub_mod(s, x3t, p, t)
+    mod_mul(m, t, p, t2)
+    copy16(yy2, eight)
+    mod_add(eight, eight, p, t3)
+    mod_add(t3, t3, p, t4)
+    mod_add(t4, t4, p, eight)
+    mod_sub_mod(t2, eight, p, y3t)
+    mod_add(y1, z1, p, t)
+    mod_mul(t, t, p, z3t)
+    mod_sub_mod(z3t, yy, p, z3t)
+    mod_sub_mod(z3t, zz, p, z3t)
+
+    copy16(x3t, x3)
+    copy16(y3t, y3)
+    copy16(z3t, z3)
+    free(xx)
+    free(yy)
+    free(zz)
+    free(t)
+    free(t2)
+    free(t3)
+    free(t4)
+    free(s)
+    free(m)
+    free(m2)
+    free(x3t)
+    free(y3t)
+    free(z3t)
+    free(two_s)
+    free(eight)
+    free(yy2)
+  }
+
+  // Jacobian addition for y^2 = x^3 + 7.
+  func jacobian_add(x1: int, y1: int, z1: int,
+                    x2: int, y2: int, z2: int,
+                    x3: int, y3: int, z3: int, p: int) type void {
+    if is_zero16(z1) == 1 then {
+      copy16(x2, x3)
+      copy16(y2, y3)
+      copy16(z2, z3)
+      return
+    }
+    if is_zero16(z2) == 1 then {
+      copy16(x1, x3)
+      copy16(y1, y3)
+      copy16(z1, z3)
+      return
+    }
+    let z1z1: int = zeros(16)
+    let z2z2: int = zeros(16)
+    let u1: int = zeros(16)
+    let u2: int = zeros(16)
+    let s1: int = zeros(16)
+    let s2: int = zeros(16)
+    let t: int = zeros(16)
+    let t2: int = zeros(16)
+    let h: int = zeros(16)
+    let i: int = zeros(16)
+    let j: int = zeros(16)
+    let r: int = zeros(16)
+    let v: int = zeros(16)
+    let x3t: int = zeros(16)
+    let y3t: int = zeros(16)
+    let z3t: int = zeros(16)
+    let two_v: int = zeros(16)
+    let two_j: int = zeros(16)
+
+    mod_mul(z1, z1, p, z1z1)
+    mod_mul(z2, z2, p, z2z2)
+    mod_mul(x1, z2z2, p, u1)
+    mod_mul(x2, z1z1, p, u2)
+    mod_mul(y1, z2, p, t)
+    mod_mul(t, z2z2, p, s1)
+    mod_mul(y2, z1, p, t)
+    mod_mul(t, z1z1, p, s2)
+
+    if cmp16(u1, u2) == 0 then {
+      if cmp16(s1, s2) == 0 then {
+        jacobian_double(x1, y1, z1, x3, y3, z3, p)
+        return
+      } else {
+        let zero: int = zeros(16)
+        copy16(zero, x3)
+        copy16(zero, y3)
+        copy16(zero, z3)
+        free(zero)
+        return
+      }
+    }
+
+    mod_sub_mod(u2, u1, p, h)
+    mod_mul(h, h, p, i)
+    mod_add(i, i, p, t2)
+    mod_add(t2, t2, p, i)
+    mod_mul(h, i, p, j)
+    mod_sub_mod(s2, s1, p, t)
+    mod_add(t, t, p, r)
+    mod_mul(u1, i, p, v)
+    mod_mul(r, r, p, x3t)
+    mod_add(v, v, p, two_v)
+    mod_sub_mod(x3t, j, p, x3t)
+    mod_sub_mod(x3t, two_v, p, x3)
+    mod_sub_mod(v, x3, p, t)
+    mod_mul(r, t, p, t2)
+    mod_mul(s1, j, p, two_j)
+    mod_add(two_j, two_j, p, two_j)
+    mod_sub_mod(t2, two_j, p, y3)
+    mod_add(z1, z2, p, t)
+    mod_mul(t, t, p, t2)
+    mod_sub_mod(t2, z1z1, p, t2)
+    mod_sub_mod(t2, z2z2, p, t2)
+    mod_mul(t2, h, p, z3)
+    free(z1z1)
+    free(z2z2)
+    free(u1)
+    free(u2)
+    free(s1)
+    free(s2)
+    free(t)
+    free(t2)
+    free(h)
+    free(i)
+    free(j)
+    free(r)
+    free(v)
+    free(x3t)
+    free(y3t)
+    free(z3t)
+    free(two_v)
+    free(two_j)
+  }
+
+  func scalar_mul(d: int, gx: int, gy: int,
+                  ox: int, oy: int, oz: int, p: int) type void {
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let rz: int = zeros(16)
+    let tx: int = zeros(16)
+    let ty: int = zeros(16)
+    let tz: int = zeros(16)
+    let nx: int = zeros(16)
+    let ny: int = zeros(16)
+    let nz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    let az: int = zeros(16)
+    copy16(gx, tx)
+    copy16(gy, ty)
+    tz[0] = 1
+    let bit: int = 255
+    while bit >= 0 {
+      jacobian_double(rx, ry, rz, nx, ny, nz, p)
+      copy16(nx, rx)
+      copy16(ny, ry)
+      copy16(nz, rz)
+      if bit_get(d, bit) == 1 then {
+        jacobian_add(rx, ry, rz, tx, ty, tz, ax, ay, az, p)
+        copy16(ax, rx)
+        copy16(ay, ry)
+        copy16(az, rz)
+      } else { }
+      bit -= 1
+    }
+    copy16(rx, ox)
+    copy16(ry, oy)
+    copy16(rz, oz)
+    free(rx)
+    free(ry)
+    free(rz)
+    free(tx)
+    free(ty)
+    free(tz)
+    free(nx)
+    free(ny)
+    free(nz)
+    free(ax)
+    free(ay)
+    free(az)
+  }
+
+  func to_affine(x: int, y: int, z: int,
+                 ax: int, ay: int, p: int, exp: int) type void {
+    if is_zero16(z) == 1 then {
+      let zero: int = zeros(16)
+      copy16(zero, ax)
+      copy16(zero, ay)
+      free(zero)
+      return
+    }
+    let zi: int = zeros(16)
+    let z2: int = zeros(16)
+    let z3: int = zeros(16)
+    mod_inv(z, p, exp, zi)
+    mod_mul(zi, zi, p, z2)
+    mod_mul(z2, zi, p, z3)
+    mod_mul(x, z2, p, ax)
+    mod_mul(y, z3, p, ay)
+    free(zi)
+    free(z2)
+    free(z3)
+  }
+
+  func sign_ecdsa(d: int, k: int, z: int, gx: int, gy: int,
+                  p: int, n: int, exp_p: int, exp_n: int,
+                  r_out: int, s_out: int) type void {
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let rz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    let rn: int = zeros(16)
+    let t: int = zeros(16)
+    let t2: int = zeros(16)
+    let kinv: int = zeros(16)
+    scalar_mul(k, gx, gy, rx, ry, rz, p)
+    to_affine(rx, ry, rz, ax, ay, p, exp_p)
+    if cmp16(ax, n) >= 0 then {
+      sub16(ax, n, rn)
+    } else {
+      copy16(ax, rn)
+    }
+    mod_mul(rn, d, n, t2)
+    mod_add(z, t2, n, t)
+    mod_inv(k, n, exp_n, kinv)
+    mod_mul(kinv, t, n, s_out)
+    copy16(rn, r_out)
+    free(rx)
+    free(ry)
+    free(rz)
+    free(ax)
+    free(ay)
+    free(rn)
+    free(t)
+    free(t2)
+    free(kinv)
+  }
+
+  func verify_ecdsa(gx: int, gy: int, qx: int, qy: int, z: int,
+                    r: int, s: int, n: int, exp_n: int, p: int,
+                    exp_p: int, out: int) type void {
+    let w: int = zeros(16)
+    let u1: int = zeros(16)
+    let u2: int = zeros(16)
+    let r1x: int = zeros(16)
+    let r1y: int = zeros(16)
+    let r1z: int = zeros(16)
+    let r2x: int = zeros(16)
+    let r2y: int = zeros(16)
+    let r2z: int = zeros(16)
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let rz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    let rn: int = zeros(16)
+    let zero: int = zeros(16)
+    let one: int = zeros(16)
+    one[0] = 1
+    mod_inv(s, n, exp_n, w)
+    mod_mul(z, w, n, u1)
+    mod_mul(r, w, n, u2)
+    scalar_mul(u1, gx, gy, r1x, r1y, r1z, p)
+    scalar_mul(u2, qx, qy, r2x, r2y, r2z, p)
+    jacobian_add(r1x, r1y, r1z, r2x, r2y, r2z, rx, ry, rz, p)
+    to_affine(rx, ry, rz, ax, ay, p, exp_p)
+    if cmp16(ax, n) >= 0 then {
+      sub16(ax, n, rn)
+    } else {
+      copy16(ax, rn)
+    }
+    if cmp16(rn, r) == 0 then {
+      copy16(one, out)
+    } else {
+      copy16(zero, out)
+    }
+    free(w)
+    free(u1)
+    free(u2)
+    free(r1x)
+    free(r1y)
+    free(r1z)
+    free(r2x)
+    free(r2y)
+    free(r2z)
+    free(rx)
+    free(ry)
+    free(rz)
+    free(ax)
+    free(ay)
+    free(rn)
+    free(zero)
+    free(one)
+  }
+
+  func print16(a: int) type void {
+    let i: int = 0
+    while i < 16 {
+      print_int(a[i])
+      print(" ")
+      i += 1
+    }
+    print("\n")
+  }
+
+}

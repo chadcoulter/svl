@@ -1,0 +1,45 @@
+// ECDSA public-key recovery for a 1,000,001-digit message hash.
+//
+// z = 10^1000000.  The deferred-log tiny_math library represents it exactly
+// as log10(z) = 1000000 (integer log, low 224 bits zero).  The recovery needs
+// z mod n; for a pure power of ten that is 10^E mod n, obtained by shifting
+// the log's integer part out and running a 256-bit mod_pow.  The ordinary
+// secp256k1 recovery then runs on the reduced hash.
+//
+// This is a synthetic test vector: D and K are random stand-ins, not a wallet.
+import "secp256k1_recover.svl"
+import "tiny_svl_lib.svl"
+
+module secp256k1_pk_recover_huge_z {
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let n: int = [16705, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let exp_p: int = [64557, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let exp_n: int = [16703, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let exp4: int = [65292, 49151, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 16383]
+    let r: int = [65179, 21551, 23831, 19923, 10131, 61445, 64161, 14485, 55867, 8088, 57244, 3802, 32189, 1125, 56811, 35042]
+    let s: int = [61393, 30346, 25109, 52776, 58577, 62099, 12226, 19740, 20107, 26887, 42957, 38201, 39347, 2318, 15393, 36050]
+    let e: int = [16960, 15, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let z_log: Log = log_from_parts(0, e)
+    let e_full: int = zeros(16)
+    shr_const(z_log.mag, 224, e_full)
+    let ten: int = zeros(16)
+    ten[0] = 10
+    let zn: int = zeros(16)
+    mod_pow(ten, e_full, n, zn)
+    let qx: int = zeros(16)
+    let qy: int = zeros(16)
+    let ok: int = recover_pubkey(gx, gy, zn, r, s, n, exp_p, exp_n, p, exp4, qx, qy)
+    print("E (log10 z): "); print_int(e[0]); print(" "); print_int(e[1]); print("\n")
+    print("RECOVER OK: "); print_int(ok); print("\n")
+    print("QX "); print16(qx); print("\n")
+    print("QY "); print16(qy); print("\n")
+    let v: int = zeros(16)
+    verify_ecdsa(gx, gy, qx, qy, zn, r, s, n, exp_n, p, exp_p, v)
+    print("SIG VERIFY: "); print_int(v[0]); print("\n")
+    if ok == 1 && v[0] == 1 then { print("RESULT OK\n") } else { print("RESULT FAIL\n") }
+    return 0
+  }
+}

@@ -1,0 +1,594 @@
+// secp256k1 ECDSA library with public-key recovery, self-contained.
+//
+// This bundles the 16-limb EC primitives, scalar multiplication, ECDSA
+// sign/verify, and the recovery routine from secp256k1_recover.svl so a
+// single import provides everything needed for the recovery demo.
+// The original secp256k1_lib.svl remains the reusable core for the other
+// examples; this file is the recovery bundle.
+
+module secp256k1_recover {
+
+  func copy16(a: int, out: int) type void {
+    let i: int = 0
+    while i < 16 {
+      out[i] = a[i]
+      i += 1
+    }
+  }
+
+  func is_zero16(a: int) type int {
+    let i: int = 0
+    while i < 16 {
+      if a[i] != 0 then { return 0 } else { }
+      i += 1
+    }
+    return 1
+  }
+
+  func cmp16(a: int, b: int) type int {
+    let i: int = 15
+    while i >= 0 {
+      if a[i] > b[i] then { return 1 } else { }
+      if a[i] < b[i] then { return -1 } else { }
+      i -= 1
+    }
+    return 0
+  }
+
+  func add16(a: int, b: int, out: int) type void {
+    let carry: int = 0
+    let i: int = 0
+    while i < 16 {
+      let s: int = a[i] + b[i] + carry
+      out[i] = s & 65535
+      carry = s >> 16
+      i += 1
+    }
+  }
+
+  func sub16(a: int, b: int, out: int) type void {
+    let borrow: int = 0
+    let i: int = 0
+    while i < 16 {
+      let t: int = a[i] - b[i] - borrow
+      if t < 0 then {
+        out[i] = t + 65536
+        borrow = 1
+      } else {
+        out[i] = t
+        borrow = 0
+      }
+      i += 1
+    }
+  }
+
+  // (a + b) mod p, for a,b < p.  out may alias a or b.
+  func mod_add(a: int, b: int, p: int, out: int) type void {
+    let carry: int = 0
+    let i: int = 0
+    while i < 16 {
+      let s: int = a[i] + b[i] + carry
+      out[i] = s & 65535
+      carry = s >> 16
+      i += 1
+    }
+    if carry == 1 then {
+      // The low 256 bits are the 16-limb sum; subtract p modulo 2^256.
+      // The final borrow is the discarded 2^256 bit.
+      let borrow: int = 0
+      let j: int = 0
+      while j < 16 {
+        let t: int = out[j] - p[j] - borrow
+        if t < 0 then {
+          out[j] = t + 65536
+          borrow = 1
+        } else {
+          out[j] = t
+          borrow = 0
+        }
+        j += 1
+      }
+    } else {
+      if cmp16(out, p) >= 0 then {
+        sub16(out, p, out)
+      } else { }
+    }
+  }
+
+  // (a - b) mod p; works when a < b by adding p-b.
+  func mod_sub_mod(a: int, b: int, p: int, out: int) type void {
+    if cmp16(a, b) >= 0 then {
+      sub16(a, b, out)
+    } else {
+      let t: int = zeros(16)
+      sub16(p, b, t)
+      add16(a, t, out)
+    }
+  }
+
+  // a*b mod p by double-and-add over the 256 bits of b.
+  func mod_mul(a: int, b: int, p: int, out: int) type void {
+    let r: int = zeros(16)
+    let t: int = zeros(16)
+    copy16(a, t)
+    let limb: int = 0
+    while limb < 16 {
+      let bv: int = b[limb]
+      let bit: int = 0
+      while bit < 16 {
+        if ((bv >> bit) & 1) == 1 then {
+          mod_add(r, t, p, r)
+        } else { }
+        mod_add(t, t, p, t)
+        bit += 1
+      }
+      limb += 1
+    }
+    copy16(r, out)
+  }
+
+  func bit_get(a: int, bit: int) type int {
+    let limb: int = bit / 16
+    let shift: int = bit % 16
+    return (a[limb] >> shift) & 1
+  }
+
+  // base^exp mod p, square-and-multiply over 256 bits.
+  func mod_pow(base: int, exp: int, p: int, out: int) type void {
+    let one: int = zeros(16)
+    one[0] = 1
+    let result: int = zeros(16)
+    let b2: int = zeros(16)
+    let tmp: int = zeros(16)
+    copy16(one, result)
+    copy16(base, b2)
+    let bit: int = 0
+    while bit < 256 {
+      if bit_get(exp, bit) == 1 then {
+        mod_mul(result, b2, p, tmp)
+        copy16(tmp, result)
+      } else { }
+      mod_mul(b2, b2, p, tmp)
+      copy16(tmp, b2)
+      bit += 1
+    }
+    copy16(result, out)
+  }
+
+  func mod_inv(a: int, p: int, exp: int, out: int) type void {
+    mod_pow(a, exp, p, out)
+  }
+
+  // Jacobian doubling for y^2 = x^3 + 7 (a = 0).
+  func jacobian_double(x1: int, y1: int, z1: int,
+                       x3: int, y3: int, z3: int, p: int) type void {
+    if is_zero16(z1) == 1 then {
+      copy16(x1, x3)
+      copy16(y1, y3)
+      copy16(z1, z3)
+      return
+    }
+    let xx: int = zeros(16)
+    let yy: int = zeros(16)
+    let zz: int = zeros(16)
+    let t: int = zeros(16)
+    let t2: int = zeros(16)
+    let t3: int = zeros(16)
+    let t4: int = zeros(16)
+    let s: int = zeros(16)
+    let m: int = zeros(16)
+    let m2: int = zeros(16)
+    let x3t: int = zeros(16)
+    let y3t: int = zeros(16)
+    let z3t: int = zeros(16)
+    let two_s: int = zeros(16)
+    let eight: int = zeros(16)
+    let yy2: int = zeros(16)
+
+    mod_mul(x1, x1, p, xx)
+    mod_mul(y1, y1, p, yy)
+    mod_mul(z1, z1, p, zz)
+    mod_add(x1, yy, p, t)
+    mod_mul(t, t, p, t2)
+    mod_sub_mod(t2, xx, p, t3)
+    mod_mul(yy, yy, p, yy2)
+    mod_sub_mod(t3, yy2, p, t3)
+    mod_add(t3, t3, p, s)
+    mod_add(xx, xx, p, m2)
+    mod_add(m2, xx, p, m)
+    mod_mul(m, m, p, x3t)
+    mod_add(s, s, p, two_s)
+    mod_sub_mod(x3t, two_s, p, x3t)
+    mod_sub_mod(s, x3t, p, t)
+    mod_mul(m, t, p, t2)
+    copy16(yy2, eight)
+    mod_add(eight, eight, p, t3)
+    mod_add(t3, t3, p, t4)
+    mod_add(t4, t4, p, eight)
+    mod_sub_mod(t2, eight, p, y3t)
+    mod_add(y1, z1, p, t)
+    mod_mul(t, t, p, z3t)
+    mod_sub_mod(z3t, yy, p, z3t)
+    mod_sub_mod(z3t, zz, p, z3t)
+
+    copy16(x3t, x3)
+    copy16(y3t, y3)
+    copy16(z3t, z3)
+  }
+
+  // Jacobian addition for y^2 = x^3 + 7.
+  func jacobian_add(x1: int, y1: int, z1: int,
+                    x2: int, y2: int, z2: int,
+                    x3: int, y3: int, z3: int, p: int) type void {
+    if is_zero16(z1) == 1 then {
+      copy16(x2, x3)
+      copy16(y2, y3)
+      copy16(z2, z3)
+      return
+    }
+    if is_zero16(z2) == 1 then {
+      copy16(x1, x3)
+      copy16(y1, y3)
+      copy16(z1, z3)
+      return
+    }
+    let z1z1: int = zeros(16)
+    let z2z2: int = zeros(16)
+    let u1: int = zeros(16)
+    let u2: int = zeros(16)
+    let s1: int = zeros(16)
+    let s2: int = zeros(16)
+    let t: int = zeros(16)
+    let t2: int = zeros(16)
+    let h: int = zeros(16)
+    let i: int = zeros(16)
+    let j: int = zeros(16)
+    let r: int = zeros(16)
+    let v: int = zeros(16)
+    let x3t: int = zeros(16)
+    let y3t: int = zeros(16)
+    let z3t: int = zeros(16)
+    let two_v: int = zeros(16)
+    let two_j: int = zeros(16)
+
+    mod_mul(z1, z1, p, z1z1)
+    mod_mul(z2, z2, p, z2z2)
+    mod_mul(x1, z2z2, p, u1)
+    mod_mul(x2, z1z1, p, u2)
+    mod_mul(y1, z2, p, t)
+    mod_mul(t, z2z2, p, s1)
+    mod_mul(y2, z1, p, t)
+    mod_mul(t, z1z1, p, s2)
+
+    if cmp16(u1, u2) == 0 then {
+      if cmp16(s1, s2) == 0 then {
+        jacobian_double(x1, y1, z1, x3, y3, z3, p)
+        return
+      } else {
+        let zero: int = zeros(16)
+        copy16(zero, x3)
+        copy16(zero, y3)
+        copy16(zero, z3)
+        return
+      }
+    }
+
+    mod_sub_mod(u2, u1, p, h)
+    mod_mul(h, h, p, i)
+    mod_add(i, i, p, t2)
+    mod_add(t2, t2, p, i)
+    mod_mul(h, i, p, j)
+    mod_sub_mod(s2, s1, p, t)
+    mod_add(t, t, p, r)
+    mod_mul(u1, i, p, v)
+    mod_mul(r, r, p, x3t)
+    mod_add(v, v, p, two_v)
+    mod_sub_mod(x3t, j, p, x3t)
+    mod_sub_mod(x3t, two_v, p, x3)
+    mod_sub_mod(v, x3, p, t)
+    mod_mul(r, t, p, t2)
+    mod_mul(s1, j, p, two_j)
+    mod_add(two_j, two_j, p, two_j)
+    mod_sub_mod(t2, two_j, p, y3)
+    mod_add(z1, z2, p, t)
+    mod_mul(t, t, p, t2)
+    mod_sub_mod(t2, z1z1, p, t2)
+    mod_sub_mod(t2, z2z2, p, t2)
+    mod_mul(t2, h, p, z3)
+  }
+
+  func scalar_mul(d: int, gx: int, gy: int,
+                  ox: int, oy: int, oz: int, p: int) type void {
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let rz: int = zeros(16)
+    let tx: int = zeros(16)
+    let ty: int = zeros(16)
+    let tz: int = zeros(16)
+    copy16(gx, tx)
+    copy16(gy, ty)
+    tz[0] = 1
+    let bit: int = 255
+    while bit >= 0 {
+      let nx: int = zeros(16)
+      let ny: int = zeros(16)
+      let nz: int = zeros(16)
+      jacobian_double(rx, ry, rz, nx, ny, nz, p)
+      copy16(nx, rx)
+      copy16(ny, ry)
+      copy16(nz, rz)
+      if bit_get(d, bit) == 1 then {
+        let ax: int = zeros(16)
+        let ay: int = zeros(16)
+        let az: int = zeros(16)
+        jacobian_add(rx, ry, rz, tx, ty, tz, ax, ay, az, p)
+        copy16(ax, rx)
+        copy16(ay, ry)
+        copy16(az, rz)
+      } else { }
+      bit -= 1
+    }
+    copy16(rx, ox)
+    copy16(ry, oy)
+    copy16(rz, oz)
+  }
+
+  func to_affine(x: int, y: int, z: int,
+                 ax: int, ay: int, p: int, exp: int) type void {
+    if is_zero16(z) == 1 then {
+      let zero: int = zeros(16)
+      copy16(zero, ax)
+      copy16(zero, ay)
+      return
+    }
+    let zi: int = zeros(16)
+    let z2: int = zeros(16)
+    let z3: int = zeros(16)
+    mod_inv(z, p, exp, zi)
+    mod_mul(zi, zi, p, z2)
+    mod_mul(z2, zi, p, z3)
+    mod_mul(x, z2, p, ax)
+    mod_mul(y, z3, p, ay)
+  }
+
+  func sign_ecdsa(d: int, k: int, z: int, gx: int, gy: int,
+                  p: int, n: int, exp_p: int, exp_n: int,
+                  r_out: int, s_out: int) type void {
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let rz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    let rn: int = zeros(16)
+    let t: int = zeros(16)
+    let t2: int = zeros(16)
+    let kinv: int = zeros(16)
+    scalar_mul(k, gx, gy, rx, ry, rz, p)
+    to_affine(rx, ry, rz, ax, ay, p, exp_p)
+    if cmp16(ax, n) >= 0 then {
+      sub16(ax, n, rn)
+    } else {
+      copy16(ax, rn)
+    }
+    mod_mul(rn, d, n, t2)
+    mod_add(z, t2, n, t)
+    mod_inv(k, n, exp_n, kinv)
+    mod_mul(kinv, t, n, s_out)
+    copy16(rn, r_out)
+  }
+
+  func verify_ecdsa(gx: int, gy: int, qx: int, qy: int, z: int,
+                    r: int, s: int, n: int, exp_n: int, p: int,
+                    exp_p: int, out: int) type void {
+    let w: int = zeros(16)
+    let u1: int = zeros(16)
+    let u2: int = zeros(16)
+    let r1x: int = zeros(16)
+    let r1y: int = zeros(16)
+    let r1z: int = zeros(16)
+    let r2x: int = zeros(16)
+    let r2y: int = zeros(16)
+    let r2z: int = zeros(16)
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let rz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    let rn: int = zeros(16)
+    let zero: int = zeros(16)
+    let one: int = zeros(16)
+    one[0] = 1
+    mod_inv(s, n, exp_n, w)
+    mod_mul(z, w, n, u1)
+    mod_mul(r, w, n, u2)
+    scalar_mul(u1, gx, gy, r1x, r1y, r1z, p)
+    scalar_mul(u2, qx, qy, r2x, r2y, r2z, p)
+    jacobian_add(r1x, r1y, r1z, r2x, r2y, r2z, rx, ry, rz, p)
+    to_affine(rx, ry, rz, ax, ay, p, exp_p)
+    if cmp16(ax, n) >= 0 then {
+      sub16(ax, n, rn)
+    } else {
+      copy16(ax, rn)
+    }
+    if cmp16(rn, r) == 0 then {
+      copy16(one, out)
+    } else {
+      copy16(zero, out)
+    }
+  }
+
+  func print16(a: int) type void {
+    let i: int = 0
+    while i < 16 {
+      print_int(a[i])
+      print(" ")
+      i += 1
+    }
+    print("\n")
+  }
+
+// True when (x, y) satisfies y^2 = x^3 + 7 (mod p).  The square-root
+// helper returns a value even when no root exists, so the recovery must
+// verify the curve equation before trusting the reconstructed R point.
+func curve_point_ok(x: int, y: int, p: int) type int {
+  let x2: int = zeros(16)
+  let x3: int = zeros(16)
+  let rhs: int = zeros(16)
+  let lhs: int = zeros(16)
+  let seven: int = zeros(16)
+  seven[0] = 7
+  mod_mul(x, x, p, x2)
+  mod_mul(x2, x, p, x3)
+  mod_add(x3, seven, p, rhs)
+  mod_mul(y, y, p, lhs)
+  if cmp16(lhs, rhs) == 0 then { return 1 }
+  return 0
+}
+
+func recover_candidate(rx: int, ry: int, gx: int, gy: int, z: int,
+                       r: int, s: int, n: int, exp_p: int, exp_n: int,
+                       p: int, qx: int, qy: int) type int {
+  if curve_point_ok(rx, ry, p) == 0 then { return 0 }
+  let sx: int = zeros(16)
+    let sy: int = zeros(16)
+    let sz: int = zeros(16)
+    let zx: int = zeros(16)
+    let zy: int = zeros(16)
+    let zz: int = zeros(16)
+    let pz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    let az: int = zeros(16)
+    let axa: int = zeros(16)
+    let aya: int = zeros(16)
+    let rinv: int = zeros(16)
+    let qjx: int = zeros(16)
+    let qjy: int = zeros(16)
+    let qjz: int = zeros(16)
+    let qax: int = zeros(16)
+    let qay: int = zeros(16)
+    let ok: int = zeros(16)
+
+    scalar_mul(s, rx, ry, sx, sy, sz, p)
+    scalar_mul(z, gx, gy, zx, zy, zz, p)
+    mod_sub_mod(p, zy, p, pz)
+    jacobian_add(sx, sy, sz, zx, pz, zz, ax, ay, az, p)
+    mod_inv(r, n, exp_n, rinv)
+    to_affine(ax, ay, az, axa, aya, p, exp_p)
+    scalar_mul(rinv, axa, aya, qjx, qjy, qjz, p)
+    to_affine(qjx, qjy, qjz, qax, qay, p, exp_p)
+    verify_ecdsa(gx, gy, qax, qay, z, r, s, n, exp_n, p, exp_p, ok)
+    if ok[0] == 1 then {
+      copy16(qax, qx)
+      copy16(qay, qy)
+      return 1
+    }
+    return 0
+  }
+
+  func recover_pubkey(gx: int, gy: int, z: int, r: int, s: int,
+                      n: int, exp_p: int, exp_n: int, p: int, exp4: int,
+                      qx: int, qy: int) type int {
+    let rx: int = zeros(16)
+    let ry: int = zeros(16)
+    let ry2: int = zeros(16)
+    let x2: int = zeros(16)
+    let x37: int = zeros(16)
+    let seven: int = zeros(16)
+    let res: int = 0
+    seven[0] = 7
+
+    // Candidate R.x = r.
+    copy16(r, rx)
+    mod_mul(rx, rx, p, x2)
+    mod_mul(x2, rx, p, x37)
+    mod_add(x37, seven, p, x37)
+    mod_pow(x37, exp4, p, ry)
+    res = recover_candidate(rx, ry, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+    if res == 1 then { return 1 }
+    mod_sub_mod(p, ry, p, ry2)
+    res = recover_candidate(rx, ry2, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+    if res == 1 then { return 1 }
+
+    // Candidate R.x = (r + n) mod p.
+    mod_add(r, n, p, rx)
+    mod_mul(rx, rx, p, x2)
+    mod_mul(x2, rx, p, x37)
+    mod_add(x37, seven, p, x37)
+    mod_pow(x37, exp4, p, ry)
+    res = recover_candidate(rx, ry, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+    if res == 1 then { return 1 }
+    mod_sub_mod(p, ry, p, ry2)
+    res = recover_candidate(rx, ry2, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+    if res == 1 then { return 1 }
+
+    return 0
+  }
+
+  func recover_candidate_parity(rx: int, parity: int, gx: int, gy: int, z: int,
+                               r: int, s: int, n: int, exp_p: int, exp_n: int,
+                               p: int, exp4: int, qx: int, qy: int) type int {
+    let ry: int = zeros(16)
+    let ry2: int = zeros(16)
+    let x2: int = zeros(16)
+    let x37: int = zeros(16)
+    let seven: int = zeros(16)
+    let res: int = 0
+    seven[0] = 7
+    mod_mul(rx, rx, p, x2)
+    mod_mul(x2, rx, p, x37)
+    mod_add(x37, seven, p, x37)
+    mod_pow(x37, exp4, p, ry)
+    if parity == 0 then {
+      if ry[0] % 2 == 0 then {
+        res = recover_candidate(rx, ry, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+      } else {
+        mod_sub_mod(p, ry, p, ry2)
+        res = recover_candidate(rx, ry2, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+      }
+    } else {
+      if ry[0] % 2 == 1 then {
+        res = recover_candidate(rx, ry, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+      } else {
+        mod_sub_mod(p, ry, p, ry2)
+        res = recover_candidate(rx, ry2, gx, gy, z, r, s, n, exp_p, exp_n, p, qx, qy)
+      }
+    }
+    return res
+  }
+
+  func recover_pubkey_v(gx: int, gy: int, z: int, r: int, s: int, v: int,
+                      n: int, exp_p: int, exp_n: int, p: int, exp4: int,
+                      qx: int, qy: int) type int {
+    let rx: int = zeros(16)
+    let res: int = 0
+    if r < 1 then { return 0 }
+    if r >= n then { return 0 }
+    if s < 1 then { return 0 }
+    if s >= n then { return 0 }
+    if v < 0 then { return 0 }
+    if v > 3 then { return 0 }
+    if v == 0 then {
+      copy16(r, rx)
+      res = recover_candidate_parity(rx, 0, gx, gy, z, r, s, n, exp_p, exp_n, p, exp4, qx, qy)
+    } else {
+      if v == 1 then {
+        copy16(r, rx)
+        res = recover_candidate_parity(rx, 1, gx, gy, z, r, s, n, exp_p, exp_n, p, exp4, qx, qy)
+      } else {
+        if v == 2 then {
+          mod_add(r, n, p, rx)
+          res = recover_candidate_parity(rx, 0, gx, gy, z, r, s, n, exp_p, exp_n, p, exp4, qx, qy)
+        } else {
+          if v == 3 then {
+            mod_add(r, n, p, rx)
+            res = recover_candidate_parity(rx, 1, gx, gy, z, r, s, n, exp_p, exp_n, p, exp4, qx, qy)
+          }
+        }
+      }
+    }
+    if res == 1 then { return 1 }
+    return 0
+  }
+
+}

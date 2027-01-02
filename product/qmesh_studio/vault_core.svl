@@ -1,0 +1,269 @@
+// Vault core: GF(256) Reed-Solomon parity and reconstruction.
+//
+// The host supplies the GF(exp/log) tables, the 8x6 Vandermonde generator
+// matrix, the encoded data blocks, and the missing/available shard layout.
+// This module owns the erasure math: parity computation, Gauss-Jordan solve,
+// and reconstruction of missing shards.  The h86v2 certified codec and the
+// AES/HKDF/SHA-256 engines remain host-side.
+
+module vault_core {
+  func gf_mul(a: int, b: int, ge: [int], gl: [int]) type int {
+    let r: int = 0
+    if a != 0 && b != 0 then {
+      r = ge[gl[a] + gl[b]]
+    } else {
+      r = 0
+    }
+    return r
+  }
+
+  func gf_inv(a: int, ge: [int], gl: [int]) type int {
+    let r: int = 0
+    if a != 0 then {
+      r = ge[255 - gl[a]]
+    } else {
+      r = 0
+    }
+    return r
+  }
+
+  func gf_pow(a: int, e: int, ge: [int], gl: [int]) type int {
+    let r: int = 0
+    if a == 0 then {
+      if e == 0 then {
+        r = 1
+      } else {
+        r = 0
+      }
+    } else {
+      r = ge[(gl[a] * e) % 255]
+    }
+    return r
+  }
+
+  // g[i*ndata + j] = (i+1)^j for i in 0..nshards-1, j in 0..ndata-1.
+  func build_g(g: [int], nshards: int, ndata: int, ge: [int], gl: [int]) type void {
+    let i: int = 0
+    while i < nshards {
+      let j: int = 0
+      while j < ndata {
+        g[i * ndata + j] = gf_pow(i + 1, j, ge, gl)
+        j += 1
+      }
+      i += 1
+    }
+  }
+
+  // data: ndata*blocklen bytes; g: nshards*ndata GF entries; out: nparity*blocklen.
+  func compute_parity(data: [int], ndata: int, blocklen: int,
+                      g: [int], nshards: int, ndata_cols: int,
+                      ge: [int], gl: [int], out: [int]) type int {
+    let r: int = 0
+    while r < nshards - ndata {
+      let b: int = 0
+      while b < blocklen {
+        let v: int = 0
+        let j: int = 0
+        while j < ndata {
+          v = v ^ gf_mul(g[(ndata + r) * ndata_cols + j], data[j * blocklen + b], ge, gl)
+          j += 1
+        }
+        out[r * blocklen + b] = v
+        b += 1
+      }
+      r += 1
+    }
+    return nshards - ndata
+  }
+
+  // Gauss-Jordan on a flattened n*n matrix a, rhs n, solution out n.
+  // Returns 1 on success, 0 if singular.
+  func solve_out(out: [int], a: [int], rhs: [int], n: int,
+                 ge: [int], gl: [int]) type int {
+    let col: int = 0
+    while col < n {
+      let piv: int = -1
+      let r: int = col
+      while r < n {
+        if a[r * n + col] != 0 then {
+          piv = r
+        } else {
+        }
+        r += 1
+      }
+      if piv < 0 then {
+        return 0
+      } else {
+      }
+      let c: int = 0
+      while c < n {
+        let t: int = a[col * n + c]
+        a[col * n + c] = a[piv * n + c]
+        a[piv * n + c] = t
+        c += 1
+      }
+      let tr: int = rhs[col]
+      rhs[col] = rhs[piv]
+      rhs[piv] = tr
+      let inv: int = gf_inv(a[col * n + col], ge, gl)
+      c = 0
+      while c < n {
+        a[col * n + c] = gf_mul(a[col * n + c], inv, ge, gl)
+        c += 1
+      }
+      rhs[col] = gf_mul(rhs[col], inv, ge, gl)
+      let r2: int = 0
+      while r2 < n {
+        if r2 != col then {
+          let f: int = a[r2 * n + col]
+          if f != 0 then {
+            c = 0
+            while c < n {
+              a[r2 * n + c] = a[r2 * n + c] ^ gf_mul(f, a[col * n + c], ge, gl)
+              c += 1
+            }
+            rhs[r2] = rhs[r2] ^ gf_mul(f, rhs[col], ge, gl)
+          } else {
+          }
+        } else {
+        }
+        r2 += 1
+      }
+      col += 1
+    }
+    let i: int = 0
+    while i < n {
+      out[i] = rhs[i]
+      i += 1
+    }
+    return 1
+  }
+
+  // Rebuild the nmissing missing shards from the first 6 available shards.
+  // missing/avail_idx: shard indices; avail_blocks: navail*blocklen bytes;
+  // g: nshards*ndata; out_missing: nmissing*blocklen.
+  // scratch_a: 36, scratch_x: 6, scratch_rhs: 6.  Returns 1 on success.
+  func recover_missing(missing: [int], nmissing: int, avail_idx: [int], navail: int,
+                       avail_blocks: [int], blocklen: int, g: [int],
+                       nshards: int, ndata: int, ge: [int], gl: [int],
+                       scratch_a: [int], scratch_x: [int], scratch_rhs: [int],
+                       out_missing: [int]) type int {
+    if navail < 6 || nmissing == 0 then {
+      return 0
+    } else {
+    }
+    let b: int = 0
+    while b < blocklen {
+      let row: int = 0
+      while row < 6 {
+        let idx: int = avail_idx[row]
+        let col: int = 0
+        while col < 6 {
+          if idx < ndata then {
+            if idx == col then {
+              scratch_a[row * 6 + col] = 1
+            } else {
+              scratch_a[row * 6 + col] = 0
+            }
+          } else {
+            scratch_a[row * 6 + col] = g[idx * ndata + col]
+          }
+          col += 1
+        }
+        scratch_rhs[row] = avail_blocks[row * blocklen + b]
+        row += 1
+      }
+      if solve_out(scratch_x, scratch_a, scratch_rhs, 6, ge, gl) == 0 then {
+        return 0
+      } else {
+      }
+      let m: int = 0
+      while m < nmissing {
+        let idx2: int = missing[m]
+        if idx2 < ndata then {
+          out_missing[m * blocklen + b] = scratch_x[idx2]
+        } else {
+          let v: int = 0
+          let j: int = 0
+          while j < ndata {
+            v = v ^ gf_mul(g[idx2 * ndata + j], scratch_x[j], ge, gl)
+            j += 1
+          }
+          out_missing[m * blocklen + b] = v
+        }
+        m += 1
+      }
+      b += 1
+    }
+    return 1
+  }
+
+  // BB84 sift.  a/ab/bb/bob are n-bit arrays (0/1).  kept receives Alice's
+  // bits for matching bases; stats[0] = kept count, stats[1] = errors.
+  func bb84_sift(a: [int], ab: [int], bb: [int], bob: [int],
+                 kept: [int], stats: [int]) type int {
+    let n: int = len(a)
+    let k: int = 0
+    let e: int = 0
+    let i: int = 0
+    while i < n {
+      if ab[i] == bb[i] then {
+        kept[k] = a[i]
+        if a[i] != bob[i] then {
+          e = e + 1
+        } else {
+        }
+        k = k + 1
+      } else {
+      }
+      i += 1
+    }
+    stats[0] = k
+    stats[1] = e
+    return k
+  }
+
+  // Binary Toeplitz parity: out[i] = XOR_j (t[i+j] & bits[j]), with t of
+  // length n+m-1.  The old 2m-1 vector was only valid for n <= m; this is
+  // the general n-column form.
+  func toeplitz_extract(bits: [int], t: [int], out: [int], m: int, n: int) type int {
+    let i: int = 0
+    while i < m {
+      let p: int = 0
+      let j: int = 0
+      while j < n {
+        if t[i + j] != 0 && bits[j] != 0 then {
+          p = p ^ 1
+        } else {
+        }
+        j += 1
+      }
+      out[i] = p
+      i += 1
+    }
+    return m
+  }
+
+  // Pack n bits into ceil(n/8) bytes, MSB first.
+  func bits_to_bytes(out: [int], bits: [int], n: int, nbytes: int) type int {
+    let i: int = 0
+    while i < nbytes {
+      let v: int = 0
+      let b: int = 0
+      while b < 8 {
+        let j: int = i * 8 + b
+        if j < n then {
+          if bits[j] != 0 then {
+            v = v + (1 << (7 - b))
+          } else {
+          }
+        } else {
+        }
+        b += 1
+      }
+      out[i] = v
+      i += 1
+    }
+    return nbytes
+  }
+}

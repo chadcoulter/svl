@@ -1,0 +1,400 @@
+module qnn {
+  extern "c" func vnp_log(x: float) type float
+
+  func apply_ry(s: [float], q: int, theta: float) type void {
+    let Q: int = 12
+    let N: int = 1 << Q
+    let step: int = 1 << (Q - 1 - q)
+    let c: float = cos_f64(theta * 0.5)
+    let sn: float = sin_f64(theta * 0.5)
+    let base: int = 0
+    while base < N {
+      let i: int = 0
+      while i < step {
+        let a: int = base + i
+        let b: int = a + step
+        let ra: float = s[a]
+        let ia: float = s[N + a]
+        let rb: float = s[b]
+        let ib: float = s[N + b]
+        s[a] = c * ra - sn * rb
+        s[N + a] = c * ia - sn * ib
+        s[b] = sn * ra + c * rb
+        s[N + b] = sn * ia + c * ib
+        i += 1
+      }
+      base += 2 * step
+    }
+  }
+
+  func apply_rz(s: [float], q: int, theta: float) type void {
+    let Q: int = 12
+    let N: int = 1 << Q
+    let step: int = 1 << (Q - 1 - q)
+    let c: float = cos_f64(theta * 0.5)
+    let sn: float = sin_f64(theta * 0.5)
+    let base: int = 0
+    while base < N {
+      let i: int = 0
+      while i < step {
+        let a: int = base + i
+        let b: int = a + step
+        let ra: float = s[a]
+        let ia: float = s[N + a]
+        let rb: float = s[b]
+        let ib: float = s[N + b]
+        s[a] = c * ra + sn * rb
+        s[N + a] = c * ia + sn * ib
+        s[b] = -sn * ra + c * rb
+        s[N + b] = -sn * ia + c * ib
+        i += 1
+      }
+      base += 2 * step
+    }
+  }
+
+  func apply_cnot(s: [float], ctl: int, tgt: int) type void {
+    let Q: int = 12
+    let N: int = 1 << Q
+    let step: int = 1 << tgt
+    let mask: int = 1 << ctl
+    let base: int = 0
+    while base < N {
+      let i: int = 0
+      while i < step {
+        let a: int = base + i
+        if (a & mask) == 0 then {
+          let b: int = a + step
+          let ra: float = s[a]
+          let ia: float = s[N + a]
+          let rb: float = s[b]
+          let ib: float = s[N + b]
+          s[a] = rb
+          s[N + a] = ib
+          s[b] = ra
+          s[N + b] = ia
+        }
+        i += 1
+      }
+      base += 2 * step
+    }
+  }
+
+  func adjoint_cnot(g: [float], ctl: int, tgt: int) type void {
+    let Q: int = 12
+    let N: int = 1 << Q
+    let step: int = 1 << tgt
+    let mask: int = 1 << ctl
+    let base: int = 0
+    while base < N {
+      let i: int = 0
+      while i < step {
+        let a: int = base + i
+        if (a & mask) == 0 then {
+          let b: int = a + step
+          let ra: float = g[a]
+          let ia: float = g[N + a]
+          let rb: float = g[b]
+          let ib: float = g[N + b]
+          g[a] = rb
+          g[N + a] = ib
+          g[b] = ra
+          g[N + b] = ia
+        }
+        i += 1
+      }
+      base += 2 * step
+    }
+  }
+
+  func adjoint_rot(g: [float], q: int, theta: float, kind: int) type void {
+    let Q: int = 12
+    let N: int = 1 << Q
+    let step: int = 1 << (Q - 1 - q)
+    let c: float = cos_f64(theta * 0.5)
+    let sn: float = sin_f64(theta * 0.5)
+    let base: int = 0
+    while base < N {
+      let i: int = 0
+      while i < step {
+        let a: int = base + i
+        let b: int = a + step
+        let gr: float = g[a]
+        let gi: float = g[N + a]
+        let gb: float = g[b]
+        let gbi: float = g[N + b]
+        let ngr: float = 0.0
+        let ngb: float = 0.0
+        let ngi: float = 0.0
+        let ngbi: float = 0.0
+        if kind == 0 then {
+          ngr = c * gr + sn * gb
+          ngb = -sn * gr + c * gb
+          ngi = c * gi + sn * gbi
+          ngbi = -sn * gi + c * gbi
+        } else {
+          ngr = c * gr - sn * gb
+          ngb = sn * gr + c * gb
+          ngi = c * gi - sn * gbi
+          ngbi = sn * gi + c * gbi
+        }
+        g[a] = ngr
+        g[N + a] = ngi
+        g[b] = ngb
+        g[N + b] = ngbi
+        i += 1
+      }
+      base += 2 * step
+    }
+  }
+
+  func rot_grad(g: [float], s: [float], sbase: int, q: int, theta: float, kind: int) type float {
+    let Q: int = 12
+    let N: int = 1 << Q
+    let step: int = 1 << (Q - 1 - q)
+    let c: float = cos_f64(theta * 0.5)
+    let sn: float = sin_f64(theta * 0.5)
+    let d00: float = -sn * 0.5
+    let d11: float = -sn * 0.5
+    let d01: float = 0.0
+    let d10: float = 0.0
+    if kind == 0 then {
+      d01 = -c * 0.5
+      d10 = c * 0.5
+    } else {
+      d01 = c * 0.5
+      d10 = -c * 0.5
+    }
+    let val: float = 0.0
+    let base: int = 0
+    while base < N {
+      let i: int = 0
+      while i < step {
+        let a: int = base + i
+        let b: int = a + step
+        let xr: float = s[sbase + a]
+        let xi: float = s[sbase + N + a]
+        let xb: float = s[sbase + b]
+        let ib: float = s[sbase + N + b]
+        let gr: float = g[a]
+        let gi: float = g[N + a]
+        let gbr: float = g[b]
+        let gbi: float = g[N + b]
+        let o0r: float = d00 * xr + d01 * xb
+        let o1r: float = d10 * xr + d11 * xb
+        let o0i: float = d00 * xi + d01 * ib
+        let o1i: float = d10 * xi + d11 * ib
+        val = val + gr * o0r + gbr * o1r + gi * o0i + gbi * o1i
+        i += 1
+      }
+      base += 2 * step
+    }
+    adjoint_rot(g, q, theta, kind)
+    return val
+  }
+
+  func train_step(params: [float], k: int, y: float) type [float] {
+    let Q: int = 12
+    let L: int = 2
+    let N: int = 1 << Q
+    let TWO_N: int = 2 * N
+    let PI: float = 3.141592653589793
+    let ngates: int = 2 + L * (2 * Q * k + Q)
+    let nparam: int = 2 * Q * L * k
+    let gkind = zeros(ngates)
+    let gqubit = zeros(ngates)
+    let gtarget = zeros(ngates)
+    let gpidx = zeros(ngates)
+    let gtheta = zeros_f64(ngates)
+    let params_arr = params
+
+    let i: int = 0
+    let gi: int = 0
+    gkind[gi] = 0; gqubit[gi] = 0; gtarget[gi] = 0; gpidx[gi] = -1; gtheta[gi] = 0.3 * PI; gi += 1
+    gkind[gi] = 0; gqubit[gi] = 1; gtarget[gi] = 0; gpidx[gi] = -1; gtheta[gi] = -0.4 * PI; gi += 1
+
+    let l: int = 0
+    while l < L {
+      let q: int = 0
+      while q < Q {
+        let j: int = 0
+        while j < k {
+          gkind[gi] = 0; gqubit[gi] = q; gtarget[gi] = 0; gpidx[gi] = i; gtheta[gi] = 0.0; gi += 1
+          gkind[gi] = 1; gqubit[gi] = q; gtarget[gi] = 0; gpidx[gi] = i + 1; gtheta[gi] = 0.0; gi += 1
+          i += 2
+          j += 1
+        }
+        q += 1
+      }
+      let c: int = 0
+      while c < Q - 1 {
+        gkind[gi] = 2; gqubit[gi] = c; gtarget[gi] = c + 1; gpidx[gi] = -1; gtheta[gi] = 0.0; gi += 1
+        c += 1
+      }
+      gkind[gi] = 2; gqubit[gi] = Q - 1; gtarget[gi] = 0; gpidx[gi] = -1; gtheta[gi] = 0.0; gi += 1
+      l += 1
+    }
+
+    let s = zeros_f64(TWO_N)
+    s[0] = 1.0
+    let CHUNK: int = 256
+    let ncheck: int = 0
+    while ncheck * CHUNK < ngates {
+      ncheck += 1
+    }
+    let ckpt = zeros_f64(ncheck * TWO_N)
+    let gi2: int = 0
+    let ch: int = 0
+    while gi2 < ngates {
+      if gi2 % CHUNK == 0 then {
+        let off: int = ch * TWO_N
+        let si: int = 0
+        while si < TWO_N {
+          ckpt[off + si] = s[si]
+          si += 1
+        }
+        ch += 1
+      }
+      let theta: float = 0.0
+      if gpidx[gi2] < 0 then { theta = gtheta[gi2] } else { theta = params_arr[gpidx[gi2]] }
+      if gkind[gi2] == 0 then {
+        apply_ry(s, gqubit[gi2], theta)
+      } else {
+        if gkind[gi2] == 1 then {
+          apply_rz(s, gqubit[gi2], theta)
+        } else {
+          apply_cnot(s, gqubit[gi2], gtarget[gi2])
+        }
+      }
+      gi2 += 1
+    }
+
+    let p: float = 0.0
+    let i2: int = 0
+    while i2 < N {
+      if i2 % 2 == 0 then {
+        let re: float = s[i2]
+        let im: float = s[N + i2]
+        p = p + re * re + im * im
+      }
+      i2 += 1
+    }
+    let pc: float = p
+    if pc < 0.000000000001 then { pc = 0.000000000001 }
+    if pc > 0.999999999999 then { pc = 0.999999999999 }
+    let loss: float = -(y * vnp_log(pc) + (1.0 - y) * vnp_log(1.0 - pc))
+
+    let dp: float = -(y / pc - (1.0 - y) / (1.0 - pc))
+    let g = zeros_f64(TWO_N)
+    let i3: int = 0
+    while i3 < N {
+      if i3 % 2 == 0 then {
+        g[i3] = 2.0 * s[i3] * dp
+        g[N + i3] = 2.0 * s[N + i3] * dp
+      }
+      i3 += 1
+    }
+
+    let grads = zeros_f64(nparam)
+    let nchunks: int = 0
+    while nchunks * CHUNK < ngates {
+      nchunks += 1
+    }
+    let c: int = nchunks - 1
+    let xs = zeros_f64(CHUNK * TWO_N)
+    let x = zeros_f64(TWO_N)
+    while c >= 0 {
+      let sg: int = c * CHUNK
+      let eg: int = sg + CHUNK
+      if eg > ngates then { eg = ngates }
+      let coff: int = c * TWO_N
+      let si: int = 0
+      while si < TWO_N {
+        x[si] = ckpt[coff + si]
+        si += 1
+      }
+      let j: int = sg
+      while j < eg {
+        let off: int = (j - sg) * TWO_N
+        let si2: int = 0
+        while si2 < TWO_N {
+          xs[off + si2] = x[si2]
+          si2 += 1
+        }
+        let theta: float = 0.0
+        if gpidx[j] < 0 then { theta = gtheta[j] } else { theta = params_arr[gpidx[j]] }
+        if gkind[j] == 0 then {
+          apply_ry(x, gqubit[j], theta)
+        } else {
+          if gkind[j] == 1 then {
+            apply_rz(x, gqubit[j], theta)
+          } else {
+            apply_cnot(x, gqubit[j], gtarget[j])
+          }
+        }
+        j += 1
+      }
+      let j2: int = eg - 1
+      while j2 >= sg {
+        let off2: int = (j2 - sg) * TWO_N
+        let theta: float = 0.0
+        if gpidx[j2] < 0 then { theta = gtheta[j2] } else { theta = params_arr[gpidx[j2]] }
+        if gkind[j2] == 2 then {
+          adjoint_cnot(g, gqubit[j2], gtarget[j2])
+        } else {
+          if gpidx[j2] >= 0 then {
+            let val: float = rot_grad(g, xs, off2, gqubit[j2], theta, gkind[j2])
+            grads[gpidx[j2]] = val
+          } else {
+            if gkind[j2] == 0 then {
+              adjoint_rot(g, gqubit[j2], theta, 0)
+            } else {
+              adjoint_rot(g, gqubit[j2], theta, 1)
+            }
+          }
+        }
+        j2 -= 1
+      }
+      c -= 1
+    }
+
+    let out = zeros_f64(nparam + 1)
+    out[0] = loss
+    let p4: int = 0
+    while p4 < nparam {
+      out[p4 + 1] = grads[p4]
+      p4 += 1
+    }
+    return out
+  }
+
+  func run_train(k: int, y: float) type [float] {
+    let Q: int = 12
+    let L: int = 2
+    let nparam: int = 2 * Q * L * k
+    let params = zeros_f64(nparam)
+    let p: int = 0
+    let pf: float = 0.0
+    while p < nparam {
+      params[p] = sin_f64(pf * 0.7)
+      p += 1
+      pf += 1.0
+    }
+    return train_step(params, k, y)
+  }
+
+  func run_train_r(k: int, y: float, seed: float) type [float] {
+    let Q: int = 12
+    let L: int = 2
+    let nparam: int = 2 * Q * L * k
+    let params = zeros_f64(nparam)
+    let p: int = 0
+    let pf: float = 0.0
+    while p < nparam {
+      params[p] = sin_f64(pf * 12.9898 + seed * 78.233)
+      p += 1
+      pf += 1.0
+    }
+    return train_step(params, k, y)
+  }
+}

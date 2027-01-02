@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JS Host Fixture</title>
+</head>
+<body>
+<h1>JS Host Fixture</h1>
+<p id="static">STATIC_ONLY_MARKER</p>
+<p id="dynamic">STATIC_DYNAMIC_INITIAL</p>
+<p id="ext-host">STATIC_EXT_INITIAL</p>
+<a id="static-link" href="/target.html">static link</a>
+<script src="js_ext.js"></script>
+<script>
+  document.getElementById('dynamic').textContent = 'JS_INLINE_42';
+  window.__jsInlineRan = true;
+</script>
+<script>
+  setTimeout(function () {
+    var div = document.createElement('div');
+    div.id = 'late';
+    div.textContent = 'JS_TIMER_77';
+    document.body.appendChild(div);
+    var a = document.createElement('a');
+    a.id = 'js-link';
+    a.href = '/target.html';
+    a.textContent = 'JS_ADDED_LINK';
+    document.body.appendChild(a);
+  }, 250);
+</script>
+</body>
+</html>

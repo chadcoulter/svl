@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mergegate"
+version = "0.1.0"
+description = "Refuse an SVL build when a patch changes observable behavior"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[project.scripts]
+mergegate = "mergegate.cli:main"
+
+[tool.setuptools]
+packages = ["mergegate"]
+package-data = { "mergegate" = ["examples/*.svl"] }

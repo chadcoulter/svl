@@ -1,0 +1,144 @@
+// MD5 in SVL (RFC 1321), for the hashcat-lite MD5 mode.
+//
+// The input is a byte array (bytes 0..255); the output is 16 bytes,
+// little-endian (the four MD5 state words are little-endian u32).
+//
+// SVL int is a 32-bit two's-complement word: addition wraps, << wraps, and
+// >> is arithmetic.  MD5 needs logical right shifts and rotates, so the
+// sha256 module's md5_lshr/md5_rotr are reused (they are correct for the
+// same 32-bit semantics).  All round constants and the IV are written as
+// signed i32 two's-complement values.
+
+module md5 {
+  func md5_lshr(x: int, n: int) type int {
+    let m: int = 0
+    if n > 0 then {
+      if n < 32 then {
+        m = ((1 << n) - 1) << (32 - n)
+      }
+    }
+    let q: int = 0
+    if n < 32 then {
+      q = x >> n
+    }
+    if n == 0 then {
+      q = x
+    }
+    return q & ~m
+  }
+
+  func md5_rotr(x: int, n: int) type int {
+    return md5_lshr(x, n) | (x << (32 - n))
+  }
+
+  func md5(msg: int, len: int, out: int) type void {
+    let k: int = [-680876936, -389564586, 606105819, -1044525330, -176418897, 1200080426, -1473231341, -45705983, 1770035416, -1958414417, -42063, -1990404162, 1804603682, -40341101, -1502002290, 1236535329, -165796510, -1069501632, 643717713, -373897302, -701558691, 38016083, -660478335, -405537848, 568446438, -1019803690, -187363961, 1163531501, -1444681467, -51403784, 1735328473, -1926607734, -378558, -2022574463, 1839030562, -35309556, -1530992060, 1272893353, -155497632, -1094730640, 681279174, -358537222, -722521979, 76029189, -640364487, -421815835, 530742520, -995338651, -198630844, 1126891415, -1416354905, -57434055, 1700485571, -1894986606, -1051523, -2054922799, 1873313359, -30611744, -1560198380, 1309151649, -145523070, -1120210379, 718787259, -343485551]
+    let s: int = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21]
+    let w: int = zeros(64)
+    let block: int = zeros(64)
+
+    let a: int = 1732584193
+    let b: int = -271733879
+    let c: int = -1732584194
+    let d: int = 271733878
+
+    let nb: int = (len + 8) / 64 + 1
+    let bl: int = 0
+    while bl < nb {
+      let i: int = 0
+      while i < 64 {
+        let idx: int = bl * 64 + i
+        if idx < len then {
+          block[i] = msg[idx]
+        } else {
+          block[i] = 0
+        }
+        i += 1
+      }
+      if bl == len / 64 then {
+        block[len - bl * 64] = 128
+      }
+      if bl == nb - 1 then {
+        let bit_len: int = len * 8
+        let j: int = 0
+        let rem: int = bit_len
+        while j < 8 {
+          block[56 + j] = rem % 256
+          rem = rem / 256
+          j += 1
+        }
+      }
+
+      let t: int = 0
+      while t < 16 {
+        w[t] = block[4 * t] | (block[4 * t + 1] << 8) | (block[4 * t + 2] << 16) | (block[4 * t + 3] << 24)
+        t += 1
+      }
+      let q: int = 16
+      while q < 64 {
+        let s0: int = md5_rotr(w[q - 15], 7) ^ md5_rotr(w[q - 15], 18) ^ md5_lshr(w[q - 15], 3)
+        let s1: int = md5_rotr(w[q - 2], 17) ^ md5_rotr(w[q - 2], 19) ^ md5_lshr(w[q - 2], 10)
+        w[q] = w[q - 16] + s0 + w[q - 7] + s1
+        q += 1
+      }
+
+      let aa: int = a
+      let bb: int = b
+      let cc: int = c
+      let dd: int = d
+
+      let r: int = 0
+      while r < 64 {
+        let f: int = 0
+        let g: int = 0
+        if r < 16 then {
+          f = (b & c) | (~b & d)
+          g = r
+        } else {
+          if r < 32 then {
+            f = (d & b) | (~d & c)
+            g = (5 * r + 1) % 16
+          } else {
+            if r < 48 then {
+              f = b ^ c ^ d
+              g = (3 * r + 5) % 16
+            } else {
+              f = c ^ (b | ~d)
+              g = (7 * r) % 16
+            }
+          }
+        }
+        let tmp: int = d
+        d = c
+        c = b
+        b = b + md5_rotr(a + f + k[r] + w[g], 32 - s[r])
+        a = tmp
+        r += 1
+      }
+
+      a = a + aa
+      b = b + bb
+      c = c + cc
+      d = d + dd
+      bl += 1
+    }
+
+    let o: int = 0
+    while o < 4 {
+      let v: int = 0
+      if o == 0 then { v = a }
+      if o == 1 then { v = b }
+      if o == 2 then { v = c }
+      if o == 3 then { v = d }
+      out[4 * o] = v & 255
+      out[4 * o + 1] = (v >> 8) & 255
+      out[4 * o + 2] = (v >> 16) & 255
+      out[4 * o + 3] = (v >> 24) & 255
+      o += 1
+    }
+    free(w)
+    free(block)
+    free(k)
+    free(s)
+  }
+}

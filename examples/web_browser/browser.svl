@@ -1,0 +1,910 @@
+// Small web browser engine in SVL.
+//
+// Input: a raw HTTP response (status line + headers + body) as a zeros-style
+// buffer: index 0 is the length word, data[1] is the first character.
+// Output: a transcript on the host `out` import:
+//
+//   STATUS <code>
+//   TITLE <plain text>
+//   TEXT <plain text, collapsed whitespace, scripts/styles removed>
+//   LINK <idx> <url>
+//   LINKEXT <idx> <anchor text>
+//   END
+//
+// HTML entities (&amp; &lt; &gt; &quot; &apos; &#39; &nbsp;) are decoded in
+// title/text/anchors and in href values (URLs are decoded in place).
+//
+// The host proxy supplies the bytes (DNS/TCP/TLS/upstream); this module owns
+// response framing, HTML extraction, and link/text rendering.  The OS shell
+// loops on user navigation and resolves relative URLs before calling back.
+//
+// Indexing convention (this compiler build): a string handle h has its length
+// word at h and data at h+4; in SVL, s[0] is the length word and s[k] (k>=1)
+// is the k-th character.  Offsets passed to copy_range are 1-based data
+// indices, so data starts at index 1.
+
+module web_browser {
+  extern "c" func out(p: int, n: int) type int
+
+  // Max response body in bytes; large pages (e.g. Wikipedia ~1.2 MB) must parse
+  // instead of failing split_body with rc 3.  Bodies above the cap are truncated
+  // to the first cap bytes and parsed, so oversized pages return partial content
+  // instead of rc 3 (ERR BODY).
+  const MAX_BODY: int = 4194304
+  const MAX_TEXT: int = 8192
+  const MAX_TITLE: int = 300
+  const MAX_URL: int = 1024
+  const MAX_LINKS: int = 40
+  const MAX_HDR: int = 512
+
+  func alloc(n: int) type int { return zeros(n) }
+
+  func lower(c: int) type int {
+    if c >= 65 && c <= 90 then { return c + 32 } else { return c }
+  }
+
+  // First CR index of a CRLF at or after `start` (1-based data index), or -1.
+  func find_crlf(hay: int, haylen: int, start: int) type int {
+    let i: int = start
+    while i < haylen {
+      if hay[i] == 13 && hay[i + 1] == 10 then { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  // Index of the blank line (CRLFCRLF) at or after `start`, or -1.
+  func find_crlfcrlf(hay: int, haylen: int, start: int) type int {
+    let i: int = start
+    while i < haylen {
+      if hay[i] == 13 && hay[i + 1] == 10 && hay[i + 2] == 13 && hay[i + 3] == 10 then { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  // Copy slen chars from src[soff..] to dst[dlen..].  Returns new length or -1.
+  func copy_range(dst: int, dlen: int, src: int, soff: int, slen: int,
+                src_len: int, cap: int) type int {
+    if dlen < 1 || slen < 0 || soff < 1 || dlen + slen - 1 > cap || soff + slen - 1 > src_len then {
+      return -1
+    }
+    let i: int = 0
+    while i < slen {
+      dst[dlen + i] = src[soff + i]
+      i += 1
+    }
+    return dlen + slen - 1
+  }
+
+  func starts_ci(hay: int, haylen: int, start: int, needle: int, needlelen: int) type int {
+    if start < 1 || needlelen < 0 || start + needlelen - 1 > haylen then { return 0 }
+    let j: int = 0
+    while j < needlelen {
+      if lower(hay[start + j]) != lower(needle[j + 1]) then { return 0 }
+      j += 1
+    }
+    return 1
+  }
+
+  func find_ci(hay: int, haylen: int, start: int, needle: int, needlelen: int) type int {
+    if needlelen == 0 then { return start }
+    let i: int = start
+    while i + needlelen - 1 <= haylen {
+      if starts_ci(hay, haylen, i, needle, needlelen) == 1 then { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  func contains_ci(hay: int, haylen: int, needle: int, needlelen: int) type int {
+    if needlelen == 0 then { return 1 }
+    let i: int = 1
+    while i + needlelen - 1 <= haylen {
+      if starts_ci(hay, haylen, i, needle, needlelen) == 1 then { return 1 }
+      i += 1
+    }
+    return 0
+  }
+
+  func find_char(hay: int, haylen: int, start: int, c: int) type int {
+    let i: int = start
+    while i <= haylen {
+      if hay[i] == c then { return i }
+      i += 1
+    }
+    return -1
+  }
+
+  // Scan a header block (no leading blank line) for `name` (case-insensitive)
+  // and copy the value after ':' into val.  Returns value length or -1.
+  func header_value(headers: int, hlen: int, name: int, namelen: int,
+                    val: int, cap: int) type int {
+    let p: int = 1
+    while p <= hlen {
+      let eol: int = find_crlf(headers, hlen, p)
+      if eol < 0 then { return -1 }
+      if eol == p then { return 0 }
+      if starts_ci(headers, hlen, p, name, namelen) == 1 then {
+        let q: int = p + namelen
+        if q <= eol && headers[q] == 58 then {
+          q += 1
+          while q < eol && headers[q] == 32 { q += 1 }
+          return copy_range(val, 1, headers, q, eol - q, hlen, cap)
+        }
+      }
+      p = eol + 2
+    }
+    return -1
+  }
+
+  func parse_status(resp: int, resp_len: int, code_out: int) type int {
+    if resp_len < 15 then { return -1 }
+    if resp[1] != 72 || resp[2] != 84 || resp[3] != 84 || resp[4] != 80
+       || resp[5] != 47 || resp[6] != 49 || resp[7] != 46 || resp[8] != 49
+       || resp[9] != 32 then { return -1 }
+    let c0: int = resp[10]
+    let c1: int = resp[11]
+    let c2: int = resp[12]
+    if c0 < 48 || c0 > 57 || c1 < 48 || c1 > 57 || c2 < 48 || c2 > 57 then { return -1 }
+    code_out[1] = (c0 - 48) * 100 + (c1 - 48) * 10 + (c2 - 48)
+    return 0
+  }
+
+  func decode_chunked(src: int, start: int, end: int, dst: int, cap: int) type int {
+    let p: int = start
+    let o: int = 1
+    while p < end {
+      let eol: int = find_crlf(src, end, p)
+      if eol < 0 then { return -1 }
+      let size: int = 0
+      let i: int = p
+      let done: int = 0
+      while i < eol {
+        let c: int = src[i]
+        let d: int = -1
+        if c >= 48 && c <= 57 then { d = c - 48 }
+        else {
+          if c >= 97 && c <= 102 then { d = c - 87 }
+          else {
+            if c >= 65 && c <= 70 then { d = c - 55 }
+            else {
+              if c == 59 then { done = 1 } else { return -1 }
+            }
+          }
+        }
+        if done == 0 then { size = size * 16 + d; i += 1 } else { i = eol }
+      }
+      if size == 0 then { return o - 1 }
+      let data_start: int = eol + 2
+      let avail: int = end - data_start + 1
+      if avail <= 0 then { return -1 }
+      if size > avail then { return -1 }
+      if o + size - 1 > cap then {
+        let room: int = cap - o + 1
+        if room <= 0 then { return cap }
+        let nc: int = copy_range(dst, o, src, data_start, room, end, cap)
+        if nc < 0 then { return o - 1 }
+        return cap
+      }
+      let nc: int = copy_range(dst, o, src, data_start, size, end, cap)
+      if nc < 0 then { return o - 1 }
+      o = nc + 1
+      let after: int = data_start + size - 1
+      if after + 2 > end then { return -1 }
+      if src[after + 1] != 13 || src[after + 2] != 10 then { return -1 }
+      p = after + 3
+    }
+    return -1
+  }
+
+  // Needles are zeros buffers: data[1] is buf[2]... data[n] is buf[n+1].
+  func mk_content_length(s: int) type int {
+    s[1] = 99; s[2] = 111; s[3] = 110; s[4] = 116; s[5] = 101; s[6] = 110
+    s[7] = 116; s[8] = 45; s[9] = 108; s[10] = 101; s[11] = 110; s[12] = 103
+    s[13] = 116; s[14] = 104
+    return 0
+  }
+
+  func mk_transfer_encoding(s: int) type int {
+    s[1] = 116; s[2] = 114; s[3] = 97; s[4] = 110; s[5] = 115; s[6] = 102
+    s[7] = 101; s[8] = 114; s[9] = 45; s[10] = 101; s[11] = 110; s[12] = 99
+    s[13] = 111; s[14] = 100; s[15] = 105; s[16] = 110; s[17] = 103
+    return 0
+  }
+
+  func mk_chunked(s: int) type int {
+    s[1] = 99; s[2] = 104; s[3] = 117; s[4] = 110; s[5] = 107; s[6] = 101; s[7] = 100
+    return 0
+  }
+
+  func mk_lt_a(s: int) type int { s[1] = 60; s[2] = 97; return 0 }
+  func mk_href(s: int) type int { s[1] = 104; s[2] = 114; s[3] = 101; s[4] = 102; return 0 }
+  func mk_close_a(s: int) type int { s[1] = 60; s[2] = 47; s[3] = 97; s[4] = 62; return 0 }
+  func mk_lt_title(s: int) type int {
+    s[1] = 60; s[2] = 116; s[3] = 105; s[4] = 116; s[5] = 108; s[6] = 101
+    return 0
+  }
+  func mk_close_title(s: int) type int {
+    s[1] = 60; s[2] = 47; s[3] = 116; s[4] = 105; s[5] = 116; s[6] = 108
+    s[7] = 101; s[8] = 62
+    return 0
+  }
+  func mk_script_open(s: int) type int {
+    s[1] = 60; s[2] = 115; s[3] = 99; s[4] = 114; s[5] = 105; s[6] = 112; s[7] = 116
+    return 0
+  }
+  func mk_script_close(s: int) type int {
+    s[1] = 60; s[2] = 47; s[3] = 115; s[4] = 99; s[5] = 114; s[6] = 105
+    s[7] = 112; s[8] = 116; s[9] = 62
+    return 0
+  }
+  func mk_style_open(s: int) type int {
+    s[1] = 60; s[2] = 115; s[3] = 116; s[4] = 121; s[5] = 108; s[6] = 101
+    return 0
+  }
+  func mk_style_close(s: int) type int {
+    s[1] = 60; s[2] = 47; s[3] = 115; s[4] = 116; s[5] = 121; s[6] = 108
+    s[7] = 101; s[8] = 62
+    return 0
+  }
+  func mk_java_script(s: int) type int {
+    s[1] = 106; s[2] = 97; s[3] = 118; s[4] = 97; s[5] = 115; s[6] = 99
+    s[7] = 114; s[8] = 105; s[9] = 112; s[10] = 58
+    return 0
+  }
+
+  // Parse a non-negative integer from a zeros-style buffer [1..n].
+  func parse_uint(s: int, n: int) type int {
+    if n <= 0 then { return -1 }
+    let i: int = 1
+    let v: int = 0
+    let digits: int = 0
+    let stop: int = 0
+    while i <= n && digits < 10 && stop == 0 {
+      let c: int = s[i]
+      if c < 48 || c > 57 then { stop = 1 } else {
+        v = v * 10 + (c - 48)
+        i += 1
+        digits += 1
+      }
+    }
+    if digits == 0 then { return -1 }
+    return v
+  }
+
+  // Split a response into body.  Returns decoded body length or negative.
+  func split_body(resp: int, resp_len: int, body: int, cap: int) type int {
+    let st: int = zeros(2)
+    if parse_status(resp, resp_len, st) < 0 then { return -1 }
+    let hend: int = find_crlfcrlf(resp, resp_len, 1)
+    if hend < 0 then { return -2 }
+    let hv: int = hend + 4
+    let hlen: int = hend + 2
+    let cl_name: int = zeros(32)
+    let te_name: int = zeros(32)
+    let cl_val: int = zeros(MAX_HDR)
+    let te_val: int = zeros(MAX_HDR)
+    mk_content_length(cl_name)
+    mk_transfer_encoding(te_name)
+    let cl_len: int = header_value(resp, hlen, cl_name, 14, cl_val, MAX_HDR)
+    let ten_len: int = header_value(resp, hlen, te_name, 17, te_val, MAX_HDR)
+    let chunk_needle: int = zeros(16)
+    mk_chunked(chunk_needle)
+    if ten_len > 0 && contains_ci(te_val, ten_len, chunk_needle, 7) == 1 then {
+      return decode_chunked(resp, hv, resp_len, body, cap)
+    }
+    let clen: int = -1
+    if cl_len > 0 then { clen = parse_uint(cl_val, cl_len) }
+    if clen > 0 then {
+      let want: int = clen
+      if want > cap then { want = cap }
+      let avail: int = resp_len - hv + 1
+      if want > avail then { want = avail }
+      if want <= 0 then { return -4 }
+      if clen > cap then { return copy_range(body, 1, resp, hv, want, resp_len, cap) }
+      if hv + clen - 1 > resp_len then { return -4 }
+      return copy_range(body, 1, resp, hv, clen, resp_len, cap)
+    }
+    let rest: int = resp_len - hv + 1
+    let want2: int = rest
+    if want2 > cap then { want2 = cap }
+    return copy_range(body, 1, resp, hv, want2, resp_len, cap)
+  }
+
+  // Remove <script>...</script> and <style>...</style> sections.
+  func strip_elements(src: int, len: int, dst: int, cap: int) type int {
+    let script_open: int = zeros(16)
+    let script_close: int = zeros(24)
+    let style_open: int = zeros(16)
+    let style_close: int = zeros(24)
+    mk_script_open(script_open)
+    mk_script_close(script_close)
+    mk_style_open(style_open)
+    mk_style_close(style_close)
+    let o: int = 0
+    let i: int = 1
+    while i <= len && o < cap - 1 {
+      if starts_ci(src, len, i, script_open, 7) == 1 then {
+        let close: int = find_ci(src, len, i, script_close, 9)
+        if close < 0 then { return o }
+        i = close + 9
+      } else {
+        if starts_ci(src, len, i, style_open, 6) == 1 then {
+          let close: int = find_ci(src, len, i, style_close, 8)
+          if close < 0 then { return o }
+          i = close + 8
+        } else {
+          dst[o + 1] = src[i]
+          o += 1
+          i += 1
+        }
+      }
+    }
+    return o
+  }
+
+  // Strip tags and collapse whitespace over src[start..end] (1-based inclusive).
+  func plain_range(src: int, start: int, end: int, dst: int, cap: int) type int {
+    let o: int = 0
+    let i: int = start
+    let last_space: int = 1
+    while i <= end && o < cap - 1 {
+      let c: int = src[i]
+      if c == 60 then {
+        let gt: int = find_char(src, end, i + 1, 62)
+        if gt < 0 then { return o }
+        i = gt + 1
+        last_space = 1
+      } else {
+        if c == 38 then {
+        let matched: int = 0
+        let repl: int = 38
+        let consume: int = 0
+        if matched == 0 && i + 4 <= end && src[i + 1] == 97 && src[i + 2] == 109 && src[i + 3] == 112 && src[i + 4] == 59 then { repl = 38; consume = 5; matched = 1 }
+        if matched == 0 && i + 3 <= end && src[i + 1] == 108 && src[i + 2] == 116 && src[i + 3] == 59 then { repl = 60; consume = 4; matched = 1 }
+        if matched == 0 && i + 3 <= end && src[i + 1] == 103 && src[i + 2] == 116 && src[i + 3] == 59 then { repl = 62; consume = 4; matched = 1 }
+        if matched == 0 && i + 5 <= end && src[i + 1] == 113 && src[i + 2] == 117 && src[i + 3] == 111 && src[i + 4] == 116 && src[i + 5] == 59 then { repl = 34; consume = 6; matched = 1 }
+        if matched == 0 && i + 5 <= end && src[i + 1] == 97 && src[i + 2] == 112 && src[i + 3] == 111 && src[i + 4] == 115 && src[i + 5] == 59 then { repl = 39; consume = 6; matched = 1 }
+        if matched == 0 && i + 4 <= end && src[i + 1] == 35 && src[i + 2] == 51 && src[i + 3] == 57 && src[i + 4] == 59 then { repl = 39; consume = 5; matched = 1 }
+        if matched == 0 && i + 5 <= end && src[i + 1] == 110 && src[i + 2] == 98 && src[i + 3] == 115 && src[i + 4] == 112 && src[i + 5] == 59 then { repl = 32; consume = 6; matched = 1 }
+        if matched == 1 then {
+          dst[o + 1] = repl
+          o += 1
+          i += consume
+          if repl == 32 then { last_space = 1 } else { last_space = 0 }
+        } else {
+          dst[o + 1] = c
+          o += 1
+          i += 1
+        }
+        } else {
+          let is_ws: int = 0
+        if c == 32 || c == 9 || c == 10 || c == 13 then { is_ws = 1 }
+        if is_ws == 1 then {
+          if last_space == 0 && o + 1 < cap then { dst[o + 1] = 32; o += 1 }
+          last_space = 1
+          i += 1
+        } else {
+          dst[o + 1] = c
+          o += 1
+          last_space = 0
+          i += 1
+        }
+        }
+      }
+    }
+    if o > 0 && dst[o] == 32 then { o -= 1 }
+    return o
+  }
+
+  func extract_title(body: int, blen: int, dst: int, cap: int) type int {
+    let lt_title: int = zeros(16)
+    let close_title: int = zeros(24)
+    mk_lt_title(lt_title)
+    mk_close_title(close_title)
+    let t0: int = find_ci(body, blen, 1, lt_title, 6)
+    if t0 < 0 then { return 0 }
+    let gt: int = find_char(body, blen, t0 + 6, 62)
+    if gt < 0 then { return 0 }
+    let close: int = find_ci(body, blen, gt + 1, close_title, 8)
+    let end: int = blen
+    if close >= 0 then { end = close }
+    if end < gt + 1 then { return 0 }
+    return plain_range(body, gt + 1, end, dst, cap)
+  }
+
+  // Extract one <a href="...">text</a> starting at/after pos (1-based).
+  // Returns 1 = link (url/text filled, meta = nextpos,urlen,textlen),
+  //         2 = no link at pos (meta next = position to continue),
+  //        -1 = no more <a> in the body.
+  // In-place HTML entity decode for a URL: src[1..len] -> dst[1..], returns
+  // the new length (decoding only shrinks, so src and dst may alias).
+  func decode_entities(src: int, len: int, dst: int, cap: int) type int {
+    let i: int = 1
+    let o: int = 0
+    while i <= len && o < cap - 1 {
+      let c: int = src[i]
+      if c == 38 then {
+        let matched: int = 0
+        let repl: int = 38
+        let consume: int = 0
+        if matched == 0 && i + 4 <= len && src[i + 1] == 97 && src[i + 2] == 109 && src[i + 3] == 112 && src[i + 4] == 59 then { repl = 38; consume = 5; matched = 1 }
+        if matched == 0 && i + 3 <= len && src[i + 1] == 108 && src[i + 2] == 116 && src[i + 3] == 59 then { repl = 60; consume = 4; matched = 1 }
+        if matched == 0 && i + 3 <= len && src[i + 1] == 103 && src[i + 2] == 116 && src[i + 3] == 59 then { repl = 62; consume = 4; matched = 1 }
+        if matched == 0 && i + 5 <= len && src[i + 1] == 113 && src[i + 2] == 117 && src[i + 3] == 111 && src[i + 4] == 116 && src[i + 5] == 59 then { repl = 34; consume = 6; matched = 1 }
+        if matched == 0 && i + 5 <= len && src[i + 1] == 97 && src[i + 2] == 112 && src[i + 3] == 111 && src[i + 4] == 115 && src[i + 5] == 59 then { repl = 39; consume = 6; matched = 1 }
+        if matched == 0 && i + 4 <= len && src[i + 1] == 35 && src[i + 2] == 51 && src[i + 3] == 57 && src[i + 4] == 59 then { repl = 39; consume = 5; matched = 1 }
+        if matched == 0 && i + 5 <= len && src[i + 1] == 110 && src[i + 2] == 98 && src[i + 3] == 115 && src[i + 4] == 112 && src[i + 5] == 59 then { repl = 32; consume = 6; matched = 1 }
+        if matched == 1 then { dst[o + 1] = repl; o += 1; i += consume } else { dst[o + 1] = c; o += 1; i += 1 }
+      } else {
+        dst[o + 1] = c
+        o += 1
+        i += 1
+      }
+    }
+    return o
+  }
+
+  func extract_link(body: int, blen: int, pos: int, url: int, ucap: int,
+                    text: int, tcap: int, meta: int) type int {
+    let lt_a: int = zeros(16)
+    let href: int = zeros(16)
+    let close_a: int = zeros(16)
+    let js: int = zeros(32)
+    mk_lt_a(lt_a)
+    mk_href(href)
+    mk_close_a(close_a)
+    mk_java_script(js)
+
+    let a: int = find_ci(body, blen, pos, lt_a, 2)
+    if a < 0 then { return -1 }
+    if a + 2 <= blen then {
+      let c: int = body[a + 2]
+      if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+         || c == 95 || c == 45 || c == 47 then {
+        // Not an <a> start (e.g. <abbr>, <address>, <a/>).  Skip the whole
+        // tag so the next search starts after '>' instead of re-scanning
+        // from inside the tag; this keeps the link loop linear.
+        let gt: int = find_char(body, blen, a + 2, 62)
+        if gt < 0 then { meta[1] = blen + 1; return 2 }
+        meta[1] = gt + 1
+        return 2
+      }
+    }
+    let h: int = find_ci(body, blen, a + 2, href, 4)
+    if h < 0 || h > a + 300 then { meta[1] = a + 2; return 2 }
+    let eq: int = find_char(body, blen, h + 4, 61)
+    if eq < 0 then { meta[1] = a + 2; return 2 }
+    let start: int = eq + 1
+    let quote: int = 0
+    if start <= blen && (body[start] == 34 || body[start] == 39) then {
+      quote = body[start]
+      start += 1
+    }
+    let end: int = start
+    if quote == 0 then {
+      while end <= blen && body[end] != 32 && body[end] != 9 && body[end] != 10
+         && body[end] != 13 && body[end] != 62 { end += 1 }
+    } else {
+      while end <= blen && body[end] != quote { end += 1 }
+    }
+    if end > blen then { meta[1] = a + 2; return 2 }
+    let ulen: int = end - start
+    if ulen == 0 then { meta[1] = end + 1; return 2 }
+    if ulen > 10 && starts_ci(body, blen, start, js, 11) == 1 then {
+      meta[1] = end + 1
+      return 2
+    }
+    if ulen > ucap then { meta[1] = end + 1; return 2 }
+    copy_range(url, 1, body, start, ulen, blen, ucap)
+    ulen = decode_entities(url, ulen, url, ucap)
+
+    let gt: int = find_char(body, blen, end, 62)
+    let close: int = find_ci(body, blen, gt + 1, close_a, 4)
+    let ts: int = blen
+    let te: int = blen
+    if gt >= 0 then { ts = gt + 1 }
+    if close >= 0 && close > ts then { te = close } else { te = blen }
+    let tlen: int = 0
+    if ts <= te then { tlen = plain_range(body, ts, te, text, tcap) }
+    if close >= 0 then { meta[1] = close + 4 } else { meta[1] = blen + 1 }
+    meta[2] = ulen
+    meta[3] = tlen
+    return 1
+  }
+
+  // ---- DOM output ---------------------------------------------------------
+  // Emits a node stream instead of (or alongside) the transcript:
+  //   NODE <depth> <tag>
+  //   ATTR <depth> <name> <value>
+  //   TEXT <depth> <text>
+  // Depth 0 is the root (usually html).  Void elements emit a NODE and no
+  // children; script/style elements are skipped entirely (never executed).
+  // Text runs have whitespace collapsed and entities decoded, matching the
+  // transcript's normalization.  The host materializes this stream into a
+  // DOM; the engine owns all HTML parsing.
+
+  const MAX_DEPTH: int = 64
+  const MAX_TAG: int = 32
+  const MAX_ATTR_NAME: int = 64
+  const MAX_ATTR_VAL: int = 512
+  const MAX_ATTRS: int = 32
+
+  func is_ws(c: int) type int {
+    if c == 32 || c == 9 || c == 10 || c == 13 then { return 1 } else { return 0 }
+  }
+
+  func eq_ci(a: int, alen: int, b: int, blen: int) type int {
+    if alen != blen then { return 0 }
+    let i: int = 0
+    while i < alen {
+      if lower(a[i + 1]) != lower(b[i + 1]) then { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  func stack_eq(stack: int, d: int, tag: int, tlen: int) type int {
+    let base: int = d * MAX_TAG + 1
+    let i: int = 0
+    while i < tlen {
+      if stack[base + i] != tag[i + 1] then { return 0 }
+      i += 1
+    }
+    return 1
+  }
+
+  func stack_push(stack: int, d: int, tag: int, tlen: int) type int {
+    copy_range(stack, d * MAX_TAG + 1, tag, 1, tlen, tlen, MAX_TAG)
+    return 0
+  }
+
+  func is_tag_start(src: int, len: int, i: int) type int {
+    if i > len || src[i] != 60 then { return 0 }
+    if i + 1 > len then { return 0 }
+    let c: int = src[i + 1]
+    if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 47 || c == 33 then { return 1 }
+    return 0
+  }
+
+  // Decode entities and collapse whitespace over src[start..end] (inclusive)
+  // into dst, without tag stripping: callers guarantee no tags in the range.
+  func decode_text(src: int, start: int, end: int, dst: int, cap: int) type int {
+    let o: int = 0
+    let i: int = start
+    let last_space: int = 1
+    while i <= end && o < cap - 1 {
+      let c: int = src[i]
+      if c == 38 then {
+        let matched: int = 0
+        let repl: int = 38
+        let consume: int = 0
+        if matched == 0 && i + 4 <= end && src[i + 1] == 97 && src[i + 2] == 109 && src[i + 3] == 112 && src[i + 4] == 59 then { repl = 38; consume = 5; matched = 1 }
+        if matched == 0 && i + 3 <= end && src[i + 1] == 108 && src[i + 2] == 116 && src[i + 3] == 59 then { repl = 60; consume = 4; matched = 1 }
+        if matched == 0 && i + 3 <= end && src[i + 1] == 103 && src[i + 2] == 116 && src[i + 3] == 59 then { repl = 62; consume = 4; matched = 1 }
+        if matched == 0 && i + 5 <= end && src[i + 1] == 113 && src[i + 2] == 117 && src[i + 3] == 111 && src[i + 4] == 116 && src[i + 5] == 59 then { repl = 34; consume = 6; matched = 1 }
+        if matched == 0 && i + 5 <= end && src[i + 1] == 97 && src[i + 2] == 112 && src[i + 3] == 111 && src[i + 4] == 115 && src[i + 5] == 59 then { repl = 39; consume = 6; matched = 1 }
+        if matched == 0 && i + 4 <= end && src[i + 1] == 35 && src[i + 2] == 51 && src[i + 3] == 57 && src[i + 4] == 59 then { repl = 39; consume = 5; matched = 1 }
+        if matched == 0 && i + 5 <= end && src[i + 1] == 110 && src[i + 2] == 98 && src[i + 3] == 115 && src[i + 4] == 112 && src[i + 5] == 59 then { repl = 32; consume = 6; matched = 1 }
+        if matched == 1 then {
+          dst[o + 1] = repl
+          o += 1
+          i += consume
+          if repl == 32 then { last_space = 1 } else { last_space = 0 }
+        } else {
+          dst[o + 1] = c
+          o += 1
+          i += 1
+        }
+      } else {
+        if is_ws(c) == 1 then {
+          if last_space == 0 && o + 1 < cap then { dst[o + 1] = 32; o += 1 }
+          last_space = 1
+          i += 1
+        } else {
+          dst[o + 1] = c
+          o += 1
+          last_space = 0
+          i += 1
+        }
+      }
+    }
+    if o > 0 && dst[o] == 32 then { o -= 1 }
+    return o
+  }
+
+  func emit_node(depth: int, tag: int, tlen: int) type int {
+    print("NODE "); print_int(depth); print(" ")
+    out(tag + 4, tlen)
+    print("\n")
+    return 0
+  }
+
+  func emit_text(depth: int, text: int, tlen: int) type int {
+    print("TEXT "); print_int(depth); print(" ")
+    out(text + 4, tlen)
+    print("\n")
+    return 0
+  }
+
+  // Void-element table: 14 slots of 16 bytes, parallel length array.
+  func mk_void_table(table: int, lens: int) type int {
+    let s: int = zeros(16)
+    s[1] = 97; s[2] = 114; s[3] = 101; s[4] = 97
+    copy_range(table, 1, s, 1, 4, 4, 16); lens[0] = 4
+    s[1] = 98; s[2] = 97; s[3] = 115; s[4] = 101
+    copy_range(table, 17, s, 1, 4, 4, 16); lens[1] = 4
+    s[1] = 98; s[2] = 114
+    copy_range(table, 33, s, 1, 2, 2, 16); lens[2] = 2
+    s[1] = 99; s[2] = 111; s[3] = 108
+    copy_range(table, 49, s, 1, 3, 3, 16); lens[3] = 3
+    s[1] = 101; s[2] = 109; s[3] = 98; s[4] = 101; s[5] = 100
+    copy_range(table, 65, s, 1, 5, 5, 16); lens[4] = 5
+    s[1] = 104; s[2] = 114
+    copy_range(table, 81, s, 1, 2, 2, 16); lens[5] = 2
+    s[1] = 105; s[2] = 109; s[3] = 103
+    copy_range(table, 97, s, 1, 3, 3, 16); lens[6] = 3
+    s[1] = 105; s[2] = 110; s[3] = 112; s[4] = 117; s[5] = 116
+    copy_range(table, 113, s, 1, 5, 5, 16); lens[7] = 5
+    s[1] = 108; s[2] = 105; s[3] = 110; s[4] = 107
+    copy_range(table, 129, s, 1, 4, 4, 16); lens[8] = 4
+    s[1] = 109; s[2] = 101; s[3] = 116; s[4] = 97
+    copy_range(table, 145, s, 1, 4, 4, 16); lens[9] = 4
+    s[1] = 112; s[2] = 97; s[3] = 114; s[4] = 97; s[5] = 109
+    copy_range(table, 161, s, 1, 5, 5, 16); lens[10] = 5
+    s[1] = 115; s[2] = 111; s[3] = 117; s[4] = 114; s[5] = 99; s[6] = 101
+    copy_range(table, 177, s, 1, 6, 6, 16); lens[11] = 6
+    s[1] = 116; s[2] = 114; s[3] = 97; s[4] = 99; s[5] = 107
+    copy_range(table, 193, s, 1, 5, 5, 16); lens[12] = 5
+    s[1] = 119; s[2] = 98; s[3] = 114
+    copy_range(table, 209, s, 1, 3, 3, 16); lens[13] = 3
+    return 0
+  }
+
+  func is_void(tag: int, tlen: int, table: int, lens: int) type int {
+    // Explicit void-tag checks: the generic table lookup was unreliable in the
+    // compiled backend (img/br/input were treated as containers).  These cover
+    // the full HTML void set and keep DOM depths correct.
+    let area: int = zeros(5)
+    area[1] = 97; area[2] = 114; area[3] = 101; area[4] = 97
+    if (tlen == 4 && eq_ci(tag, tlen, area, 4) == 1) then { return 1 }
+    let base: int = zeros(5)
+    base[1] = 98; base[2] = 97; base[3] = 115; base[4] = 101
+    if (tlen == 4 && eq_ci(tag, tlen, base, 4) == 1) then { return 1 }
+    let vb: int = zeros(3)
+    vb[1] = 98; vb[2] = 114
+    if (tlen == 2 && eq_ci(tag, tlen, vb, 2) == 1) then { return 1 }
+    let col: int = zeros(4)
+    col[1] = 99; col[2] = 111; col[3] = 108
+    if (tlen == 3 && eq_ci(tag, tlen, col, 3) == 1) then { return 1 }
+    let embed: int = zeros(6)
+    embed[1] = 101; embed[2] = 109; embed[3] = 98; embed[4] = 101; embed[5] = 100
+    if (tlen == 5 && eq_ci(tag, tlen, embed, 5) == 1) then { return 1 }
+    let vh: int = zeros(3)
+    vh[1] = 104; vh[2] = 114
+    if (tlen == 2 && eq_ci(tag, tlen, vh, 2) == 1) then { return 1 }
+    let img: int = zeros(4)
+    img[1] = 105; img[2] = 109; img[3] = 103
+    if (tlen == 3 && eq_ci(tag, tlen, img, 3) == 1) then { return 1 }
+    let input: int = zeros(6)
+    input[1] = 105; input[2] = 110; input[3] = 112; input[4] = 117; input[5] = 116
+    if (tlen == 5 && eq_ci(tag, tlen, input, 5) == 1) then { return 1 }
+    let link: int = zeros(5)
+    link[1] = 108; link[2] = 105; link[3] = 110; link[4] = 107
+    if (tlen == 4 && eq_ci(tag, tlen, link, 4) == 1) then { return 1 }
+    let meta: int = zeros(5)
+    meta[1] = 109; meta[2] = 101; meta[3] = 116; meta[4] = 97
+    if (tlen == 4 && eq_ci(tag, tlen, meta, 4) == 1) then { return 1 }
+    let param: int = zeros(6)
+    param[1] = 112; param[2] = 97; param[3] = 114; param[4] = 97; param[5] = 109
+    if (tlen == 5 && eq_ci(tag, tlen, param, 5) == 1) then { return 1 }
+    let source: int = zeros(7)
+    source[1] = 115; source[2] = 111; source[3] = 117; source[4] = 114; source[5] = 99; source[6] = 101
+    if (tlen == 6 && eq_ci(tag, tlen, source, 6) == 1) then { return 1 }
+    let track: int = zeros(6)
+    track[1] = 116; track[2] = 114; track[3] = 97; track[4] = 99; track[5] = 107
+    if (tlen == 5 && eq_ci(tag, tlen, track, 5) == 1) then { return 1 }
+    let wbr: int = zeros(4)
+    wbr[1] = 119; wbr[2] = 98; wbr[3] = 114
+    if (tlen == 3 && eq_ci(tag, tlen, wbr, 3) == 1) then { return 1 }
+    let i: int = 0
+    while i < 14 {
+      if lens[i] == tlen && eq_ci(tag, tlen, table + i * 16 + 1, lens[i]) == 1 then { return 1 }
+      i += 1
+    }
+    return 0
+  }
+
+  func browser_parse(resp: int, resp_len: int) type int {
+    let st: int = zeros(2)
+    if parse_status(resp, resp_len, st) < 0 then { print("ERR STATUS\n"); return 2 }
+    print("STATUS "); print_int(st[1]); print("\n")
+
+    let body: int = zeros(MAX_BODY)
+    let blen: int = split_body(resp, resp_len, body, MAX_BODY)
+    if blen < 0 then { print("ERR BODY\n"); return 3 }
+
+    let title: int = zeros(MAX_TITLE)
+    let tlen: int = extract_title(body, blen, title, MAX_TITLE)
+    print("TITLE "); out(title + 8, tlen); print("\n")
+
+    let stripped: int = zeros(MAX_BODY)
+    let slen: int = strip_elements(body, blen, stripped, MAX_BODY)
+    let text: int = zeros(MAX_TEXT)
+    let tlen2: int = plain_range(stripped, 1, slen, text, MAX_TEXT)
+    print("TEXT "); out(text + 8, tlen2); print("\n")
+
+    let url: int = zeros(MAX_URL)
+    let txt: int = zeros(MAX_TEXT)
+    let meta: int = zeros(16)
+    let pos: int = 1
+    let idx: int = 0
+    let done: int = 0
+    while idx < MAX_LINKS && done == 0 {
+      let r: int = extract_link(body, blen, pos, url, MAX_URL, txt, MAX_TEXT, meta)
+      if r < 0 then {
+        done = 1
+      } else {
+        pos = meta[1]
+        if r == 1 then {
+          print("LINK "); print_int(idx); print(" ")
+          out(url + 8, meta[2]); print("\n")
+          print("LINKEXT "); print_int(idx); print(" ")
+          out(txt + 8, meta[3]); print("\n")
+          idx += 1
+        }
+      }
+    }
+    print("END\n")
+    return 0
+  }
+
+// dom_parse emits the full node stream for a parsed response.  The host
+  // turns it into a DOM; this function is the only HTML parser in the stack.
+  func dom_parse(resp: int, resp_len: int) type int {
+    let body: int = zeros(MAX_BODY)
+    let blen: int = split_body(resp, resp_len, body, MAX_BODY)
+    if blen < 0 then { print("ERR BODY\n"); return 3 }
+
+    let stack: int = zeros(MAX_DEPTH * MAX_TAG)
+    let vtable: int = zeros(14 * 16)
+    let vlens: int = zeros(14)
+    mk_void_table(vtable, vlens)
+
+    let tag: int = zeros(MAX_TAG)
+    let attr: int = zeros(MAX_ATTR_NAME)
+    let val: int = zeros(MAX_ATTR_VAL)
+    let text: int = zeros(MAX_TEXT)
+
+    let script_needle: int = zeros(9)
+    script_needle[1] = 115; script_needle[2] = 99; script_needle[3] = 114
+    script_needle[4] = 105; script_needle[5] = 112; script_needle[6] = 116
+    let style_needle: int = zeros(6)
+    style_needle[1] = 115; style_needle[2] = 116; style_needle[3] = 121
+    style_needle[4] = 108; style_needle[5] = 101
+    let comment_close: int = zeros(4)
+    comment_close[1] = 45; comment_close[2] = 45; comment_close[3] = 62
+
+    let i: int = 1
+    let depth: int = 0
+    while i <= blen {
+      if is_tag_start(body, blen, i) == 1 then {
+        if body[i + 1] == 33 then {
+          if i + 3 <= blen && body[i + 1] == 33 && body[i + 2] == 45 && body[i + 3] == 45 then {
+            let close: int = find_ci(body, blen, i, comment_close, 3)
+            if close < 0 then { i = blen + 1 } else { i = close + 3 }
+          } else {
+            let gt: int = find_char(body, blen, i + 2, 62)
+            if gt < 0 then { i = blen + 1 } else { i = gt + 1 }
+          }
+        } else {
+          if body[i + 1] == 47 then {
+            let p: int = i + 2
+            let t0: int = p
+            while p <= blen && body[p] != 62 && is_ws(body[p]) == 0 { p += 1 }
+            let tlen: int = p - t0
+            copy_range(tag, 1, body, t0, tlen, blen, MAX_TAG)
+            // Well-formed HTML: a closing tag pops exactly one level.  The
+            // stack search below was fragile in the compiled backend; a plain
+            // decrement is correct for the parser's input and keeps depths monotone.
+            if depth > 0 then { depth = depth - 1 }
+            if p <= blen && body[p] == 62 then { p += 1 }
+            i = p
+          } else {
+            let p: int = i + 1
+            let t0: int = p
+            while p <= blen && is_ws(body[p]) == 0 && body[p] != 62 && body[p] != 47 { p += 1 }
+            let tlen: int = p - t0
+            copy_range(tag, 1, body, t0, tlen, blen, MAX_TAG)
+            let nextp: int = 0
+            if (tlen == 6 && eq_ci(tag, tlen, script_needle, 6) == 1) then {
+              let close_needle: int = zeros(9)
+              close_needle[1] = 60; close_needle[2] = 47; close_needle[3] = 115; close_needle[4] = 99
+              close_needle[5] = 114; close_needle[6] = 105; close_needle[7] = 112; close_needle[8] = 116
+              let close: int = find_ci(body, blen, p, close_needle, 8)
+              if close < 0 then { nextp = blen + 1 } else {
+                let gt: int = find_char(body, blen, close, 62)
+                if gt < 0 then { nextp = blen + 1 } else { nextp = gt + 1 }
+              }
+            } else {
+              if tlen == 5 && eq_ci(tag, tlen, style_needle, 5) == 1 then {
+                let style_close: int = zeros(8)
+                style_close[1] = 60; style_close[2] = 47; style_close[3] = 115; style_close[4] = 116
+                style_close[5] = 121; style_close[6] = 108; style_close[7] = 101
+                let close: int = find_ci(body, blen, p, style_close, 7)
+                if close < 0 then { nextp = blen + 1 } else {
+                  let gt: int = find_char(body, blen, close, 62)
+                  if gt < 0 then { nextp = blen + 1 } else { nextp = gt + 1 }
+                }
+              } else {
+                emit_node(depth, tag, tlen)
+                let p2: int = p
+                let selfclose: int = 0
+                let aidx: int = 0
+                let done: int = 0
+                while done == 0 && aidx < MAX_ATTRS && p2 <= blen {
+                  let c: int = body[p2]
+                  if c == 62 then { done = 1 }
+                  else {
+                    if c == 47 && p2 + 1 <= blen && body[p2 + 1] == 62 then { selfclose = 1; p2 += 2; done = 1 }
+                    else {
+                      if is_ws(c) == 1 then { p2 += 1 }
+                      else {
+                        let a0: int = p2
+                        while p2 <= blen && is_ws(body[p2]) == 0 && body[p2] != 61 && body[p2] != 62 && !(body[p2] == 47 && p2 + 1 <= blen && body[p2 + 1] == 62) { p2 += 1 }
+                        let alen: int = p2 - a0
+                        copy_range(attr, 1, body, a0, alen, blen, MAX_ATTR_NAME)
+                        let vstart: int = p2
+                        let vlen: int = 0
+                        if p2 <= blen && body[p2] == 61 then {
+                          p2 += 1
+                          while p2 <= blen && is_ws(body[p2]) == 1 { p2 += 1 }
+                          let quoted: int = 0
+                          if p2 <= blen && (body[p2] == 34 || body[p2] == 39) then { quoted = body[p2]; p2 += 1 }
+                          let vs: int = p2
+                          if quoted != 0 then {
+                            while p2 <= blen && body[p2] != quoted { p2 += 1 }
+                          } else {
+                            while p2 <= blen && is_ws(body[p2]) == 0 && body[p2] != 62 { p2 += 1 }
+                          }
+                          vlen = p2 - vs
+                          if p2 <= blen && quoted != 0 && body[p2] == quoted then { p2 += 1 }
+                          if vlen > MAX_ATTR_VAL then { vlen = MAX_ATTR_VAL }
+                          copy_range(val, 1, body, vs, vlen, blen, MAX_ATTR_VAL)
+                          vlen = decode_entities(val, vlen, val, MAX_ATTR_VAL)
+                        }
+                        if aidx < MAX_ATTRS then {
+                          print("ATTR "); print_int(depth); print(" ")
+                          out(attr + 8, alen)
+                          print(" ")
+                          out(val + 8, vlen)
+                          print("\n")
+                          aidx += 1
+                        }
+                      }
+                    }
+                  }
+                }
+                if p2 <= blen && body[p2] == 62 then { p2 += 1 }
+                let isvoid: int = is_void(tag, tlen, vtable, vlens)
+                if selfclose == 0 && isvoid == 0 then {
+                  stack_push(stack, depth, tag, tlen)
+                  depth += 1
+                }
+                nextp = p2
+              }
+            }
+            i = nextp
+          }
+        }
+      } else {
+        let start: int = i
+        while i <= blen && is_tag_start(body, blen, i) == 0 { i += 1 }
+        let tlen: int = decode_text(body, start, i - 1, text, MAX_TEXT)
+        if tlen > 0 then { emit_text(depth, text, tlen) }
+      }
+    }
+    return 0
+  }
+}

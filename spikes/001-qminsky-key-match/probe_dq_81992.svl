@@ -1,0 +1,34 @@
+import "secp256k1_lib.svl"
+
+module probe_d_to_q {
+  func print16(a: int) type void {
+    let i: int = 0
+    while i < 16 {
+      print_int(a[i])
+      print(" ")
+      i += 1
+    }
+    print("\n")
+  }
+
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let two: int = zeros(16)
+    two[0] = 2
+    let exp: int = zeros(16)
+    sub16(p, two, exp)
+    let d: int = [4360, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let px: int = zeros(16)
+    let py: int = zeros(16)
+    let pz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+    scalar_mul(d, gx, gy, px, py, pz, p)
+    to_affine(px, py, pz, ax, ay, p, exp)
+    print16(ax)
+    print16(ay)
+    return 0
+  }
+}

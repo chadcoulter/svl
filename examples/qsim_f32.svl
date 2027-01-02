@@ -1,0 +1,75 @@
+// Flat f32 state-vector simulation for three qubits.
+//
+// The amplitude array is allocated once in main and every gate mutates it in
+// place; there is no per-gate allocation. The three-qubit gate loops use
+// `for i in 0..8`, which the compiler lowers by unrolling the fixed, small,
+// side-effect-free trip count. `f32_bits` exposes the raw f32 bits so a harness
+// can compare the state against an independent NumPy statevector without
+// adding a float-printing ABI.
+//
+// Run:  python3 examples/run_example.py examples/qsim_f32.svl
+// Test: python3 -m pytest tests/test_qsim_f32.py -q
+
+module qsim_f32 {
+  // Hadamard on qubit q of a 3-qubit state. The amplitude array layout is
+  // [a0..a7] with q0 the least-significant bit, matching the NumPy oracle.
+  func hadamard3(amps: [f32], q: int) type void {
+    let step: int = 1 << q
+    for i in 0..8 {
+      let j: int = i ^ step
+      if i < j then {
+        let a: f32 = amps[i]
+        let b: f32 = amps[j]
+        let h: f32 = f32(0.70710678118654752440)
+        amps[i] = (a + b) * h
+        amps[j] = (a - b) * h
+      }
+    }
+  }
+
+  // CNOT with control `ctrl` and target `targ`, both in 0..2.
+  func cnot3(amps: [f32], ctrl: int, targ: int) type void {
+    let cstep: int = 1 << ctrl
+    let tstep: int = 1 << targ
+    for i in 0..8 {
+      let j: int = i ^ tstep
+      if (i & cstep) != 0 then {
+        if i < j then {
+          let a: f32 = amps[i]
+          let b: f32 = amps[j]
+          amps[i] = b
+          amps[j] = a
+        }
+      }
+    }
+  }
+
+  func main() type int {
+    let size: int = 8
+    let amps: [f32] = zeros_f32(size)
+    amps[0] = 1.0
+
+    hadamard3(amps, 0)
+    cnot3(amps, 0, 1)
+    hadamard3(amps, 2)
+
+    print("a0bits=")
+    print_int(f32_bits(amps[0]))
+    print(" a1bits=")
+    print_int(f32_bits(amps[1]))
+    print(" a2bits=")
+    print_int(f32_bits(amps[2]))
+    print(" a3bits=")
+    print_int(f32_bits(amps[3]))
+    print(" a4bits=")
+    print_int(f32_bits(amps[4]))
+    print(" a5bits=")
+    print_int(f32_bits(amps[5]))
+    print(" a6bits=")
+    print_int(f32_bits(amps[6]))
+    print(" a7bits=")
+    print_int(f32_bits(amps[7]))
+    print("\nRESULT OK\n")
+    return 0
+  }
+}

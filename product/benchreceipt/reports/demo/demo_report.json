@@ -1,0 +1,37 @@
+{
+  "baseline": {
+    "manifest_sha256": "38aad2ff184d2ff738ef8d95a7f37e31fad465ab2753fda5719bcc21447b09aa",
+    "median_s": 0.037865,
+    "run_id": "demo-baseline-001",
+    "verdict": "within_target"
+  },
+  "candidate": {
+    "manifest_sha256": "dac061ccfe3b45a095576d624372dde20dc30f98f85eb835edaf8de76953b0fb",
+    "median_s": 0.060112,
+    "run_id": "demo-candidate-002",
+    "verdict": "within_target"
+  },
+  "comparison": {
+    "manifest_sha256": "574400666c3c8c7c5ebabfb8ea9f7d658bc92e6bb60170bd1e854b3642b855a6",
+    "ratio_candidate_over_baseline": 1.587535,
+    "verdict": "candidate_slower"
+  },
+  "demo": "workload-size comparison with verified reports",
+  "limitations": [
+    "Run only commands you are authorized to execute in the target environment. Benchmark reports can include paths, command lines, and selected environment values; treat them as potentially sensitive.",
+    "BenchReceipt records and compares evidence; it does not tune, optimize, or guarantee that a result will reproduce on another machine or workload.",
+    "Timings are environment-specific. A valid report proves the recorded run and manifest are internally consistent, not that the same number will appear elsewhere.",
+    "Do not compare reports from different commands, inputs, working directories, or environments without checking the evidence. A comparison is only as good as the two reports and their source links.",
+    "This is not a substitute for a representative workload, a profiler, or a statistical study. Use enough repetitions and report the distribution, not just the minimum."
+  ],
+  "ok": true,
+  "product": "benchreceipt",
+  "schema": "benchreceipt/demo/1",
+  "scope": "Synthetic BenchReceipt demo. The demo runs two workload sizes of the same expression, records evidence, and verifies the comparison. It does not tune or optimize the workload.",
+  "verification": {
+    "baseline_ok": true,
+    "candidate_ok": true,
+    "comparison_ok": true
+  },
+  "version": "0.1.0"
+}

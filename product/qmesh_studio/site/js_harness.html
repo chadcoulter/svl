@@ -1,0 +1,39 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>JS harness</title></head>
+<body>
+<h1>JS harness</h1>
+<pre id="out">running…</pre>
+<script src="svl_browser.js?v=2"></script>
+<script src="tinybrowser/client.js?v=1"></script>
+<script>
+(async function () {
+  const out = document.getElementById('out');
+  const say = (s) => { out.textContent += '\n' + s; };
+  const has = (s, needle) => String(s).indexOf(needle) >= 0 ? 'YES' : 'no';
+  try {
+    say('TinyBrowser ready=' + (typeof TinyBrowserApp !== 'undefined'));
+    const t0 = performance.now();
+    const a = await SvlBrowser.runFetch('http://127.0.0.1:8138/js_test.html');
+    say('runFetch js page: rc=' + a.rc + ' mode=' + a.mode + ' ms=' + Math.round(performance.now() - t0));
+    say('  inline=' + has(a.output, 'JS_INLINE_42') + ' external=' + has(a.output, 'JS_EXTERNAL_99') +
+        ' timer=' + has(a.output, 'JS_TIMER_77') + ' addedLink=' + has(a.output, 'JS_ADDED_LINK') +
+        ' initial=' + has(a.output, 'STATIC_DYNAMIC_INITIAL'));
+
+    const t1 = performance.now();
+    const b = await SvlBrowser.runFetch('http://127.0.0.1:8138/js_test.html', { js: false });
+    say('runFetch js:false: rc=' + b.rc + ' mode=' + b.mode + ' ms=' + Math.round(performance.now() - t1));
+    say('  inline=' + has(b.output, 'JS_INLINE_42') + ' initial=' + has(b.output, 'STATIC_DYNAMIC_INITIAL'));
+
+    const t2 = performance.now();
+    const c = await SvlBrowser.runFetch('http://127.0.0.1:8138/static.html');
+    say('runFetch static page: rc=' + c.rc + ' mode=' + c.mode + ' ms=' + Math.round(performance.now() - t2));
+    say('  marker=' + has(c.output, 'STATIC_PURE_123'));
+
+    const d = await SvlBrowser.runFetchJs('http://127.0.0.1:8138/js_test.html');
+    say('runFetchJs: rc=' + d.rc + ' mode=' + d.mode + ' timer=' + has(d.output, 'JS_TIMER_77'));
+  } catch (e) { say('ERROR ' + e); }
+})();
+</script>
+</body>
+</html>

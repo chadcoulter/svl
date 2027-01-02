@@ -1,0 +1,191 @@
+// Multi-vector ECDSA sign/verify test for the SVL secp256k1 library.
+//
+// Five (d, k, z) triples: three use D_RANDOM, one uses d=N-1, one uses d=2.
+// The nonces and messages differ.  For each case the program derives Q = d*G,
+// signs z with k, verifies the signature, tampers s, and verifies the tampered
+// signature must fail.  examples/secp256k1_ecdsa_multi_harness.py compares
+// r/s with an independent pure-Python ECDSA and cryptography, and runs a
+// tampered-d negative control.
+//
+// SVL quirk: assign all 16 limbs of every 256-bit scalar (see secp256k1_lib.svl).
+import "secp256k1_lib.svl"
+
+module secp256k1_ecdsa_multi {
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let n: int = [16705, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let two: int = zeros(16)
+    two[0] = 2
+    let exp: int = zeros(16)
+    let expn: int = zeros(16)
+    sub16(p, two, exp)
+    sub16(n, two, expn)
+    let one: int = zeros(16)
+    one[0] = 1
+    let zero: int = zeros(16)
+    let d1: int = [525, 52974, 52057, 14694, 10051, 6050, 57452, 39875, 44363, 40928, 32869, 25552, 55046, 39502, 58072, 47952]
+    let k1: int = [723, 38402, 18838, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+    let z1: int = [55426, 12654, 58737, 52324, 28877, 36176, 22157, 10204, 30379, 16626, 29622, 38441, 52093, 47314, 10583, 23858]
+    let px1: int = zeros(16)
+    let py1: int = zeros(16)
+    let pz1: int = zeros(16)
+    let qx1: int = zeros(16)
+    let qy1: int = zeros(16)
+    let r1: int = zeros(16)
+    let s1: int = zeros(16)
+    let sbad1: int = zeros(16)
+    let ok1: int = zeros(16)
+    let okbad1: int = zeros(16)
+    scalar_mul(d1, gx, gy, px1, py1, pz1, p)
+    to_affine(px1, py1, pz1, qx1, qy1, p, exp)
+    sign_ecdsa(d1, k1, z1, gx, gy, p, n, exp, expn, r1, s1)
+    verify_ecdsa(gx, gy, qx1, qy1, z1, r1, s1, n, expn, p, exp, ok1)
+    print("CASE 1 R ")
+    print16(r1)
+    print("CASE 1 S ")
+    print16(s1)
+    print("CASE 1 V ")
+    print_int(ok1[0])
+    print("\n")
+    copy16(s1, sbad1)
+    sbad1[0] = (s1[0] + 1) % 65536
+    verify_ecdsa(gx, gy, qx1, qy1, z1, r1, sbad1, n, expn, p, exp, okbad1)
+    print("CASE 1 T ")
+    print_int(okbad1[0])
+    print("\n")
+    assert cmp16(ok1, one) == 0
+    assert cmp16(okbad1, zero) == 0
+    let d2: int = [525, 52974, 52057, 14694, 10051, 6050, 57452, 39875, 44363, 40928, 32869, 25552, 55046, 39502, 58072, 47952]
+    let k2: int = [27785, 60494, 64152, 2094, 12752, 10655, 14370, 41993, 29508, 880, 35374, 4889, 2259, 34211, 27272, 9279]
+    let z2: int = [44656, 35219, 54743, 64675, 5935, 34440, 7902, 11254, 2763, 47879, 26269, 6595, 40222, 9932, 54995, 483]
+    let px2: int = zeros(16)
+    let py2: int = zeros(16)
+    let pz2: int = zeros(16)
+    let qx2: int = zeros(16)
+    let qy2: int = zeros(16)
+    let r2: int = zeros(16)
+    let s2: int = zeros(16)
+    let sbad2: int = zeros(16)
+    let ok2: int = zeros(16)
+    let okbad2: int = zeros(16)
+    scalar_mul(d2, gx, gy, px2, py2, pz2, p)
+    to_affine(px2, py2, pz2, qx2, qy2, p, exp)
+    sign_ecdsa(d2, k2, z2, gx, gy, p, n, exp, expn, r2, s2)
+    verify_ecdsa(gx, gy, qx2, qy2, z2, r2, s2, n, expn, p, exp, ok2)
+    print("CASE 2 R ")
+    print16(r2)
+    print("CASE 2 S ")
+    print16(s2)
+    print("CASE 2 V ")
+    print_int(ok2[0])
+    print("\n")
+    copy16(s2, sbad2)
+    sbad2[0] = (s2[0] + 1) % 65536
+    verify_ecdsa(gx, gy, qx2, qy2, z2, r2, sbad2, n, expn, p, exp, okbad2)
+    print("CASE 2 T ")
+    print_int(okbad2[0])
+    print("\n")
+    assert cmp16(ok2, one) == 0
+    assert cmp16(okbad2, zero) == 0
+    let d3: int = [525, 52974, 52057, 14694, 10051, 6050, 57452, 39875, 44363, 40928, 32869, 25552, 55046, 39502, 58072, 47952]
+    let k3: int = [55282, 15446, 7811, 3888, 5517, 30001, 32927, 51371, 3180, 13545, 26319, 48724, 4983, 14544, 8678, 17704]
+    let z3: int = [51956, 58053, 31037, 30049, 2596, 55401, 30770, 23199, 7330, 10300, 5249, 54616, 43264, 14738, 65119, 9489]
+    let px3: int = zeros(16)
+    let py3: int = zeros(16)
+    let pz3: int = zeros(16)
+    let qx3: int = zeros(16)
+    let qy3: int = zeros(16)
+    let r3: int = zeros(16)
+    let s3: int = zeros(16)
+    let sbad3: int = zeros(16)
+    let ok3: int = zeros(16)
+    let okbad3: int = zeros(16)
+    scalar_mul(d3, gx, gy, px3, py3, pz3, p)
+    to_affine(px3, py3, pz3, qx3, qy3, p, exp)
+    sign_ecdsa(d3, k3, z3, gx, gy, p, n, exp, expn, r3, s3)
+    verify_ecdsa(gx, gy, qx3, qy3, z3, r3, s3, n, expn, p, exp, ok3)
+    print("CASE 3 R ")
+    print16(r3)
+    print("CASE 3 S ")
+    print16(s3)
+    print("CASE 3 V ")
+    print_int(ok3[0])
+    print("\n")
+    copy16(s3, sbad3)
+    sbad3[0] = (s3[0] + 1) % 65536
+    verify_ecdsa(gx, gy, qx3, qy3, z3, r3, sbad3, n, expn, p, exp, okbad3)
+    print("CASE 3 T ")
+    print_int(okbad3[0])
+    print("\n")
+    assert cmp16(ok3, one) == 0
+    assert cmp16(okbad3, zero) == 0
+    let d4: int = [16704, 53302, 24204, 49106, 41019, 44872, 56550, 47790, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let k4: int = [63240, 54758, 46020, 37282, 32640, 23918, 15180, 6442, 63240, 54758, 41924, 37250, 24432, 7229, 20010, 11]
+    let z4: int = [64715, 13929, 52304, 57650, 10789, 47585, 32501, 50350, 3185, 22522, 57655, 11302, 64443, 33760, 13537, 21702]
+    let px4: int = zeros(16)
+    let py4: int = zeros(16)
+    let pz4: int = zeros(16)
+    let qx4: int = zeros(16)
+    let qy4: int = zeros(16)
+    let r4: int = zeros(16)
+    let s4: int = zeros(16)
+    let sbad4: int = zeros(16)
+    let ok4: int = zeros(16)
+    let okbad4: int = zeros(16)
+    scalar_mul(d4, gx, gy, px4, py4, pz4, p)
+    to_affine(px4, py4, pz4, qx4, qy4, p, exp)
+    sign_ecdsa(d4, k4, z4, gx, gy, p, n, exp, expn, r4, s4)
+    verify_ecdsa(gx, gy, qx4, qy4, z4, r4, s4, n, expn, p, exp, ok4)
+    print("CASE 4 R ")
+    print16(r4)
+    print("CASE 4 S ")
+    print16(s4)
+    print("CASE 4 V ")
+    print_int(ok4[0])
+    print("\n")
+    copy16(s4, sbad4)
+    sbad4[0] = (s4[0] + 1) % 65536
+    verify_ecdsa(gx, gy, qx4, qy4, z4, r4, sbad4, n, expn, p, exp, okbad4)
+    print("CASE 4 T ")
+    print_int(okbad4[0])
+    print("\n")
+    assert cmp16(ok4, one) == 0
+    assert cmp16(okbad4, zero) == 0
+    let d5: int = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let k5: int = [32913, 28287, 19549, 10811, 2073, 59127, 50389, 41651, 32913, 28287, 19549, 10811, 63513, 54502, 54194, 197]
+    let z5: int = [50803, 14308, 39424, 29437, 22978, 27302, 14016, 30344, 24511, 59990, 7296, 37760, 62989, 26290, 21755, 15842]
+    let px5: int = zeros(16)
+    let py5: int = zeros(16)
+    let pz5: int = zeros(16)
+    let qx5: int = zeros(16)
+    let qy5: int = zeros(16)
+    let r5: int = zeros(16)
+    let s5: int = zeros(16)
+    let sbad5: int = zeros(16)
+    let ok5: int = zeros(16)
+    let okbad5: int = zeros(16)
+    scalar_mul(d5, gx, gy, px5, py5, pz5, p)
+    to_affine(px5, py5, pz5, qx5, qy5, p, exp)
+    sign_ecdsa(d5, k5, z5, gx, gy, p, n, exp, expn, r5, s5)
+    verify_ecdsa(gx, gy, qx5, qy5, z5, r5, s5, n, expn, p, exp, ok5)
+    print("CASE 5 R ")
+    print16(r5)
+    print("CASE 5 S ")
+    print16(s5)
+    print("CASE 5 V ")
+    print_int(ok5[0])
+    print("\n")
+    copy16(s5, sbad5)
+    sbad5[0] = (s5[0] + 1) % 65536
+    verify_ecdsa(gx, gy, qx5, qy5, z5, r5, sbad5, n, expn, p, exp, okbad5)
+    print("CASE 5 T ")
+    print_int(okbad5[0])
+    print("\n")
+    assert cmp16(ok5, one) == 0
+    assert cmp16(okbad5, zero) == 0
+    print("RESULT OK\n")
+    return 0
+  }
+}

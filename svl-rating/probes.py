@@ -16,7 +16,7 @@ import sys
 import tempfile
 import time
 
-ROOT = "/home/sudosudo/.openclaw/workspace"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 os.chdir(ROOT)
 
@@ -349,7 +349,7 @@ def probe_backend_artifacts():
                f"{type(exc).__name__}: {str(exc)[:80]}")
 
     # P28 compile time + artifact size on a real program
-    sieve = open("/home/sudosudo/svl-release/examples/sieve.svl").read()
+    sieve = open(os.path.join(ROOT, "examples", "sieve.svl")).read()
     t0 = time.time()
     wat = compile_ok(sieve)
     dt = time.time() - t0
@@ -486,9 +486,11 @@ def probe_tooling():
 
     # P23 CI workflow branch
     ci = open(os.path.join(ROOT, ".github", "workflows", "ci.yml")).read()
-    branch = "master" if "branches: [master]" in ci else ("main" if "branches: [main]" in ci else "?")
     cur = subprocess.run(["git", "-C", ROOT, "rev-parse", "--abbrev-ref", "HEAD"],
                          capture_output=True, text=True).stdout.strip()
+    m = re.search(r"branches:\s*\[([^\]]*)\]", ci)
+    triggered = [b.strip().strip("'\"") for b in m.group(1).split(",")] if m else []
+    branch = cur if cur in triggered else "?"
     record("P23", "CI triggers on the repo's actual branch", "PASS" if branch == cur else "FAIL",
            f"workflow triggers on '{branch}', repo branch is '{cur}'")
 
@@ -513,7 +515,7 @@ def probe_programs_vs_oracle():
     """Run the shipped examples and diff against the documented expected output."""
     import svl.compiler_wasm as cw
     # bubble_sort
-    bs = open("/home/sudosudo/svl-release/examples/bubble_sort.svl").read()
+    bs = open(os.path.join(ROOT, "examples", "bubble_sort.svl")).read()
     rv, out = run_wat(cw.compile_file_to_wasm(bs))
     expected = "sorted=1 sum=28 cmps=15 swaps=8 odds=6\n"
     got = out.decode("utf-8", "replace")
@@ -521,7 +523,7 @@ def probe_programs_vs_oracle():
            f"got {got!r}" + ("" if got == expected else f", expected {expected!r}"))
 
     # sieve
-    sv = open("/home/sudosudo/svl-release/examples/sieve.svl").read()
+    sv = open(os.path.join(ROOT, "examples", "sieve.svl")).read()
     rv, out = run_wat(cw.compile_file_to_wasm(sv))
     expected = "pi(10)=4 pi(40)=12 pi(70)=19 pi(100)=25 \n"
     got = out.decode("utf-8", "replace")

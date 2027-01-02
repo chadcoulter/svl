@@ -1,0 +1,2067 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QMinSky OS 1.0 — Investor Technical Report</title>
+<style>
+  @page {
+    size: A4;
+    margin: 16mm 15mm 18mm 15mm;
+    @bottom-center {
+      content: "QMinSky OS — Investor Technical Report — " counter(page) " / " counter(pages);
+      font-size: 8pt;
+      color: #6b7280;
+    }
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  body {
+    font: 10.2pt/1.45 "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #1f2933;
+    max-width: 880px;
+    margin: 0 auto;
+    padding: 26px 30px 40px 30px;
+    background: #fff;
+  }
+  .cover {
+    background: #0b1220;
+    color: #e5e7eb;
+    margin: -26px -30px 26px -30px;
+    padding: 44px 34px 34px 34px;
+    min-height: 245mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .cover-kicker {
+    font-size: 8.5pt;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    color: #5eead4;
+    margin-bottom: 18px;
+  }
+  .cover h1 {
+    color: #fff;
+    font-size: 40pt;
+    line-height: 1.0;
+    margin: 0 0 10px 0;
+    border: 0;
+    padding: 0;
+  }
+  .cover-sub { font-size: 15pt; color: #cbd5e1; max-width: 700px; }
+  .cover-meta { margin-top: 18px; font-size: 9.5pt; color: #94a3b8; }
+  .cover-thesis {
+    margin: 28px 0 24px 0;
+    padding: 18px 20px;
+    border-left: 4px solid #5eead4;
+    background: #111c33;
+  }
+  .cover-thesis-label {
+    font-size: 8pt;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #5eead4;
+    margin-bottom: 6px;
+  }
+  .cover-thesis p { margin: 0; font-size: 12.5pt; line-height: 1.4; color: #e2e8f0; }
+  .cover-foot {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px 24px;
+    border-top: 1px solid #1e293b;
+    padding-top: 16px;
+    font-size: 10pt;
+    color: #cbd5e1;
+  }
+  .cover-foot strong { color: #fff; }
+  .page-break { break-before: page; page-break-before: always; }
+  .contents { margin: 8px 0 0 0; }
+  .contents-title {
+    font-size: 8.5pt;
+    letter-spacing: 0.16em;
+    text-transform: uppercase;
+    color: #0f766e;
+    margin-bottom: 8px;
+  }
+  .contents-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px 30px;
+    font-size: 10pt;
+  }
+  .contents-grid span { color: #0f766e; font-weight: 700; margin-right: 6px; }
+  .contents-read {
+    margin-top: 14px;
+    padding: 10px 12px;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    font-size: 9.2pt;
+    color: #334155;
+  }
+  .contents-note { margin-top: 14px; font-size: 9pt; color: #4b5563; }
+  h1 {
+    font-size: 23pt;
+    line-height: 1.15;
+    color: #0f172a;
+    margin: 26px 0 10px 0;
+    padding-bottom: 6px;
+    border-bottom: 2px solid #0f766e;
+  }
+  h2 {
+    font-size: 16.5pt;
+    color: #0f172a;
+    margin: 24px 0 8px 0;
+  }
+  h3 {
+    font-size: 12.5pt;
+    color: #115e59;
+    margin: 18px 0 6px 0;
+  }
+  p { margin: 7px 0 9px 0; }
+  ul, ol { margin: 6px 0 10px 18px; padding: 0; }
+  li { margin: 3px 0; }
+  strong { color: #0f172a; }
+  a { color: #0f766e; text-decoration: none; }
+  blockquote {
+    margin: 12px 0;
+    padding: 10px 14px;
+    background: #f0fdfa;
+    border-left: 4px solid #0f766e;
+    color: #134e4a;
+  }
+  blockquote p { margin: 4px 0; }
+  code {
+    font-family: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+    font-size: 8.8pt;
+    background: #f1f5f9;
+    padding: 1px 4px;
+    border-radius: 3px;
+  }
+  pre {
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 12px 14px;
+    border-radius: 6px;
+    overflow: auto;
+    font-size: 8.6pt;
+    line-height: 1.4;
+  }
+  pre code { background: transparent; color: inherit; padding: 0; }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    margin: 12px 0 16px 0;
+    font-size: 9pt;
+  }
+  thead { background: #0f172a; color: #fff; }
+  th, td {
+    border: 1px solid #cbd5e1;
+    padding: 6px 8px;
+    text-align: left;
+    vertical-align: top;
+  }
+  tbody tr:nth-child(even) { background: #f8fafc; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
+  thead { display: table-header-group; }
+  .chart {
+    margin: 14px 0 16px 0;
+    padding: 12px 14px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .chart-title { font-size: 10.5pt; font-weight: 700; color: #0f172a; margin-bottom: 8px; }
+  .chart-table { width: 100%; border-collapse: collapse; margin: 0; font-size: 9pt; }
+  .chart-table th {
+    width: 220px;
+    border: 0;
+    padding: 3px 8px 3px 0;
+    background: transparent;
+    color: #1f2933;
+  }
+  .chart-table td { border: 0; padding: 3px 0; }
+  .bar {
+    background: #0f766e;
+    color: #fff;
+    padding: 3px 8px;
+    border-radius: 3px;
+    min-width: 42px;
+  }
+  .chart-note { font-size: 8.4pt; color: #475569; margin-top: 8px; }
+  .memo { font-size: 8.95pt; line-height: 1.30; }
+  .memo h1 { font-size: 20pt; margin: 0 0 8px 0; }
+  .memo table { font-size: 8.2pt; margin: 8px 0 10px 0; }
+  .memo p { margin: 5px 0 7px 0; }
+  hr { border: 0; border-top: 1px solid #cbd5e1; margin: 20px 0; }
+  @media print {
+    body { padding: 0; max-width: none; }
+    .cover { margin: 0; padding: 30mm 20mm; min-height: 250mm; }
+    h1, h2, h3 { break-after: avoid; page-break-after: avoid; }
+    table, pre, blockquote, .chart { break-inside: avoid; page-break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+
+<div class="cover">
+  <div>
+    <div class="cover-kicker">Investor Technical Report</div>
+    <h1>QMinSky OS 1.0</h1>
+    <div class="cover-sub">A browser desktop of 28 apps with identity, workgroups, session proofs, a sandbox, and failure paths a buyer can run</div>
+    <div class="cover-meta">14 December 2026 &nbsp;·&nbsp; Investor technical report &nbsp;·&nbsp; working tree, not a tagged release</div>
+    <div class="cover-thesis">
+      <div class="cover-thesis-label">Thesis</div>
+      <p>QMinSky OS is a verification-first computing environment that runs in a browser tab. Its operating-system layer accounts for 9,092 bytes of emulated memory; its 28 apps are real processes sharing one filesystem, one scheduler, one audit chain and one identity model, with a workgroup service, signed session proofs and a capability sandbox alongside the vault. The near-term product is self-healing encrypted storage &mdash; decode-free repair certificates, four-node reconstruction over durable IndexedDB shards, and key rotation proven by a negative test. The quantum workbench is the showcase. The honest limits are stated in the document: the quantum layer is simulation, the relay is a single host process, and there is no paid customer yet.</p>
+    </div>
+  </div>
+  <div class="cover-foot">
+    <div><strong>28</strong> desktop apps &nbsp;·&nbsp; 38 registered definitions</div>
+    <div><strong>9,092 B</strong> minimal OS layer in a 10 KiB envelope</div>
+    <div><strong>28</strong> e2e scenarios &nbsp;·&nbsp; 158 host checks</div>
+    <div><strong>243 ms</strong> warm boot &nbsp;·&nbsp; 16 MiB simulated machine</div>
+  </div>
+</div>
+<div class="page-break"></div>
+
+
+<div class="contents">
+  <div class="contents-title">Contents</div>
+  <div class="contents-grid">
+      <div><span>00</span> Investor memo at a glance</div>
+      <div><span>01</span> Executive summary</div>
+      <div><span>02</span> The product on one page</div>
+      <div><span>03</span> How the OS works</div>
+      <div><span>04</span> The feature catalogue</div>
+      <div><span>05</span> Measured evidence</div>
+      <div><span>06</span> Real, simulated, not proven</div>
+      <div><span>07</span> Comparable systems</div>
+      <div><span>08</span> Market and business model</div>
+      <div><span>09</span> Roadmap and milestones</div>
+      <div><span>10</span> Investment case and diligence</div>
+      <div><span>11</span> What we will measure next</div>
+      <div><span>A</span> Reproduce the demo</div>
+      <div><span>B</span> Snapshot manifest</div>
+      <div><span>C</span> File inventory</div>
+      <div><span>D</span> Glossary</div>
+      <div><span>E</span> Measurement method</div>
+      <div><span>F</span> Sources and market data</div>
+  </div>
+  <div class="contents-read">
+    <strong>How to read this report.</strong> Page 3 is the one-page investor memo. Section 1 is the summary; section 3 explains how the platform works; section 4 is the feature catalogue, where every app is described by what it does, how it works, and the problem it solves; section 5 is the measurement evidence; section 6 separates real code from simulation and lists what is not proven; section 7 compares footprints; sections 8&ndash;10 cover the market, roadmap and investment case.
+  </div>
+  <div class="contents-note">Measurements are labelled <em>live</em> (run for this report), <em>recorded</em> (earlier run, reproducible via the gate) or <em>simulated</em> (a model, not hardware).</div>
+</div>
+<div class="page-break"></div>
+
+<div class="memo">
+<h2>00. Investor memo at a glance</h2>
+<p><strong>QMinSky OS is a working browser desktop with 28 apps on it, not a mockup.</strong> One page delivers a window manager, a virtual filesystem, a process table, a hash-chained audit ledger, a per-account identity and quota layer, a session relay for multiplayer apps, a host workgroup service with roles and approvals, signed session proofs, a capability-brokered App Sandbox, and 28 desktop applications: eleven fault-injection and distributed-systems labs, ten quantum/verification tools, and seven system apps; Control Plane, Job and Trainer are installed job/utility windows rather than desktop icons. Each app is a real process with a PID, priority, state, memory accounting and CPU ticks. A live process table read during this report shows shell 900 B, QMinSky 4,096 B, Browser 4,096 B and Files 1,536 B.</p>
+<p><strong>Problem.</strong> Teams that work on quantum-ML experiments, self-healing data, and remote access assemble a simulator, a notebook, a key-management tool and a remote desktop from different vendors. The pieces do not share a filesystem, an audit trail, an identity, or a way to demonstrate failure behaviour. Most demos also stop at the happy path, so a buyer cannot tell a resilient system from a confident one.</p>
+<p><strong>Solution.</strong> QMinSky puts one shell, one VFS, one scheduler, one audit chain and one browser tab around those pieces, and it makes the failure paths first-class: a vault shard is corrupted and repaired with a certificate checked without the decoder; two nodes are killed and the data is reconstructed from survivors; a key is rotated and the old key is shown to fail; a watchdog restores corrupted files and re-hashes them independently; a scheduler asserts coverage instead of silently dropping runnable work. The same page now carries a real identity layer (accounts, quotas, token rotation, password login), a realtime relay, a host workgroup service with owner/admin/member roles and join approvals, a signed session-proof exporter, a capability-brokered App Sandbox, a spatial 3D desktop mode, and a live qsim field behind the wallpaper, so two sessions in different browsers can share a document, a QKD key exchange, a map-reduce job, or a workgroup.</p>
+<p><strong>Measured, in this snapshot (14 December 2026).</strong></p>
+<table>
+<thead>
+<tr>
+<th>What</th>
+<th>Measured result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Desktop surface</td>
+<td>28 desktop icons, 38 registered app definitions (35 in four Start categories plus 3 Installed job/utility windows), boot to <code>running</code> in <strong>243 ms</strong> warm</td>
+</tr>
+<tr>
+<td>Memory model</td>
+<td><strong>9,092 B</strong> minimal stack (shell 900 + Browser 4,096 + QMinSky 4,096) inside a 10 KiB envelope; live 4-process table <strong>10,628 B</strong>; 16 MiB simulated machine</td>
+</tr>
+<tr>
+<td>Vault (h86v2)</td>
+<td>929 B file hash-matched after a 2-byte shard repair and after two node losses; repair certificate 10 B, <code>rc=2</code>, verified without the decoder; old key fails after rotation</td>
+</tr>
+<tr>
+<td>Vault Cluster</td>
+<td>85 B plaintext → 101 B ciphertext, 4 shard pairs; killed 2 of 4 IndexedDB nodes; read recovered 85 B from 2 shards; rotation rejected the old ciphertext and the new readback matched</td>
+</tr>
+<tr>
+<td>Grover Race</td>
+<td>N=1024, target 238, <strong>25</strong> iterations, target probability <strong>0.99946124</strong>, measured index 238, probabilities sum 1.000000000000</td>
+</tr>
+<tr>
+<td>Scheduler Lab</td>
+<td>RR q=4 on six processes: avg wait <strong>17.0</strong>, avg turnaround <strong>24.5</strong>, avg response <strong>8.0</strong>, 10 context switches, 100% CPU utilisation</td>
+</tr>
+<tr>
+<td>Scheduler policy</td>
+<td>Four samplers measured on one 8-job benchmark; set-score buys priority ordering (corr 0.85) and a 13% floor at ~24% completion cost; joint stays default; fairness regression n=6/11/12 passes for product and score, joint starves at n=12</td>
+</tr>
+<tr>
+<td>Snapshot Lab</td>
+<td>17 files, 17 directories, 12 audit receipts; verify PASS on format, manifest hash, audit chain, file bindings, directory list</td>
+</tr>
+<tr>
+<td>Self-Healing Console</td>
+<td>config.json corrupted, watchdog detected drift, 3 files restored, 3 independently re-hashed, audit receipt seq 14</td>
+</tr>
+<tr>
+<td>Identity / quotas</td>
+<td>Per-account token, <code>/whoami</code> with four quotas, disabled and rotated tokens 403; usage survives restart; access log redacts the bootstrap token; password login uses scrypt and an HttpOnly cookie</td>
+</tr>
+<tr>
+<td>Workgroups</td>
+<td>86 host checks pass: create/join/pending/approve/promote/step-down/revoke/rejoin, last-owner guard, CSRF, rate limits, restart persistence and owner transfer</td>
+</tr>
+<tr>
+<td>Session proofs</td>
+<td><code>.qmp</code> binds the ledger and every served asset, signed by the host Ed25519 witness key; standalone verifier passes 9 tamper classes</td>
+</tr>
+<tr>
+<td>Multiplayer relay</td>
+<td>Two browsers, late joiner converged from the first frame, presence listed both accounts, edits matched with SHA-256 diff 0; QKD Link derived the same fingerprint in both sessions</td>
+</tr>
+<tr>
+<td>Gate</td>
+<td><code>make check</code> green: verify 7 presets, five host suites (18/22/9/23/86 checks), e2e <strong>27 scenarios</strong>; separate login suite <strong>18 checks</strong>; e2e <strong>28 scenarios</strong> with QNN</td>
+</tr>
+<tr>
+<td>Build</td>
+<td><code>build_kernels.py --check</code> OK; qsim <code>93af7eccd2d7c8ca</code> 2,027 B, Grover <code>eb92dd1b1b8fd012</code> 2,201 B; workgroup kernel rebuilt</td>
+</tr>
+</tbody>
+</table>
+<p><strong>What is real and what is simulated.</strong> The window manager, VFS, process table, scheduler, identity/quota layer, relay, audit chain, IndexedDB store and all cryptography (WebCrypto AES-256-GCM, SHA-256, HMAC) are real code executing in the browser. The h86v2 erasure codec is the real C library compiled to wasm. The quantum circuits are classical statevector simulations; the node network, QKD photon source and "remote" services are simulated inside the page or served by a local host process. No claim is made about quantum hardware, FIPS validation, multi-tenant cloud isolation, or paid customers.</p>
+<p><strong>The ask (proposed).</strong> <strong>$1.5M seed</strong> — 45% engineering/product, 25% independent audit, 20% design partners/pilots, 10% distribution/operations. The next 12 months buy a clean tagged release, a vault scale curve, external review, and three design partners with one paid pilot.</p>
+</div>
+<div class="page-break"></div>
+</div>
+<h2>1. Executive summary</h2>
+<p>QMinSky OS is a single-page desktop environment served over HTTP. It boots in a browser tab and exposes an operating-system surface: a shell, a virtual filesystem, a window manager, a process table, a scheduler, an audit ledger, an identity and quota layer, a session relay, a workgroup service, and 28 desktop applications. The current tree registers 38 app definitions; 28 appear on the desktop in three groups (System 7, Demos 11, Quantum 10). The Start menu's four categories hold 35 entries, and an Installed group adds Control Plane, Job and Trainer, which are utility/job windows rather than desktop icons. Two definitions (Cluster and Raft) are registered by their own modules when they load, which is why adding an app file is enough to make it a desktop citizen.</p>
+<p>The desktop is not a gallery of screenshots. Every app is a process. The live table below was read from the shell in this snapshot with QMinSky, Browser and Files open:</p>
+<pre><code class="language-text">PID  1  running  prio  0  mem    1KB  cpu  51  tick  22  shell *
+PID  2  ready    prio  1  mem    4KB  cpu   0  tick   2  QMinSky
+PID  3  ready    prio  1  mem    4KB  cpu   0  tick   2  Browser
+PID  4  running  prio  1  mem    2KB  cpu  73  tick   1  Files *
+</code></pre>
+<p>Those four numbers are QMinSky's emulated accounting: 900 B for the shell, 4,096 B each for QMinSky and Browser, 1,536 B for Files — 10,628 B total, which the status bar rounds to <code>mem 0.010 / 16 MB</code>. The minimal stack quoted throughout this report is shell + Browser + QMinSky = <strong>9,092 B</strong>, 88.8% of a 10 KiB design envelope. That figure describes the OS layer, not the host page: the simulated machine has 16 MiB of address space, of which 15,073,280 B is preallocated qsim scratch and 1,048,576 B is Grover scratch, and the delivery page is a static web app whose JS heap is measured separately.</p>
+<p><strong>Why the product exists.</strong> Three ordinary problems converge:</p>
+<ol>
+<li><strong>Fragmentation.</strong> Quantum-ML work, encrypted storage, and remote access usually live in different tools with different install stories and no shared audit trail.</li>
+<li><strong>Distribution.</strong> A browser/WASM target runs on a commodity laptop with no local toolchain — useful for demos, teaching, field/edge work and design-partner pilots, provided the host-side services are explicit.</li>
+<li><strong>Verification as a feature.</strong> Buyers are tired of confident output. This system shows boundary paths and negative results: a repair certificate verified without the decoder, an unrecoverable case reported as unrecoverable, a wrong data set rejected, an old key failing after rotation, a scheduler proving coverage rather than truncating silently, and a watchdog that re-hashes every restored file.</li>
+</ol>
+<p><strong>What changed since the previous revision of this report.</strong> The product is no longer a 13-app single-profile demo. It now has:</p>
+<ul>
+<li><strong>Demos group (11 apps):</strong> Chaos Mode, Vault Cluster, QKD Chat, QKD Link, Grover Race, Snapshot Lab, Scheduler Lab, Self-Healing Console, Collaborative Editor, Cluster, Raft.</li>
+<li><strong>Quantum group (10 apps):</strong> QMinSky, QNN Lab, Seed, Vault, Audit Ledger, Circuit Studio, Mission Runner, Nebula, Retro Cluster, Interference.</li>
+<li><strong>System group (7 apps):</strong> Terminal, Browser, Files, Tasks, VNC, Nmap, Workgroups.</li>
+<li><strong>Start-menu only:</strong> SSH, Editor, Calculator, Snake, Browser (SVL), Browser (SVL static). <strong>Installed:</strong> Control Plane, Job, Trainer.</li>
+<li><strong>Platform additions:</strong> per-account identity and quotas with token disable/rotation and scrypt password login behind an in-OS gate; an HttpOnly-cookie credential model shared by every app transport; a session relay (<code>/collab/stream</code>, <code>/collab/publish</code>) with server-stamped authorship and bounded replay; a host workgroup service (<code>/api/wg/*</code>, <code>wg_core.wasm</code>, WGB1 snapshots, CSRF and rate limits); signed <code>.qmp</code> session proofs with a standalone verifier; a capability-brokered App Sandbox with receipted denials; an IndexedDB shard store with transactional writes; an isolated app-crash boundary; a spatial 3D desktop mode and a live qsim field behind the wallpaper; an Apps launcher with value-ordered categories; window snapping; a learned scheduler policy with outcome-gated weights and a set-score sampler; and a versioned service-worker cache (v406 with aligned precache URLs).</li>
+</ul>
+<p><strong>The near-term product story.</strong> The strongest wedge is the vault family: a browser-deployed, self-healing encrypted store with key rotation, decode-free repair verification, and now four-node reconstruction over durable IndexedDB shards. Workgroups is the adjacent collaboration wedge: SSO-style login, owner/admin/member roles, join approvals and revocation, all enforced in an SVL kernel and persisted through an atomic snapshot. QMinSky, Nebula, Retro Cluster and the interference workbench are the showcase and teaching surface. The OS shell is the distribution layer that makes all of it easy to try. That ordering matters: the vault has a clear operational pain; the workbench is differentiated but not a mass market on its own.</p>
+<p><strong>The investment thesis.</strong> QMinSky OS is a browser-delivered, verification-first environment for secure-data work and quantum-ML experimentation. Its near-term product is self-healing encrypted storage with decode-free repair and key rotation; its workbench is the showcase that makes the stack legible; its OS layer is small enough to audit in a table of numbers. The team measures its own claims, fixes real bugs, and exposes the checks in the runtime.</p>
+<p><strong>What is not true yet.</strong> There is no paid customer, no external security audit, no server-side tenancy, no vault scale curve beyond small files, and no hardware path. The quantum layer is simulation. The relay is a single host process with per-host room files. The distributed-systems labs are single-profile simulations. Workgroup sessions are in-memory (a proxy restart signs everyone out, though the WGB1 snapshot persists), there is no invite-token flow (the slug is the invite) and no cross-host fan-out; every authenticated user can see the workgroup list. The VNC bridge authenticates correctly, but the in-OS pane stays blank because <code>vnc2.wasm</code> does not publish framebuffer dimensions from the synthetic ServerInit. The qdozer numbers are one 4-node/8-core box, not a scale curve. Those limits are stated in §6 and §10 rather than smoothed over.</p>
+<hr>
+<h2>2. The product on one page</h2>
+<table>
+<thead>
+<tr>
+<th>Group</th>
+<th>Apps</th>
+<th>What the group is for</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Demos</td>
+<td>Chaos Mode, Vault Cluster, QKD Chat, QKD Link, Grover Race, Snapshot Lab, Scheduler Lab, Self-Healing Console, Collaborative Editor, Cluster, Raft</td>
+<td>Executable failure paths and distributed-systems teaching: fault injection, repair, consensus, scheduling, snapshots, multi-session collaboration</td>
+</tr>
+<tr>
+<td>Quantum</td>
+<td>QMinSky, QNN Lab, Seed, Vault, Audit Ledger, Circuit Studio, Mission Runner, Nebula, Retro Cluster, Interference</td>
+<td>Simulation, training, deterministic seeding, storage, audit, integrated mission verification, a live 3D state field, host-side retrosynthesis, and a statevector interferometer</td>
+</tr>
+<tr>
+<td>System</td>
+<td>Terminal, Browser, Files, Tasks, VNC, Nmap, Workgroups</td>
+<td>The working desktop: shell, rendering engine, filesystem, process view, remote desktop, network inventory, and workgroup membership</td>
+</tr>
+<tr>
+<td>Start-menu only</td>
+<td>SSH, Editor, Calculator, Snake, Browser (SVL), Browser (SVL static)</td>
+<td>Secondary surfaces registered in the same app registry and process model</td>
+</tr>
+<tr>
+<td>Installed</td>
+<td>Control Plane, Job, Trainer</td>
+<td>Utility/job windows (many-body register, scheduled work unit, scheduler-advanced training) that are not desktop icons</td>
+</tr>
+</tbody>
+</table>
+<p>Every app is created from one registry entry that declares its label, icon, kind, priority and base memory, and a <code>create()</code> factory. The Start menu is generated from the same registry, so adding an app makes it reachable from the launcher, the desktop groups and the process table at once.</p>
+<p><strong>The 20-minute evaluation.</strong> Open the page, watch the boot line, open Tasks to see processes and scheduler state, open QMinSky to read dispatches/coverage, run the Vault or Vault Cluster demo to see a hash match after faults and an old key rejected, run Grover Race to see a measured amplitude amplification, run Snapshot Lab to see a five-check PASS, run Self-Healing Console to see detect→restore→re-hash→receipt, and open two sessions of QKD Link or the Collaborative Editor to see the relay carry state between them. Then open Retro Cluster (with <code>make qdozer</code> running) to see a verified route and a 2.4× bench, launch Nebula or Interference to see the live state field/interferometer, toggle <code>3d on</code> or <code>field on</code> to change the desktop, run Workgroups (with <code>make serve</code>) to sign in and approve a join, and run <strong>attest</strong> to download and verify a signed <code>.qmp</code>. That sequence exercises every claim class in this report: simulation, cryptography, storage, scheduling, audit, identity, realtime, host compute and presentation.</p>
+<hr>
+<h2>3. How the OS works</h2>
+<h3>3.1 Shell, window manager, app registry</h3>
+<p>The page loads one HTML file, one stylesheet, the app modules and a set of WebAssembly kernels. The window manager owns z-order, drag, resize, minimise, maximise, close, snapping and a taskbar of running windows. The Start menu is built from <code>DESKTOP_GROUPS</code> and <code>START_GROUPS</code>, with a value-ordered Apps launcher (Demos 11, Quantum 10, Network 3, System 11, Installed 3), a searchable "All apps" surface whose count equals the registry, and a command palette. The desktop renders grouped icons; the taskbar shows running apps, a qsim activity chip (<code>qsim A 23 · B 4 · 1p · 2d · 0µs</code> in one live read), a clock, the signed-in identity chip, and an Aurora/Field background toggle. Ctrl+Arrow halves/maximizes/restores the active window and dragging it to a screen quarter snaps it; both are e2e-tested.</p>
+<p>Two design choices matter for the investor story:</p>
+<ul>
+<li><strong>One registry, three surfaces.</strong> Desktop icons, Start menu and process creation read the same registry, so the product cannot drift into "menu apps" that are not real processes.</li>
+<li><strong>Isolated app failure.</strong> A crashing app is contained to its window rather than taking down the desktop; the e2e suite asserts this (<code>app crash is isolated to its window</code>).</li>
+<li><strong>Presentation modes.</strong> The topbar Aurora/Field toggle (or <code>field on / off / status</code>) swaps a calm CSS 2D quantum aurora for the WebGL2 qsim field; <code>3d on / off / toggle / status</code> puts the window layer on a CSS-3D plane. Both are presentation only: geometry, hit-testing and app behavior are unchanged, and the choices persist in localStorage.</li>
+</ul>
+<p>The shell is the front door. It parses commands against the VFS, supports pipes and redirection for the built-in tool set, keeps history, and runs long jobs (QNN training, LLM training, fetches) asynchronously so the UI stays responsive. The tree also ships a small Git implementation over the text-only VFS: a live session ran <code>git init</code>, <code>git add -A</code>, <code>git commit</code>, <code>git log --oneline</code> and <code>git status</code> and produced a real commit hash and a clean-tree report. That is useful for reproducible snapshots of experiment notes, not a replacement for server-side version control.</p>
+<h3>3.2 Process model, memory and scheduler</h3>
+<p>Each app declares a <code>baseMem</code> value. The kernel allocates it in the emulated process table and reports PID, state, priority, memory, CPU ticks and tick count. The current assignments:</p>
+<table>
+<thead>
+<tr>
+<th>Process</th>
+<th style="text-align: right;">baseMem</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>shell</td>
+<td style="text-align: right;">900 B</td>
+<td>command interpreter</td>
+</tr>
+<tr>
+<td>Calculator</td>
+<td style="text-align: right;">512 B</td>
+<td>arithmetic</td>
+</tr>
+<tr>
+<td>VNC / Nmap / Editor / Tasks / Workgroups / Interference</td>
+<td style="text-align: right;">2,048 B</td>
+<td>system and lab apps</td>
+</tr>
+<tr>
+<td>Files</td>
+<td style="text-align: right;">1,536 B</td>
+<td>file manager</td>
+</tr>
+<tr>
+<td>SSH / Snake / Seed</td>
+<td style="text-align: right;">1,024 B</td>
+<td>small clients</td>
+</tr>
+<tr>
+<td>Browser variants</td>
+<td style="text-align: right;">4,096 B</td>
+<td>rendering engine</td>
+</tr>
+<tr>
+<td>QMinSky / Vault / Mission Runner / Vault Cluster / Retro Cluster</td>
+<td style="text-align: right;">4,096 B</td>
+<td>heavy apps</td>
+</tr>
+<tr>
+<td>Nebula</td>
+<td style="text-align: right;">3,072 B</td>
+<td>3D state field</td>
+</tr>
+<tr>
+<td>QNN Lab / Circuit Studio / Chaos / QKD / Snapshot / Self-Healing / Cluster / Raft</td>
+<td style="text-align: right;">3,072–4,096 B</td>
+<td>lab apps</td>
+</tr>
+</tbody>
+</table>
+<p>The scheduler is a cooperative tick loop. The QMinSky control plane is a small register machine with control/data register pairs, a six-step instruction sequence, a branch table, and two banks (A and B). Work is dispatched in 16-candidate chunks; a multi-pass path unions coverage across banks so a large runnable set is not silently truncated at a per-bank batch limit. The live panel exposes dispatches, selected PIDs, coverage (<code>4/4</code> in this run), passes, per-bank call counts, per-process dispatch share and a register trace. The design rejects a plain prefix/suffix split because it can strand high-priority work on one side; the coverage assertion is part of the contract, not a debug print.</p>
+<p><strong>Learning and fairness.</strong> The scheduler can learn dispatch weights from outcomes, gated on held-out seeds, and persist them across reloads. On one 8-job benchmark the four samplers measure: marginal 341.22 mean completion / 379.4 ticks / 293.8 collisions; joint 65.82 / 90.8 / 0; product 72.96 / 96.4 / 0; priority 79.86 / 119 / 0; set-score 81.74 / 92 / 0. Set-score weights each feasible set by <code>exp(alpha * mean(priority + age*wait))</code>; at alpha 5/age 3 it reaches correlation 0.85 with a 13% floor (shares 17–33%), while alpha 5/age 0 falls to a 5% floor. It is opt-in because joint is faster and is the sampler the receipts describe; set-score costs about 24% completion for priority ordering and a protected tail. The masked sampler previously starved high-index processes (11 processes: one at 95% of dispatches, another at 1%, CV 0.95); product mode gives 17–38% per process at CV 0.29. The dispatcher now re-validates the selected set, PID uniqueness is an invariant, the mask is audited against its own output, fault-tolerant dispatch handles constraint-projected jobs, duplicate-PID launches from overlapping trainer windows are fixed, and the scheduler can advance real training steps instead of only moving an animation. Phase dither and temperature scaling are available mitigations, but on the fairness bench neither beats product mode: dither moves n=12 CV 1.32 → 0.75 and still leaves a 0% process live, while T=100 reaches CV 0.32 at 11 processes only by flattening the register's already-flat marginals.</p>
+<h3>3.3 Storage: VFS, IndexedDB, snapshots</h3>
+<p>There are three storage tiers, and the report keeps them separate:</p>
+<ol>
+<li><strong>VFS in localStorage.</strong> Text files and directories, per browser profile, synchronous and roughly 5 MB per origin. It is what Terminal, Files, Editor, Mission Runner and Snapshot Lab operate on. It persists across reloads in one profile; it is not synced and not a server database.</li>
+<li><strong>IndexedDB shard store (<code>qms_store.js</code>).</strong> Used by Vault Cluster. A database with a <code>kv</code> store (nodes and file metadata, never key material) and a <code>shards</code> store (<code>{id, fileId, node, fileShardB64, keyShardB64, ts}</code>). All shard writes for one file commit in a single transaction, so a kill or quota failure cannot leave half a shard set behind. Legacy localStorage shards are imported once on first open.</li>
+<li><strong>Snapshot files.</strong> A canonical JSON export of the VFS plus the audit ledger, with a manifest hash and per-file SHA-256; verifiable in a fresh profile and restorable into an isolated sandbox before install.</li>
+</ol>
+<p>The reason for the IndexedDB tier is stated in the source and worth repeating: a vault that can lose a shard mid-write is not a vault. localStorage has no atomicity across keys and silently drops data on quota errors; a transactional store is the minimum credible substrate for shard sets.</p>
+<h3>3.4 Identity, accounts and quotas</h3>
+<p>The single-profile demo became multi-account without adding per-app tokens:</p>
+<ul>
+<li>A <code>qms_accounts.py</code> CLI creates accounts (<code>init</code>, <code>add --label alice --anchors-per-hour …</code>, <code>list</code>, <code>disable</code>, <code>rotate</code>). An account record carries an id, label, hashed token, quota set and disabled flag.</li>
+<li>The host serves the desktop only through a bootstrap URL that sets an <strong>HttpOnly <code>qms_token</code> cookie</strong>. <code>/whoami</code>, <code>/proxy</code>, <code>/anchors</code>, <code>/scan</code> and <code>/collab/*</code> all authorize from that cookie. Apps never hold a token in JS, so a compromised page cannot mint its own identity.</li>
+<li>Default quotas are 120 requests/min, 100 MB/day through the proxy, 6 scans/hour, 10 anchors/hour and 900 collab publishes/min, with endpoint-specific rate limits on top (<code>/proxy</code> 120/10 s, <code>/img</code> 120/10 s, <code>/api/hop</code> 240/10 s, <code>/scan</code> 6/60 s, <code>/anchors</code> 10/60 s, <code>/collab/publish</code> 900/60 s, <code>/collab/stream</code> 30/60 s).</li>
+<li>Usage is appended to <code>~/.qms/usage.jsonl</code> with the method and endpoint; counters are rebuilt from the log at startup, so a restart does not reset abuse limits. <code>/whoami</code> returns identity, quotas and recent usage.</li>
+<li>Disabling or rotating a token takes effect immediately: the host tests assert 403 on <code>/anchors</code> and <code>authenticated:false</code> on <code>/whoami</code> for both cases.</li>
+<li>The access log is overridden to redact <code>token=</code> so a bootstrap credential never lands in stderr; a host test asserts the redaction.</li>
+</ul>
+<p>In the UI this appears as a toolbar chip: <code>signed in: alice</code> with a title listing all quotas. On a static server with no <code>/whoami</code>, the chip stays hidden and the desktop behaves exactly as before — the identity layer is additive, not a hard dependency.</p>
+<p><strong>Password login is a second, separate mode.</strong> When the host is started with <code>--accounts-file</code>, <code>/qminsky_os.html</code> serves a <code>#loginGate</code> panel instead of the desktop. <code>POST /login</code> takes <code>{username, password}</code>, verifies a scrypt hash (n=16384, r=8, p=1, 16-byte salt, 32-byte key), and sets an HttpOnly, SameSite=Strict <code>qms_token</code> cookie with a 30-day Max-Age; <code>POST /logout</code> clears it. Ten bad attempts per IP per minute return 429 with <code>Retry-After</code>, and a wrong password is delayed 250 ms before the 401. Token-only accounts keep working with <code>X-QMS-Token</code> or the bootstrap cookie but get 401 on the password form; in <code>open</code> mode (no accounts/token) the gate is skipped. Sessions are in-memory, so a proxy restart signs everyone out; the accounts file stores only scrypt hashes and stays 0600. Accounts are created with <code>tools/qms_accounts.py add --password-stdin</code> and passwords changed with <code>set-password --label … --password-stdin</code>.</p>
+<p><strong>Workgroups use their own session cookie.</strong> The workgroup server never stores account passwords: it checks the QMS scrypt hash and keeps an opaque per-account auth reference, then issues an HttpOnly <code>wg_session</code> cookie (SameSite=Strict, 12 h default) and requires a same-origin <code>Origin</code>/<code>Referer</code> on state-changing requests. Token-only accounts can call <code>/api/wg/*</code> with <code>X-QMS-Token</code> or a bearer token and skip the CSRF check. The workgroup app embeds <code>/wg.html</code> in a same-origin iframe; the proxy forwards it and <code>/api/wg/*</code> to the workgroup server on port 8765.</p>
+<h3>3.5 Realtime relay and multiplayer</h3>
+<p>BroadcastChannel only spans one profile on one origin, so it cannot connect two sessions in different browsers or accounts. The host therefore exposes a small relay:</p>
+<pre><code class="language-text">GET  /collab/stream?room=…&amp;sid=…&amp;since=…   SSE, cookie-authorized
+POST /collab/publish {room, sid, event}    one event, server-stamped seq
+</code></pre>
+<p>Rooms are keyed by a validated name (<code>[A-Za-z0-9._-]{1,64}</code>), capped at 64 with LRU eviction and 16 subscribers each, and keep a bounded replay log (300 events, 96 KB/event, 256 KB document) plus the latest document snapshot, so a late joiner converges from the first frame instead of waiting for the next keystroke. Each publish is appended to a per-room JSONL file under <code>~/.qms/collab/</code> with <code>fsync</code>, and a room rehydrates its events and document from that file when the host restarts; the stream itself reconnects every 600 s. A room is therefore durable on one host, not a cross-host service. The <strong>server stamps the author</strong> from the authenticated account label; payload-supplied names are ignored, so a peer cannot claim another identity. Streams are separate from <code>requests_per_min</code> and have their own quota.</p>
+<p>Apps opt in rather than depend on it: <code>qms_bus.js</code> probes <code>/whoami</code> first; if the host does not answer, the bus reports "offline" and the app keeps its BroadcastChannel behaviour. The Collaborative Editor, QKD Link, Cluster and Raft use the relay where available. A two-browser test (alice and bob, separate profiles) produced a late-joiner document snapshot, presence for both accounts, bidirectional edits with SHA-256 diff 0, and matching QKD fingerprints.</p>
+<h3>3.6 Host services and the security boundary</h3>
+<p>The browser page has no raw sockets. Four host services are explicit:</p>
+<table>
+<thead>
+<tr>
+<th>Service</th>
+<th>Purpose</th>
+<th>Guard</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>/proxy</code></td>
+<td>HTTP fetch for the Browser app</td>
+<td>token required; private/loopback targets refused; size and timeout caps</td>
+</tr>
+<tr>
+<td><code>/img</code></td>
+<td>image fetch for rendering</td>
+<td>token required; rate-limited</td>
+</tr>
+<tr>
+<td><code>/scan</code></td>
+<td>real <code>nmap</code> execution for the Nmap app</td>
+<td>token required; 6/hour quota; output parsed into cards</td>
+</tr>
+<tr>
+<td><code>/api/hop</code> + SSH/VNC bridges</td>
+<td>remote access transports</td>
+<td>token required; WebSocket bridges documented as host services; the VNC bridge authenticates to the real server with type-2 DES and presents a synthetic type-1 handshake to the wasm client</td>
+</tr>
+<tr>
+<td><code>/login</code> / <code>/logout</code></td>
+<td>password gate and session clear</td>
+<td>scrypt verification, HttpOnly cookie, per-IP failure throttling</td>
+</tr>
+<tr>
+<td><code>/api/wg/*</code></td>
+<td>workgroup service on :8765</td>
+<td>QMS login, <code>wg_session</code> cookie, CSRF, rate limits, WGB1 snapshot</td>
+</tr>
+<tr>
+<td><code>/qdz/*</code></td>
+<td>qdozer retrosynthesis fork pool on :8791</td>
+<td>host compute with audit receipts; the browser only orchestrates</td>
+</tr>
+</tbody>
+</table>
+<p>The proxy guard suite covers 401 without a token, bootstrap redirect, 403 without a token, refusal of a private target, anchor authentication and validation, per-token labels, and a 429 on the anchor rate limit. This is the correct shape for a local pilot: the boundary is visible, credentialled and rate-limited, and a deployment can document exactly which services it exposes and to whom.</p>
+<h3>3.7 Build, tests and CI</h3>
+<p><code>make check</code> is the release gate and runs four layers:</p>
+<ol>
+<li><code>verify.py</code> — seven presets, identity check, negative control (<code>RESULT OK</code>).</li>
+<li>Core JS tests — <code>test_qnn_core</code>, <code>test_seed_core</code>, <code>test_qnn_text</code> including gradient checks.</li>
+<li>Five host suites in <code>make check</code> — proxy guard <strong>18</strong>, accounts <strong>22</strong>, app transports <strong>9</strong>, collab relay <strong>23</strong>, workgroups <strong>86</strong> checks — plus the separate login suite at <strong>18</strong> checks.</li>
+<li>Browser e2e — <strong>27 scenarios</strong> in <code>make check</code>, and <strong>28 with <code>--with-qnn</code></strong>, covering app launch, the Apps launcher, crash isolation, seed derivation, circuit presets, the interference hologram (click collapses, eraser restores fringes), vault-cluster migration/kill/reload/bundle, QKD rotation, scheduler metrics, cluster map-reduce, self-heal, the hybrid three-way comparison, the agent planning a cold goal, tasks, qminsky dual-bank, the live field, Nebula, 3D desktop, Retro Cluster, audit chain, window snapping and a page-error check.</li>
+</ol>
+<p>Kernel reproducibility is part of the build, not a claim: <code>python3 build_kernels.py --check</code> rebuilds both shipped kernels and compares hashes — <code>qminsky_qsim_batch.wasm</code> <code>93af7eccd2d7c8ca</code> (2,027 B) and <code>qminsky_grover256.wasm</code> <code>eb92dd1b1b8fd012</code> (2,201 B) — both OK in this snapshot. A GitHub Actions workflow is configured to run the same gate on push.</p>
+<hr>
+<h2>4. The feature catalogue</h2>
+<p>The rest of this section is the core of the report: every feature with <strong>what it does</strong>, <strong>how it works</strong>, and <strong>the problem it solves</strong>, followed by the evidence and the limit. Measurements are labelled by source: <em>live</em> (run for this report, 14 Dec 2026), <em>recorded</em> (measured earlier in the same working tree and reproducible via the gate), or <em>simulated</em> (the mechanism is a model, not hardware).</p>
+<h3>4.1 Demos — executable failure paths</h3>
+<h4>4.1.1 Chaos Mode</h4>
+<p><strong>What it does.</strong> Runs a scripted incident against the vault and the audit ledger, then shows the independent verifier catching each failure and the system recovering. Vault faults are real (corrupt a shard, kill two nodes, rotate the key); ledger drills run on clones so the live chain is not destroyed.</p>
+<p><strong>How it works.</strong> The app creates a hidden vault instance, writes a file, then injects faults through the same code paths the Vault app uses. After each fault it calls the verifier rather than reading a success flag: certificate check for the repaired shard, reconstruction from survivors, decrypt with the old key expected to fail. Ledger drills clone the chain, tamper with a receipt or a bound file, and run the verifier against the clone; the one drill that modifies a live file restores it afterwards.</p>
+<p><strong>Problem it solves.</strong> Resilience claims are usually demonstrated once, on a good day. Chaos Mode makes the failure path a button: a buyer can watch detection, repair and verification happen, and can see what the system reports when recovery is impossible.</p>
+<p><strong>Evidence / limit.</strong> The drills execute real code on real shard data; the node network and photon source remain simulated. It is a demonstration harness, not a production chaos scheduler with blast-radius controls.</p>
+<h4>4.1.2 Vault Cluster</h4>
+<p><strong>What it does.</strong> Spreads an encrypted file and its key across four nodes, lets the operator kill nodes, and reconstructs from the survivors. Rotating the key re-encrypts and redistributes; the old ciphertext is then rejected.</p>
+<p><strong>How it works.</strong> A file is encrypted with AES-256-GCM. Both the ciphertext and the key are Reed–Solomon encoded 2+2 over GF(256) and distributed as one file-shard plus one key-shard pair per node. Each node owns an isolated shard set in IndexedDB via <code>qms_store.js</code>; a kill destroys that node's records. With two of four nodes alive, both the ciphertext and the key are reconstructed, so reads continue. Metadata (names, sizes, IVs) lives in the same database but never stores the raw AES key or a second copy of the ciphertext — the only copy of the key is the shard set, which is what makes a kill meaningful.</p>
+<p><strong>Problem it solves.</strong> Two failures at once: a single-copy key (backup the file, forget the key) and a store that can half-write a shard set on quota or crash. It demonstrates durable, fault-tolerant custody of both data and key on a client, with a rotation path that proves the old material is dead.</p>
+<p><strong>Evidence / limit (live).</strong> 85 B plaintext → 101 B ciphertext, 4 shard pairs distributed. Two nodes killed; <code>Read pilot-note.txt from 2 shard(s); 85 B recovered</code>, with the correct plaintext preview. Rotation: <code>new key cannot read old ciphertext; new readback matches (2 shards)</code>. The gate also covers legacy migration, reload persistence and bundle export/import. Four nodes is a demo topology; there is no scale curve, no cross-device replication, and IndexedDB is still browser-local.</p>
+<h4>4.1.3 QKD Chat</h4>
+<p><strong>What it does.</strong> Two parties run a simulated BB84 exchange, derive a key, exchange AES-256-GCM messages, enable an eavesdropper, rotate the key, and verify that the old key no longer decrypts.</p>
+<p><strong>How it works.</strong> The app models a photon source and channel: bits and bases are generated, sifted on matching bases, a public sample is compared, and a QBER estimate decides whether to proceed. Privacy amplification and HKDF produce AES-256 and MAC keys; messages use real WebCrypto. The Eve toggle intercepts and re-sends with random bases, which raises the sifted error rate above the threshold.</p>
+<p><strong>Problem it solves.</strong> Key lifecycle education and demonstration: generation, detection, rotation and negative testing in one window. It shows why a QKD link is only useful with authentication and why rotation must be tested, not assumed.</p>
+<p><strong>Evidence / limit.</strong> The symmetric crypto is real; the quantum channel is simulated. QBER behaviour is a protocol model, not a detector model, and no hardware or key-rate claim is made.</p>
+<h4>4.1.4 QKD Link</h4>
+<p><strong>What it does.</strong> Two windows — or two browsers, via the host relay — act as Alice and Bob, exchange qubit descriptions, derive a key locally, and exchange encrypted messages. Eve can intercept; the sifted error rate should reveal it.</p>
+<p><strong>How it works.</strong> Each side generates bits and bases for 64 qubits. The descriptions travel over BroadcastChannel (same profile) or a <code>/collab</code> room (different sessions). Bob measures with his own bases; both sift on matches, compare a public sample of 16, and derive an AES-256-GCM key locally. <strong>The key is never transmitted</strong> — only a fingerprint is compared. Eve re-sends with random bases, which decorrelates the sample and pushes the error rate above the 10% threshold. Message IDs and dedupe prevent the announce ping-pong that a naive first implementation produced once the relay carried it.</p>
+<p><strong>Problem it solves.</strong> It proves that two independent sessions can agree on a key without transmitting it, and that the relay can carry a protocol handshake with server-stamped identity so a peer cannot impersonate the other account. It is also the clearest demo of why authentication matters: without it, an active attacker is a man-in-the-middle regardless of QBER.</p>
+<p><strong>Evidence / limit (recorded).</strong> Two separate profiles (alice, bob) auto-assigned Alice/Bob across sessions and derived the same fingerprint <code>1bd56c8958ee151723a8b7b3…</code>; edits and messages flowed both ways. Simulated channel, software QKD, no hardware claim.</p>
+<h4>4.1.5 Grover Race</h4>
+<p><strong>What it does.</strong> Runs a real statevector Grover search step by step alongside the classical linear-search cost, showing amplitude amplification and the measured index.</p>
+<p><strong>How it works.</strong> For N = 64, 256, 1024 or 4096, the app builds an exact statevector, applies an oracle that phase-flips the target and a diffusion operator, and iterates <code>floor(π/4·√N)</code> times. It reports the target probability, the measured index, the probability sum (a sanity check), the oracle-query count and the classical average/worst case (N/2 and N), and appends a receipt to the audit ledger.</p>
+<p><strong>Problem it solves.</strong> Grover is routinely oversold. This lab makes the quadratic gap concrete and honest: 25 oracle queries versus 512 average classical guesses at N=1024, with a visible probability distribution and a numerical invariant that must sum to 1.</p>
+<p><strong>Evidence / limit (live).</strong> N=1024, target 238: 25 iterations, target probability <strong>0.99946124</strong>, measured index 238, <code>probabilities sum 1.000000000000 ok</code>, receipt appended. Classical simulation; not a hardware timing or cryptanalysis claim.</p>
+<h4>4.1.6 Snapshot Lab</h4>
+<p><strong>What it does.</strong> Exports the virtual filesystem and the audit ledger into one JSON snapshot, computes a canonical manifest hash and per-file SHA-256, verifies the audit chain, restores into an isolated sandbox, and optionally installs back into the live OS with a receipt.</p>
+<p><strong>How it works.</strong> The snapshot carries files, directories, audit entries and metadata in a canonical ordering. Verification recomputes the manifest from the payload, re-verifies the hash chain, checks each file binding, and checks the directory list. Isolated restore runs the same checks against a sandbox namespace, so a bad snapshot is rejected before it can touch live state. Install writes the files back and appends a restore receipt to the ledger.</p>
+<p><strong>Problem it solves.</strong> Backup is easy to claim and hard to trust. This makes restore a tested, reversible operation with a manifest a third party can recompute. It also produces the recovery artifact the Self-Healing Console exports, so the two tools interoperate.</p>
+<p><strong>Evidence / limit (live).</strong> Created a snapshot with 17 files, 17 directories and 12 audit receipts; manifest <code>8670b74a82ff885e9379233ce9a202516199442539326e2fa1cda401caa005c9</code>; verification <code>PASS — Format:ok; Manifest hash:ok; Audit chain:ok; File bindings:ok; Directory list:ok</code>. The snapshot is evidence with a hash, not a signed trust anchor; pin the manifest in the audit ledger if an external reference is required.</p>
+<h4>4.1.7 Scheduler Lab</h4>
+<p><strong>What it does.</strong> Simulates classic CPU scheduling policies — FCFS, non-preemptive SJF, non-preemptive priority, and round-robin with a tunable quantum — draws the full Gantt chart, animates a playhead, and compares every policy on the same workload.</p>
+<p><strong>How it works.</strong> A workload generator (interactive, batch, mixed, random) produces processes with arrival time, burst, and priority. Each policy builds a schedule, computes wait, turnaround, response, throughput, CPU utilisation and context switches, and animates execution. The comparison mode reruns the same process set under six policy/quanta combinations so differences are attributable to the policy, not the workload.</p>
+<p><strong>Problem it solves.</strong> Scheduling is where "the OS" becomes real to a buyer, and where intuition is usually wrong: SJF minimises average wait but starves long jobs; priority inverts under load; round-robin trades turnaround for responsiveness. The lab makes those trade-offs measurable and gives the OS a shared vocabulary (arrival, burst, priority) with its process table.</p>
+<p><strong>Evidence / limit (live).</strong> Mixed workload, six processes, RR q=4: avg wait <strong>17.0</strong>, avg turnaround <strong>24.5</strong>, avg response <strong>8.0</strong>, throughput 0.13/time, CPU utilisation <strong>100%</strong>, <strong>10</strong> context switches. The e2e suite asserts the RR q=4 metrics. It is a teaching simulator, not the desktop's real-time scheduler.</p>
+<h4>4.1.8 Self-Healing Console</h4>
+<p><strong>What it does.</strong> Watches a small set of protected files, detects corruption, deletion or a simulated partition, restores the last known-good baseline, independently re-hashes every file, and appends an audit receipt.</p>
+<p><strong>How it works.</strong> Three protected files under <code>/tmp/selfheal</code> are baselined into a manifest. A watchdog re-hashes them every 1.5 s. Fault buttons inject a bad payload, delete a file, or flip the network-partition probe. On drift the console restores from the baseline, recomputes the manifest, compares it to the baseline, and writes a <code>selfheal.restore</code> receipt. The recovery snapshot is exported in the Snapshot Lab v2 format so Snapshot Lab can load and verify it too.</p>
+<p><strong>Problem it solves.</strong> Configuration drift and silent corruption are the failure mode operators actually hit. The console demonstrates the full loop — detect, restore, prove — instead of only the restore, and it makes the proof independent of the component that performed the repair.</p>
+<p><strong>Evidence / limit (live).</strong> <code>config.json</code> corrupted → watchdog detected 1 drift event → 3 files restored → <code>Independent re-hash verified all 3 files against the baseline</code> → audit receipt seq 14; mismatches 0 of 3. Faults are local and deterministic; this is a resilience demo, not a claim about hardware failure rates or real-time recovery.</p>
+<h4>4.1.9 Collaborative Editor</h4>
+<p><strong>What it does.</strong> Two instances of the app share one document across tabs (same profile) and across browsers (host relay), with live presence, caret positions, a peer-text hash, and a line diff when the copies disagree.</p>
+<p><strong>How it works.</strong> Each window keeps a full text snapshot and a monotonic version. A newer snapshot wins by <code>(version, timestamp, windowId)</code> — last-writer-wins, not a CRDT. Transport is BroadcastChannel when available and the <code>/collab</code> relay when the host answers <code>/whoami</code>; the relay keeps the latest document so a late joiner starts converged. Presence carries names, colours and carets. Every window independently SHA-256 hashes its own text and the peer's, and renders a diff when they differ. The document is mirrored in localStorage for reload survival.</p>
+<p><strong>Problem it solves.</strong> Multi-session editing usually requires standing up a server and a sync engine. This gives a working two-session editor on the existing relay, with an explicit consistency model and a visible convergence check, which is enough for a pilot and honest about what it is not.</p>
+<p><strong>Evidence / limit (recorded + gate).</strong> Two browsers, late joiner received the snapshot, presence listed both accounts, edits matched with SHA-256 diff 0; relay suite 23 checks covers auth, replay, sequence continuity across restart, room validation and quotas. LWW snapshots lose concurrent edits by design; there is no operational transform, no CRDT, and no offline merge.</p>
+<h4>4.1.10 Cluster</h4>
+<p><strong>What it does.</strong> Runs a distributed map-reduce word count across OS windows/tabs acting as nodes: a coordinator dispatches shard ranges, workers return partial counts, and the coordinator merges, runs a single-node reference count, and reports PASS/FAIL.</p>
+<p><strong>How it works.</strong> Nodes discover each other over BroadcastChannel with <code>hello</code>/<code>heartbeat</code>/<code>welcome</code>/<code>who</code> messages. The coordinator assigns one shard range per worker, tracks liveness, reassigns shards when a worker closes, merges <code>map-result</code> messages, and compares the merged counts to a local reference over the same corpus. A completed job freezes its elapsed time and emits <code>job-complete</code> with the verification verdict.</p>
+<p><strong>Problem it solves.</strong> Distributed data processing is normally taught with a cluster the student does not have. This makes sharding, straggler handling, reassignment and independent verification observable in tabs, and gives the team a harness for testing merge logic.</p>
+<p><strong>Evidence / limit (recorded + gate).</strong> A 300,000-token corpus map-reduced and verified PASS; the e2e suite covers map-reduce verification and elapsed-time freezing. Nodes are simulated in one browser profile over BroadcastChannel; there is no network partition, no cross-machine transport, and no fault model beyond tab close.</p>
+<h4>4.1.11 Raft</h4>
+<p><strong>What it does.</strong> Demonstrates Raft consensus across simulated nodes: leader election with randomized timeouts, append-only log replication, majority commit, and application to a small key-value state machine, with buttons to kill or partition the leader and heal the cluster.</p>
+<p><strong>How it works.</strong> Each tab is a node. Nodes discover each other over BroadcastChannel, run elections with randomized timeouts, replicate client entries (<code>set key=value</code>, <code>inc key</code>), commit once a majority has an entry, and apply entries in index order so state machines converge. Fault buttons stop heartbeats or split the group; healing triggers a new election and rebalancing.</p>
+<p><strong>Problem it solves.</strong> Consensus is the canonical "I read the paper" claim. Running elections, replication and majority commit in front of a buyer — and then breaking them — is a much stronger signal than a diagram.</p>
+<p><strong>Evidence / limit.</strong> Working lab implementation of the protocol mechanics in a browser. It is explicitly <strong>not</strong> production Raft: no persistence, no log snapshots, no membership changes beyond the fixed 1–3 node demo, and no linearizable read-index lease across partitions. Nodes are simulated in one profile.</p>
+<h3>4.2 Quantum and verification</h3>
+<h4>4.2.1 QMinSky</h4>
+<p><strong>What it does.</strong> The compute showcase: batched quantum-circuit marginals for up to 8 qubits, driven by a four-register control plane with two scheduling banks, live register trace and coverage accounting.</p>
+<p><strong>How it works.</strong> <code>qminsky_qsim_batch.wasm</code> (2,027 B, rebuilt byte-identically) preallocates 230 pages of 64 KiB and computes full or partial marginals for batched candidates; the JS layer supplies gate parameters and host transcendentals. The control plane holds control/data register pairs, executes a six-step instruction sequence, and selects runnable processes from a branch table with probability thresholds and cumulative selection. The scheduler dispatches 16-candidate chunks across banks A and B in multiple passes and asserts that the union of executed PIDs covers the runnable set.</p>
+<p><strong>Problem it solves.</strong> Two problems in one surface: a fast, small statevector kernel that runs in a tab, and a scheduler that can prove it did not drop work. Coverage assertions are rare in demos and valuable in production; the panel makes them visible.</p>
+<p><strong>Evidence / limit (live + recorded).</strong> Live panel: <code>2 dispatches · 2 selected · 4/4 covered · 1 passes</code>, calls A 23 / B 4, <code>mem 0.010 / 16 MB</code>. Recorded benchmarks: batched kernel 2.10–3.80× faster per candidate than the old per-gate driver across bp 4–20; 160,000 branch/gate evaluations in 4.00 ms; at bp 16 the kernel is 87% of cost. O(bp·2^bp) complexity is unchanged — the speedup is a constant factor, not a complexity change.</p>
+<h4>4.2.2 QNN Lab</h4>
+<p><strong>What it does.</strong> Trains a 2-qubit variational classifier in the browser: a 12-parameter ansatz with RY/RZ rotations and a CNOT ring, exact parameter-shift gradients, restart pooling, and a top-k ensemble selected on validation accuracy.</p>
+<p><strong>How it works.</strong> The ansatz is a fixed two-qubit circuit; gradients come from the parameter-shift rule, so there is no autodiff and no finite-difference approximation. Training builds a restart pool (6, extended to 10 or 16 while validation accuracy is weak), tracks train/validation curves, and can average a top-k ensemble (k ≤ 5) chosen on validation — never on test. The UI renders the circuit, Bloch vectors, readout probabilities and the training curve.</p>
+<p><strong>Problem it solves.</strong> Quantum-ML tutorials usually hide the optimiser behind a framework. This lab exposes the exact gradient, the selection rule and the failure modes on small datasets, which is what a researcher needs to trust a result and what an investor needs to see that the "AI" is not a black box.</p>
+<p><strong>Evidence / limit (recorded + gate).</strong> Documented harness runs: 100.0% checker, 95.8% circles, 80.0% moons; 12 parameters; parameter-shift gradient agrees with finite differences to 5.01e-8; a 1,848-parameter gradient check agrees to 1.56e-7. Live training reached 100% at step 56/240 in one stochastic run, but the curve is noisy at this size — the harness numbers are the stable claim. Simulation only; tiny datasets; no claim of quantum advantage.</p>
+<h4>4.2.3 Seed</h4>
+<p><strong>What it does.</strong> Derives four deterministic branch seeds from one input using an SVL-compiled WASM kernel with a SHA-256 core, so a stochastic experiment can be reproduced exactly.</p>
+<p><strong>How it works.</strong> The kernel takes a user seed, runs the four-branch derivation in WASM, and returns four 256-bit values plus a registry entry the OS stores. Every app that needs randomness can take a branch from the same derivation, so a run is described by one seed and a branch index.</p>
+<p><strong>Problem it solves.</strong> Reproducibility. "It trained to 96%" is not a result unless the run can be replayed; deterministic branch derivation is the smallest credible mechanism, and doing it in the same WASM pipeline as the rest of the compute keeps the story consistent.</p>
+<p><strong>Evidence / limit (gate).</strong> <code>seed derives SHA-256 branches</code> passes in e2e; the derivation is deterministic and byte-stable across reloads. It is a seeding mechanism, not a guarantee that every stochastic path in every app consumes it.</p>
+<h4>4.2.4 Vault</h4>
+<p><strong>What it does.</strong> The original self-healing vault: an encrypted file split 6+2 across eight simulated nodes, with bit-rot repair verified by a decode-free certificate, reconstruction from survivors, and key rotation with a negative test.</p>
+<p><strong>How it works.</strong> AES-GCM encrypts the file under a key derived from a BB84-style exchange and HKDF. The ciphertext is split into 6 data + 2 parity shards over 8 nodes. Each shard carries a 414-byte h86v2 block: header, data, parity, fingerprint and a 32-byte anchor, using two systematic RS(186,182) codes over GF(256), t = 2 per half. A corrupted shard is repaired and a short certificate is verified by <code>check_cert</code> <strong>without running the decoder</strong>; missing nodes are reconstructed by a GF solve over the survivors. Rotation re-encrypts under a fresh exchange and the old key must fail.</p>
+<p><strong>Problem it solves.</strong> Storage that heals itself is only useful if verification is cheap and the key lifecycle is real. Decode-free certificates make repair auditable without a full decode; rotation with a negative test proves the old material is no longer sufficient.</p>
+<p><strong>Evidence / limit (recorded, code unchanged in this snapshot).</strong> 929 B file: 2 bytes flipped in one shard → repaired, certificate 10 B <code>010a00ff00010a005a00</code> with <code>rc=2</code>, certificate verified without decoder, read hash <code>db4ad4805a42ca6a10ac…</code> matched. Two nodes offline → 6/8 shards present, two reconstructed by 6×6 GF solve, same hash. Rotation → <code>old-key decrypt FAIL</code>. Timings (encode 28.30 ms, repair 2.00 ms, read 22.50 ms, reconstruct 4.10 ms, read 28.10 ms) are page-local and vary with cache. 929 B is a mechanism proof, not a scale curve; the vault is not FIPS-validated and has not been externally audited.</p>
+<h4>4.2.5 Audit Ledger</h4>
+<p><strong>What it does.</strong> Records every stage as a hash-chained receipt, verifies the chain independently, runs tamper drills on clones, pins an external head, and re-reads bound files to confirm they still match.</p>
+<p><strong>How it works.</strong> Each receipt carries the previous hash, an action, a payload digest and a sequence number, so altering any entry breaks the chain. The verifier recomputes the chain from the log, checks the pinned head, and re-hashes bound files. Drills clone the log, tamper with a receipt or a file, run the verifier, and show the exact failure; the live log is never edited during a drill.</p>
+<p><strong>Problem it solves.</strong> Audit is usually a log nobody checks. This makes the check executable and gives every other app a place to write evidence: the Vault, Mission Runner, Grover Race, Snapshot Lab and Self-Healing Console all append receipts.</p>
+<p><strong>Evidence / limit (gate).</strong> <code>audit app verifies and pins the chain</code> and <code>audit chain verifies after the run</code> pass; tamper drills detect modified receipts and bound files. The chain is tamper-evident, not tamper-proof: an attacker with write access to the whole log and the pin can rewrite both, which is why the head is exportable and intended for external pinning.</p>
+<h4>4.2.6 Circuit Studio</h4>
+<p><strong>What it does.</strong> Builds and runs classical statevector circuits, including Grover search presets, shows counts, probabilities and Bloch vectors, and appends a receipt for the run.</p>
+<p><strong>How it works.</strong> A circuit description (gates, qubits, shots, seed) is executed by the statevector core; the app renders the circuit, the resulting distribution and per-qubit Bloch vectors, and writes a receipt with the parameters and result digest. Presets make the common demos one click.</p>
+<p><strong>Problem it solves.</strong> It gives the user the exact circuit behind a headline number. When Mission Runner reports a Grover target probability, Circuit Studio is where that number can be re-derived and inspected.</p>
+<p><strong>Evidence / limit (gate).</strong> Bell preset gives 0.5/0.5 on 00 and 11; Grover-4 finds the target in 3 iterations at 96.1%; receipts append. Classical simulation; no hardware execution.</p>
+<h4>4.2.7 Mission Runner</h4>
+<p><strong>What it does.</strong> Runs one deterministic end-to-end mission — audit receipts → Grover-4 → vault write, shard repair, node-loss reconstruction, key rotation with old-key rejection → independent re-derivation — and writes a machine-readable report.</p>
+<p><strong>How it works.</strong> The app uses a fresh <code>/vault/mission-demo-&lt;base36&gt;-&lt;rand&gt;</code> folder per run, clears the ledger and head pin when "clean ledger" is checked, and executes four stages against the real audit core, circuit core and a real Vault instance. The verification stage <strong>re-runs the circuit and re-reads and re-decrypts the vault</strong> rather than trusting the stage summaries, then writes <code>/tmp/mission_report.json</code> with receipts, checks and the final audit head.</p>
+<p><strong>Problem it solves.</strong> It is the acceptance test a buyer can run: one button, one chain of evidence, and a verifier that recomputes instead of trusting. It also demonstrates that the separate tools compose into a workflow rather than a feature list.</p>
+<p><strong>Evidence / limit (recorded).</strong> Grover-4 target <code>0101</code>, 3 iterations, 58 gates, 4096 shots, seed 1234, target probability 0.9613189697265577, observed 3929/4096 (0.9592 share), state sum ≈ 1.0; vault: 159 B file, 8 shards of 552 B, one repair with certificate check, two nodes killed and two shards reconstructed, key rotated with old-key rejection and post-rotation hash matching the manifest; all ten independent checks true; chain <code>ok</code>, 4 receipts. Timings are page-local; the node network, photon source and filesystem are simulated.</p>
+<h4>4.2.8 Nebula</h4>
+<p><strong>What it does.</strong> A live 3D state field: 32k WebGL2 points on a sphere shell plus a tilted orbit ring, displaced by the basis amplitudes the qsim scheduler publishes, with audit receipts firing a collapse wave.</p>
+<p><strong>How it works.</strong> <code>field_core.js</code> publishes amplitudes (<code>pushAmps</code>/<code>subscribe</code>) every <code>2^bp</code> batch, so the desktop and Nebula bend with what the register machine actually measures. Nebula renders those amplitudes as point displacement; drag orbits, wheel/pinch zooms, clicking a point collapses it, and ⛶ goes fullscreen. It adapts render scale and drops the bloom pass when measured fps is low (software GL). The field is a presentation of the state, not a diffraction measurement.</p>
+<p><strong>Problem it solves.</strong> It makes the abstract register/state visible and ties the desktop backdrop to the scheduler's own measurements instead of a decorative animation, which is the difference between a demo that looks quantum and one that is driven by the computed state.</p>
+<p><strong>Evidence / limit.</strong> e2e <code>nebula renders a live WebGL state field</code> and <code>live field is wired to the qsim and toggles</code> pass. It is a classical simulation and a visualizer; no hardware, timing or energy claim.</p>
+<h4>4.2.9 Interference</h4>
+<p><strong>What it does.</strong> A quantum interference hologram: a 1/2/4/8-slit grating modelled as a real statevector with a path qubit, a marker qubit and grating qubits; path coherence and a quantum eraser control fringe visibility.</p>
+<p><strong>How it works.</strong> The app builds the circuit, records the path, projects the marker in X (eraser) or measures it, and selects Outcome −1/+1; Rephase/Play/Clear drive the impacts. Recording the path destroys fringes; projecting the marker in X restores them, and the outcome flip moves the path Bloch vector to −x at π. The panel reports the path vector (x, y, z), coherence, CNOT, marker entanglement and the marker measurement.</p>
+<p><strong>Problem it solves.</strong> It makes wave–particle duality and the eraser observable as statevector operations rather than a diagram, and gives a reusable interferometer primitive for Circuit Studio and Mission Runner.</p>
+<p><strong>Evidence / limit (live).</strong> e2e: coherence 100% → click → 0% → Rephase → 100%; Path recorded → 0%; Quantum eraser → 100%; Outcome +1 then −1 with the path vector at −x; the circuit contains CNOT and <code>H M_X</code>; the panel reports marker entangled and marker measured X. It is a schematic of interference, not a diffraction integral or a hardware demo.</p>
+<h4>4.2.10 Retro Cluster</h4>
+<p><strong>What it does.</strong> A control-plane console for retrosynthesis route search on the host qdozer fork pool: worker telemetry, a single solve with independent second-node verification, a 6-molecule batch, a serial-vs-parallel bench, recent runs and copy/export, with Portfolio/Bench/Constellation views.</p>
+<p><strong>How it works.</strong> The browser never computes retrosynthesis. It calls <code>/qdz/solve</code>, <code>/qdz/batch</code> and <code>/qdz/bench</code> through the proxy, falling back to <code>127.0.0.1:8791</code>. The host loads 350,373 templates (~40 s, ~1 GB RSS), forks N workers so template pages are shared copy-on-write, and runs MCTS per molecule; <code>/solve</code> with <code>verify</code> re-runs on another node with seed+97 and compares the precursor multiset. Every solve/batch/bench appends <code>qdozer.*</code> receipts to the OS audit ledger. If the cluster is down the window says so and keeps polling; nothing is faked in the browser.</p>
+<p><strong>Problem it solves.</strong> Retrosynthesis is normally a local Python/RDKit workflow. This puts route search, independent verification and bench scaling behind the same desktop, process and audit model, useful for lab notebooks and design-partner demos.</p>
+<p><strong>Evidence / limit (recorded).</strong> On one 4-node/8-core/8 GB box: library load 39.1 s, RSS 993 MB; aspirin <code>CC(=O)Oc1ccccc1C(=O)O</code> 2 steps, value 0.942, ~0.4 s, verify PASS on a second node; 6-molecule batch 6/6 in 1607 ms; bench 4 jobs serial 1.37 s vs parallel 0.57 s (2.4×, not 4×, because each MCTS run finishes ~200 rollouts in ~0.3 s). Limits: MCTS is per-molecule; the pool parallelises molecules (and optional verification), not one search tree; 350k templates cost ~1 GB/40 s; RDKit is required; there is no cross-target tree splitting. e2e <code>retro cluster console mounts and reports state</code> passes.</p>
+<h4>4.2.11 Control Plane (<code>qmany</code>)</h4>
+<p><strong>What it does.</strong> A many-body register and fault-dispatch testbed: up to 12 qubits (4,096 amplitudes) across an 8-tick epoch, an RY layer driven by priority/memory/wait plus a CNOT ring, per-tick measurement and correlated dispatch, receipts and replay, tab sharing via Web Locks, snapshot/restore/fork, teleportation, encoded control qubits with syndrome decoding, a Shor [[9,1,3]] phase decoder, repeated noisy syndrome majority, a space-time Viterbi decoder, constraint-projected joint scheduling, whole-set fault-tolerant dispatch, real training work, and learned policy weights.</p>
+<p><strong>How it works.</strong> <code>qm_many.js</code> implements the register, the sampler set (joint/product/priority/set-score with aging), the encoding/decoding stack and the scheduler loop. <code>qsim many encoded on</code> replaces the raw dispatch-bit measurement with a repetition-code readout; <code>qsim many fault &lt;p&gt;</code> injects bit flips; <code>qsim many encmode set</code> majority-votes three shots per bit of the whole dispatch set; <code>qsim many project on</code> masks every basis state that breaks the CPU budget, duplicates an exclusive claim, or dispatches nothing, then renormalises. Snapshots write <code>/var/qmany/snap-&lt;tick&gt;.json</code> (base64 float32 amplitudes, epoch angle history, policy weights, SHA-256); restore rejects a hash mismatch; fork shifts the priority weight so the same state decides differently. Teleportation uses the gate wasm (<code>qminsky_gates.wasm</code>, 2,187 B) with Bell pairs, Bell-basis rotation, host-side collapse and Pauli feed-forward; <code>teleport share</code> publishes the record for another window to audit. The Shor decoder uses 6 Z-type and 2 X-type generators, a weight-1 syndrome lookup and a GF(2) stabilizer-membership test; the space-time decoder runs an optimal Viterbi pass over <code>2^d</code> data-error states. The live loop gates work with <code>spawn 8</code> job units, CPU costs, exclusive claims and deadlines, and can advance a real 2-qubit QNN trainer's parameter-shift steps.</p>
+<p><strong>Problem it solves.</strong> It turns the control plane from a demo register into a replayable, fault-tolerant testbed for encoding/decoding and dispatch policy, with receipts and forks so a claimed improvement can be re-run and compared rather than trusted from a single plot.</p>
+<p><strong>Evidence / limit (recorded).</strong> Encoded readout at p=0.05 measured 0.95% logical error versus 3p²−2p³ = 0.725%; the Shor [[9,1,3]] decoder measured 5.675% versus 6.184% exact at p=0.05; noisy repeated syndromes (R=3) measured 0.150% versus 0.088% exact at p=q=0.01; the space-time Viterbi decoder matched exhaustive MAP on every d=3,T=2 instance (28/28) and gave a phenomenological threshold near 12%. Constraint-projected joint sampling: 0 collisions, 0 deadline misses, 93.6 ticks (mean 64.6) versus independent marginals' 266.2 collisions, 8/8 misses, 361.6 ticks (mean 314.4) over 5 seeds. The live gated loop: 200 ticks, 0 overcommitted dispatches, 1 miss (mean 48.9) versus 289 ticks, 209 overcommitted dispatches, 2 misses (mean 117.9) with projection off. Fault-tolerant dispatch at p=0.05: 0.75% flipped decisions encoded vs 6.0% naive; whole-set error 5.65% vs 38.3%; at p=0.20, 10.7% vs 19.7% per bit and 63.8% vs 87.1% whole-set. Real training: 60 steps in 31 ticks solo (loss 1.7144→0.4410, 68.3% accuracy); under 4-job contention, 73 ticks with 0 infeasible dispatches versus 108 ticks and 13 infeasible on the legacy single-pick path. Policy learning: train objective 66.38→60.06; held-out 66.05→61.26 (−7.3%, 6/8 seeds faster); blind 65.44→61.37 (−6.2%, 8/8); a third untouched set 67.8→61.0 (−10.1%) on loose deadlines. Limits: classical simulation only; repetition coding needs 9 bits × 3 = 27 qubits, so it does not fit the 12-qubit register for a full set; the noise threshold is phenomenological (~12%), not circuit-level; the generic app <code>onTick</code> hook is still unused by most apps; and policy learning is a measured prototype on one benchmark, not a production scheduler. e2e <code>qminsky dual-bank machine advances</code> and the gate's verifier presets exercise the control plane.</p>
+<h3>4.3 System apps</h3>
+<h4>4.3.1 Terminal</h4>
+<p><strong>What it does.</strong> The shell: filesystem commands, pipes and redirection, history, async jobs, and domain commands (<code>qgrep</code>, <code>qsim</code>, <code>qnn train</code>, <code>llm train</code>, <code>hybrid train/compare</code>, <code>fetch</code>, <code>git</code>).</p>
+<p><strong>How it works.</strong> Commands are parsed against the VFS and dispatched to built-ins or app-backed handlers. Long jobs run asynchronously and stream progress to the window so the desktop stays responsive. <code>git</code> is implemented in JS over the text VFS (objects base64-encoded), giving init/add/commit/log/status for experiment notes. The shell also exposes the process table (<code>ps</code>) and the audit commands.</p>
+<p><strong>Problem it solves.</strong> Power users need a scriptable surface, and reproducibility needs a textual record. The shell is where a result can be reproduced and where the OS proves it is an OS rather than a set of buttons.</p>
+<p><strong>Evidence / limit (live).</strong> Boot line, <code>ps</code> table, and a working <code>git init → commit → log → status</code> cycle were exercised in this snapshot. The shell runs in the page; it is not a POSIX shell and does not execute native binaries.</p>
+<h4>4.3.2 Browser</h4>
+<p><strong>What it does.</strong> A browser-shaped app inside the desktop, with a rendered page, real clicks, typing and form submission, bookmarks, history, find, an ad-block toggle and an install action. Two variants expose the SVL transcript drawer or a transcript-only mode.</p>
+<p><strong>How it works.</strong> The default app uses the TinyBrowser engine (compiled to WASM) to parse and lay out pages, with host <code>/proxy</code> and <code>/img</code> supplying network content under the account cookie and quota. The SVL drawer shows the engine's extracted text/links/forms so the boundary between rendering and extraction is inspectable.</p>
+<p><strong>Problem it solves.</strong> It completes the desktop metaphor and gives the OS a real rendering path for documentation, demos and web-shaped workflows, while keeping the network boundary explicit and credentialled.</p>
+<p><strong>Evidence / limit.</strong> Real rendering and interaction paths; the engine is not Chromium, and complex sites will degrade. The browser's fetches are host-proxied and quota-limited, not direct sockets.</p>
+<h4>4.3.3 Files</h4>
+<p><strong>What it does.</strong> A file manager: folders, previews, create/rename/delete, and handoff to Editor or Terminal.</p>
+<p><strong>How it works.</strong> It reads the same VFS the shell and other apps use, renders directories, previews text and sizes, and emits open-with events that the window manager routes to the right app.</p>
+<p><strong>Problem it solves.</strong> Shared state. Files created in the Terminal appear here, and files saved in the Editor can be opened from here — the simplest end-to-end proof that the desktop is one system.</p>
+<p><strong>Evidence / limit (live).</strong> The live process table includes Files at 1,536 B; the e2e suite launches it and checks mounted content.</p>
+<h4>4.3.4 Tasks</h4>
+<p><strong>What it does.</strong> Process list, scheduler state, qminsky registers and resource readout.</p>
+<p><strong>How it works.</strong> It reads the kernel's process table and scheduler counters and renders them live, including per-process state, priority, memory, CPU ticks and tick counts, plus the qsim register/step state.</p>
+<p><strong>Problem it solves.</strong> Operational visibility. A buyer can see that the apps are processes and that the scheduler is doing work, without reading source code.</p>
+<p><strong>Evidence / limit (gate).</strong> <code>tasks shows live processes and ticks</code> passes; the live <code>ps</code> output above is the same table.</p>
+<h4>4.3.5 VNC</h4>
+<p><strong>What it does.</strong> Views a remote desktop using an RFB client compiled to WASM, with binary frames carried over the host WebSocket bridge.</p>
+<p><strong>How it works.</strong> The client performs the RFB handshake, negotiates encodings, and renders framebuffer updates into a canvas. The bridge is a host service behind the account cookie; the page never opens a raw socket.</p>
+<p><strong>Problem it solves.</strong> Remote access is a permanent operational need and a natural fit for a browser desktop. It also demonstrates the host-service boundary with a real binary protocol rather than JSON.</p>
+<p><strong>Evidence / limit.</strong> A real RFB client path; it needs a reachable VNC server and the host bridge. No claim about performance over high-latency links.</p>
+<h4>4.3.6 Nmap</h4>
+<p><strong>What it does.</strong> Runs a real <code>nmap</code> scan on the host or parses pasted output, then renders devices and ports as inventory cards.</p>
+<p><strong>How it works.</strong> <code>/scan</code> executes nmap host-side under the account token with a six-per-hour quota; the app parses the output into structured device/port records (with an SVL/WASM core for parsing) and renders them. Paste-and-parse supports offline analysis.</p>
+<p><strong>Problem it solves.</strong> Network inventory from the same desktop, with a quota and an auditable host boundary — useful for field kits and lab networks where installing a scanner on the endpoint is undesirable.</p>
+<p><strong>Evidence / limit.</strong> Real nmap execution via the host service; gated by auth and rate limits. Scanning third-party networks without authorization is out of scope and the quota exists partly to make abuse visible.</p>
+<h4>4.3.7 Workgroups</h4>
+<p><strong>What it does.</strong> An SSO-style workgroup app: sign in, create or join a group by slug, see pending requests, approve/reject members, change owner/admin/member roles, revoke connections, rejoin, and open shared files or tasks.</p>
+<p><strong>How it works.</strong> The app embeds <code>/wg.html</code> in a same-origin iframe; the proxy forwards it and <code>/api/wg/*</code> to <code>wg_server.py</code> on port 8765. <code>wg_core.svl</code>, compiled to <code>wg_core.wasm</code>, owns the records, roles, join approval/revocation/re-join and an atomic <code>WGB1</code> snapshot; <code>wg_db.py</code> is the Wasmtime host bridge; <code>wg_server.py</code> handles QMS login, an HttpOnly <code>wg_session</code> cookie, CSRF, rate limits and token auth. The creator is owner; the last owner cannot be demoted or revoked; ownership can move by promoting another owner and stepping down. The slug is the invite, and <code>/api/wg/workgroups</code> plus Discover expose all workgroups to any authenticated user.</p>
+<p><strong>Problem it solves.</strong> Group collaboration and access control usually mean standing up an identity provider and a separate app. This gives a pilot a working group model — roles, approvals, revocation, auditable state — inside the existing account store, without claiming to be a full IdP.</p>
+<p><strong>Evidence / limit.</strong> 86 host checks pass, covering create/join/pending/approve/promote/step-down/revoke/rejoin, the last-owner guard, CSRF, rate limits, restart persistence, roster/owner-field correctness and token-only accounts. The README walkthrough (alice creates Bravo Four, carol joins as pending, alice approves, carol sees MEMBER with 3 members) was exercised at the shipped 780×437 viewport. Limits: single host, in-memory sessions (a restart signs everyone out; the WGB1 snapshot persists), no invite tokens, no cross-host fan-out, no SSO/OIDC, no scale curve, and no per-room access control beyond being signed in and knowing the room/group name.</p>
+<h3>4.4 Start-menu-only surfaces</h3>
+<table>
+<thead>
+<tr>
+<th>App</th>
+<th>What it does</th>
+<th>How it works</th>
+<th>Problem it solves</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>SSH</td>
+<td>Interactive remote shell</td>
+<td>WebSocket bridge to the host's SSH client; terminal UI in a window</td>
+<td>Remote administration without leaving the desktop; explicit host boundary</td>
+</tr>
+<tr>
+<td>Editor</td>
+<td>Text editing with save/new/open</td>
+<td>Reads/writes the VFS; Ctrl/Cmd+S commits to the same files Files and Terminal see</td>
+<td>A minimal authoring surface that closes the edit→save→read loop</td>
+</tr>
+<tr>
+<td>Calculator</td>
+<td>Arithmetic</td>
+<td>Small expression evaluator in a window</td>
+<td>Desktop completeness; baseline app for the window manager</td>
+</tr>
+<tr>
+<td>Snake</td>
+<td>Arcade game</td>
+<td>Canvas game loop driven by the scheduler tick</td>
+<td>Proves ordinary UX (input, animation, scoring) works in the same window model</td>
+</tr>
+<tr>
+<td>Browser (SVL) / (SVL static)</td>
+<td>Browser variants</td>
+<td>Same engine with a transcript drawer, or transcript-only</td>
+<td>Makes the engine/extraction boundary explicit for demos and debugging</td>
+</tr>
+</tbody>
+</table>
+<h3>4.5 Platform features (cross-cutting)</h3>
+<table>
+<thead>
+<tr>
+<th>Feature</th>
+<th>What it does</th>
+<th>How it works</th>
+<th>Problem it solves</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>App registry + launcher</td>
+<td>38 definitions drive icons, Start menu and process creation; the Apps view is value-ordered (Demos 11, Quantum 10, Network 3, System 11, Installed 3)</td>
+<td>Declarative entries with <code>create()</code> factories; launcher sorts by value within category</td>
+<td>Prevents menu/app drift; one place to add a surface</td>
+</tr>
+<tr>
+<td>Window snapping</td>
+<td>Ctrl+Arrow halves/maximizes/restores; drag to a screen quarter</td>
+<td>DOM window geometry plus pointer handling; e2e-tested</td>
+<td>A usable desktop without a separate window-manager service</td>
+</tr>
+<tr>
+<td>Desktop field / Aurora</td>
+<td><code>field on / off / status</code>; topbar Aurora/Field; WebGL2 filaments energized by qsim amplitudes, receipt ripples; adaptive resolution and plain-desktop fallback</td>
+<td>WebGL2 canvas behind the UI, pointer-transparent; qsim publishes amplitudes</td>
+<td>A desktop that responds to the computed state, with a calm fallback</td>
+</tr>
+<tr>
+<td>Spatial 3D desktop</td>
+<td><code>3d on / off / toggle / status</code>; CSS-3D plane with yaw/pitch camera</td>
+<td>CSS transforms; geometry and hit-testing unchanged</td>
+<td>Presentation depth without changing the window model</td>
+</tr>
+<tr>
+<td>Session proofs (<code>attest</code>)</td>
+<td><code>.qmp</code> binds the ledger and asset hashes, signed by the host Ed25519 witness key; standalone verifier</td>
+<td>Host witness key outside the page; verifier imports no QMinSky code</td>
+<td>A portable, tamper-evident statement of what the ledger/site were at signing time</td>
+</tr>
+<tr>
+<td>App Sandbox</td>
+<td>iframe jail, capability broker, operator consent, receipted allow/deny</td>
+<td>Opaque-origin iframe; manifest capability ceiling; per-app path jail; policy before consent</td>
+<td>Third-party apps without handing them the VFS or DOM</td>
+</tr>
+<tr>
+<td>Workgroups service</td>
+<td><code>/api/wg/*</code> roles, approvals, revocation, WGB1 snapshot</td>
+<td>SVL kernel + Wasmtime bridge + HTTP host; QMS login, CSRF, rate limits</td>
+<td>Group access control without a separate IdP</td>
+</tr>
+<tr>
+<td>Password login / VNC bridge</td>
+<td>scrypt login gate + HttpOnly cookie; VNC type-2 auth with a synthetic type-1 handshake</td>
+<td><code>qms_password.py</code>, <code>qms_vnc_auth.py</code>, proxy</td>
+<td>Real credentials and remote access without raw sockets in the page</td>
+</tr>
+<tr>
+<td>Learned scheduler policy</td>
+<td>Outcome-gated weights, set-score sampler, persisted across reloads</td>
+<td>Held-out-seed gating; <code>qsim many sampler score</code></td>
+<td>Dispatch that adapts to priority/aging without abandoning coverage</td>
+</tr>
+<tr>
+<td>Window manager</td>
+<td>Drag, resize, z-order, min/max/close, taskbar</td>
+<td>DOM windows with a z-index stack and focus model</td>
+<td>A credible desktop, not a page of panels</td>
+</tr>
+<tr>
+<td>Crash isolation</td>
+<td>A failing app cannot take down the OS</td>
+<td>Per-window error boundary; e2e asserts isolation</td>
+<td>One bad app must not end a demo or a pilot session</td>
+</tr>
+<tr>
+<td>Process table + scheduler</td>
+<td>PID, state, priority, memory, CPU, tick; cooperative dispatch</td>
+<td>Emulated accounting plus a tick loop over runnable processes</td>
+<td>Makes "OS" measurable and observable</td>
+</tr>
+<tr>
+<td>Identity + quotas</td>
+<td>Accounts, token rotation, per-endpoint limits</td>
+<td>Hashed token in accounts JSON; HttpOnly cookie; append-only usage log</td>
+<td>Multi-user pilots without per-app secrets; abuse limits that survive restart</td>
+</tr>
+<tr>
+<td>Session relay</td>
+<td>Cross-browser rooms for multiplayer apps</td>
+<td>SSE stream + publish endpoint, server-stamped author, bounded replay</td>
+<td>Two sessions can collaborate without a custom backend</td>
+</tr>
+<tr>
+<td>IndexedDB shard store</td>
+<td>Transactional shard sets</td>
+<td>One transaction per file's shards; <code>kv</code> metadata without key material</td>
+<td>A vault that cannot half-write</td>
+</tr>
+<tr>
+<td>Audit core</td>
+<td>Hash-chained receipts and verifier</td>
+<td>Prev-hash chain, head pin, file bindings, clone drills</td>
+<td>Every claim has an executable check</td>
+</tr>
+<tr>
+<td>Snapshot format</td>
+<td>Portable, verifiable backup</td>
+<td>Canonical JSON + manifest hash + per-file SHA-256</td>
+<td>Restore can be tested before it is trusted</td>
+</tr>
+<tr>
+<td>Service worker / PWA</td>
+<td>Offline cache and install</td>
+<td>Versioned cache (v212) with precached assets</td>
+<td>A browser tab is not a distribution strategy by itself</td>
+</tr>
+<tr>
+<td>Proxy guard</td>
+<td>Safe host fetch/scan boundary</td>
+<td>Token, private-target refusal, size/time caps, rate limits</td>
+<td>Host services are the risk surface; make them explicit</td>
+</tr>
+<tr>
+<td>Accounts CLI</td>
+<td>Operator control of accounts</td>
+<td><code>init/add/list/disable/rotate</code> against the accounts JSON</td>
+<td>Pilot administration without a UI build</td>
+</tr>
+<tr>
+<td>Test gate + CI</td>
+<td>Reproducible release gate</td>
+<td><code>make check</code>: verify, core, host, e2e; kernel hash check</td>
+<td>Claims stay true as the tree changes</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<h2>5. Measured evidence</h2>
+<h3>5.1 This snapshot's gate and live run</h3>
+<p>Run on 14 December 2026, same machine, working tree:</p>
+<table>
+<thead>
+<tr>
+<th>Check</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>verify.py</code></td>
+<td><code>RESULT OK (7 presets, identity, negative control)</code></td>
+</tr>
+<tr>
+<td>Host: proxy guard</td>
+<td>18 checks PASS</td>
+</tr>
+<tr>
+<td>Host: accounts</td>
+<td>22 checks PASS</td>
+</tr>
+<tr>
+<td>Host: app transports</td>
+<td>9 checks PASS</td>
+</tr>
+<tr>
+<td>Host: collab relay</td>
+<td>23 checks PASS</td>
+</tr>
+<tr>
+<td>Host: workgroups</td>
+<td>86 checks PASS</td>
+</tr>
+<tr>
+<td>Host: login (separate suite)</td>
+<td>18 checks PASS</td>
+</tr>
+<tr>
+<td>Browser e2e (with QNN)</td>
+<td><strong>28 scenarios passed</strong>, including no uncaught page errors; <code>make check</code> runs <strong>27</strong> without the QNN scenario</td>
+</tr>
+<tr>
+<td>Kernel rebuild</td>
+<td>both hashes OK (qsim <code>93af7eccd2d7c8ca</code>, Grover <code>eb92dd1b1b8fd012</code>)</td>
+</tr>
+<tr>
+<td>Live boot</td>
+<td><code>QMinSky OS booted in 243 ms</code> (warm), status <code>running</code></td>
+</tr>
+<tr>
+<td>Live surface</td>
+<td>28 desktop icons; 38 registered definitions; 35 Start-menu category entries plus 3 Installed; 4 processes in <code>ps</code></td>
+</tr>
+<tr>
+<td>Live launcher</td>
+<td>Apps view counts Demos 11 / Quantum 10 / Network 3 / System 11 + Installed 3; first entries chaos, vault-cluster, qkd and retro, vault, audit</td>
+</tr>
+<tr>
+<td>Live QMinSky</td>
+<td>2 dispatches, 2 selected, 4/4 covered, 1 pass; calls A 23 / B 4; <code>mem 0.010 / 16 MB</code></td>
+</tr>
+</tbody>
+</table>
+<p>The e2e count is a scenario count, not 28 independent proofs: scenarios share fixtures and the same page build. The five <code>make check</code> host suites are similarly scoped to the host surfaces, and the separate login suite adds credential/session coverage. Together they cover the claims this report makes about the OS layer, the host boundary and the app surfaces, but they do not constitute a security audit.</p>
+<h3>5.2 Vault family</h3>
+<table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>Evidence</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Repair without the decoder</td>
+<td>2 bytes flipped in one h86v2 shard; certificate verified by <code>check_cert</code></td>
+<td>repaired; certificate 10 B, <code>rc=2</code>; read hash matched</td>
+</tr>
+<tr>
+<td>Algebraic boundary</td>
+<td>4 errors (2 per half)</td>
+<td>reported unrecoverable — no silent success</td>
+</tr>
+<tr>
+<td>Certificate binding</td>
+<td>wrong data, and a certificate from another block</td>
+<td>both rejected</td>
+</tr>
+<tr>
+<td>Node loss</td>
+<td>two of eight nodes offline</td>
+<td>6/8 shards, two reconstructed by 6×6 GF solve, hash matched</td>
+</tr>
+<tr>
+<td>Key rotation</td>
+<td>new BB84/HKDF key, old key tried</td>
+<td><code>old-key decrypt FAIL</code></td>
+</tr>
+<tr>
+<td>Four-node cluster</td>
+<td>85 B file, 4 shard pairs in IndexedDB, 2 nodes killed</td>
+<td>85 B recovered from 2 shards; rotation rejected old ciphertext and new readback matched</td>
+</tr>
+<tr>
+<td>Legacy migration</td>
+<td>localStorage shards imported once</td>
+<td>gate PASS; no duplication on reload</td>
+</tr>
+<tr>
+<td>Bundle portability</td>
+<td>export/import across a reset</td>
+<td>gate PASS</td>
+</tr>
+</tbody>
+</table>
+<p>The throughput numbers are small-file, page-local measurements. They prove the mechanism; they do not establish a scale curve, a recovery-time objective or a cost per gigabyte.</p>
+<h3>5.3 Compute and scheduling</h3>
+<table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>Measurement</th>
+<th>Context</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Batched qsim speedup</td>
+<td>2.10×–3.80× per candidate vs the old per-gate driver, bp 4–20</td>
+<td>constant factor; O(bp·2^bp) unchanged</td>
+</tr>
+<tr>
+<td>Control-plane throughput</td>
+<td>160,000 branch/gate evaluations in 4.00 ms</td>
+<td>~40M evaluations/s, in-process</td>
+</tr>
+<tr>
+<td>Control-loop throughput</td>
+<td>1,600,000 evaluations in 26.71 ms median</td>
+<td>200k iterations, 8 branches each</td>
+</tr>
+<tr>
+<td>Kernel share at bp 16</td>
+<td>2.69 ms kernel + 0.36 ms host + 0.03 ms floor = 3.07 ms</td>
+<td>kernel 87% of cost</td>
+</tr>
+<tr>
+<td>Scheduler dispatch</td>
+<td>66k–84k dispatches/s across 8–128 runnable tasks</td>
+<td>100% coverage at every size</td>
+</tr>
+<tr>
+<td>Tick rate</td>
+<td>39,474 ticks/s at n=16; 4,124 at n=128</td>
+<td>more candidates per tick as n grows</td>
+</tr>
+<tr>
+<td>Grover-256</td>
+<td>200 searches in 4.4 ms (22 µs/search)</td>
+<td>small kernel path, not cryptographic throughput</td>
+</tr>
+<tr>
+<td>Grover Race live</td>
+<td>N=1024, 25 iterations, p=0.99946124, index 238</td>
+<td>exact statevector</td>
+</tr>
+<tr>
+<td>Scheduler Lab live</td>
+<td>RR q=4: wait 17.0, turnaround 24.5, response 8.0, ctx 10</td>
+<td>six-process mixed workload</td>
+</tr>
+<tr>
+<td>Fairness regression</td>
+<td>joint vs product at n=6/11/12: joint CV 0.59/1.21/1.32 (one process starved at n=12); product CV 0.24/0.37/0.38 with 9–11% floors — PASS</td>
+<td>synthetic processes, 3 seeds × 120 ticks</td>
+</tr>
+<tr>
+<td>Four-sampler benchmark</td>
+<td>marginal 341.22 completion / 379.4 ticks / 293.8 collisions; joint 65.82 / 90.8 / 0; product 72.96 / 96.4 / 0; priority 79.86 / 119 / 0; score 81.74 / 92 / 0</td>
+<td>8 jobs, budget 3, five seeds</td>
+</tr>
+<tr>
+<td>Set-score sweep</td>
+<td>alpha/age 0.5/0 → corr 0.03, floor 13%; 2/1 → 0.53/13%; 5/0 → 0.84/5%; 5/3 → 0.85/13%, shares 17–33%</td>
+<td>pids shuffled, priorities 1..10, 120 ticks</td>
+</tr>
+<tr>
+<td>Set-score live</td>
+<td>8 jobs, 64 ticks: CV 0.22, min 14%, max 31%, nothing starved</td>
+<td>live scheduler with jobs</td>
+</tr>
+<tr>
+<td>Masked-sampler fix</td>
+<td>11 processes: old masked 95%/1% share, CV 0.95; product 17–38%, CV 0.29</td>
+<td>300 ticks</td>
+</tr>
+<tr>
+<td>Priority sampler</td>
+<td>correlation 0.89 with priority, but minimum share 0%</td>
+<td>priorities 1..10</td>
+</tr>
+<tr>
+<td>Phase dither</td>
+<td>n=6/11/12 joint CV 0.59/1.21/1.32 → 0.29/0.72/0.75; the 12-process starved job goes 1/12 → 0/12; live 64 ticks CV 1.03 → 0.77 but one process still 0%</td>
+<td><code>bench fair</code>, 3 seeds × 120 ticks</td>
+</tr>
+<tr>
+<td>Temperature</td>
+<td>11 processes: CV 1.21 (T=1) → 0.32 (T=100); 12 processes T=1 starves (CV 1.38), T=5 → 0.39</td>
+<td><code>bench temp</code> sweep</td>
+</tr>
+<tr>
+<td>Control Plane bench</td>
+<td>independent marginals 266.2 collisions / 8 misses / 361.6 ticks (mean 314.4) vs constraint-projected joint 0 / 0 / 93.6 (mean 64.6)</td>
+<td>8 jobs × 20 units, budget 3, 5 seeds</td>
+</tr>
+<tr>
+<td>Live gated loop</td>
+<td>289 ticks / 209 overcommitted / 2 misses (mean 117.9) vs projection on 200 / 0 / 1 (mean 48.9)</td>
+<td><code>spawn 8</code>, units/CPU/claims/deadlines</td>
+</tr>
+<tr>
+<td>Fault-tolerant dispatch</td>
+<td>p=0.05: 6.0% → 0.75% decision flips; whole-set 38.3% → 5.65%; p=0.20: 19.7% → 10.7% per bit, 87.1% → 63.8% whole-set</td>
+<td>400/2,000 live ticks, 9 active bits</td>
+</tr>
+<tr>
+<td>Encoded / Shor / noisy / Viterbi</td>
+<td>p=0.05 encoded 0.95% vs 0.725% theory; Shor 5.675% vs 6.184% exact; noisy R=3 0.150% vs 0.088%; Viterbi 28/28 MAP</td>
+<td>small-block classical decoders</td>
+</tr>
+<tr>
+<td>Policy learning</td>
+<td>train 66.38→60.06; held-out 66.05→61.26 (−7.3%, 6/8); blind 65.44→61.37 (−6.2%, 8/8)</td>
+<td>seeds 101–110 train, 4242–4245/5001–5004 held-out, 7001–7008 blind</td>
+</tr>
+<tr>
+<td>Real training</td>
+<td>60 steps in 31 ticks solo (loss 1.7144→0.4410, 68.3%); contention 73 ticks / 0 infeasible vs 108 / 13</td>
+<td>2-qubit QNN, full-batch parameter shift</td>
+</tr>
+</tbody>
+</table>
+<p><strong>What the numbers mean.</strong> Joint remains the default: it is fastest on this benchmark and the receipts describe it. Set-score buys priority ordering and a 13% floor at about 24% completion cost; product is the only mode that clears the fairness bar at 11/12 processes; priority is priority-driven but starves the bottom of the queue. These are in-process synthetic measurements, not production scheduler rates.</p>
+<p>These are software ceilings on a development machine. They are not FLOPS, quantum advantage, or production scheduler rates, and the browser numbers exclude rendering and window management.</p>
+<h3>5.4 Quantum ML and language modelling</h3>
+<table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>Result</th>
+<th>Note</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2-qubit classifier, checker</td>
+<td>100.0% test</td>
+<td>100 samples, L3, k=1, 6 restarts</td>
+</tr>
+<tr>
+<td>circles</td>
+<td>95.8% test</td>
+<td>L4, 160 samples</td>
+</tr>
+<tr>
+<td>moons</td>
+<td>80.0% test</td>
+<td>L3, 100 samples; 73.3% validation</td>
+</tr>
+<tr>
+<td>Parameter-shift gradient</td>
+<td>max diff 5.01e-8</td>
+<td>exact rule, no autodiff</td>
+</tr>
+<tr>
+<td>Larger gradient check</td>
+<td>1.56e-7 on 1,848 parameters</td>
+<td>after the optimizer fix</td>
+</tr>
+<tr>
+<td>LLM on Tanakh</td>
+<td>validation 3.2238 at 1,500 steps</td>
+<td>1,455,831 characters; plateaus near 3.22</td>
+</tr>
+<tr>
+<td>Optimizer bug regression</td>
+<td>2.781 → 0.0001 on a 16-cycle task</td>
+<td>the guard that would have caught the bug</td>
+</tr>
+</tbody>
+</table>
+<p>The LLM number is a character-level model on a 2.66 MB corpus; it is a demonstration of the training stack, not a competitive language model.</p>
+<p><strong>Hybrid embedding, extended in this snapshot.</strong> The tiny GPT can replace its token embedding with a 3-qubit variational circuit. Three modes are available: <code>classical</code> (a matched control), <code>quantum</code> (a fixed feature map), and <code>quantum-train</code> (the same map with its 12 circuit angles trained by exact parameter-shift gradients, verified against finite differences to 3e-10). On the demo corpus at d32/L1, batch 8, seed 1: at 40 steps, classical 2.7112, fixed quantum 2.8941, trainable 2.8718; at 120 steps, classical 2.6197, fixed quantum 2.8572, trainable 2.6106. Training the circuit narrows the gap and at this budget matches the classical control, at roughly +32% step cost. The shell's <code>hybrid compare [file] [steps] [dModel] [layers]</code> runs all three and prints the ranking with the caveat that this is one corpus and one seed, not a quantum-advantage claim. Runs now warm up and cosine-decay the learning rate and keep the best-on-validation checkpoint. That matters at scale: on the demo corpus a 100k-parameter model peaks at val 2.681 around step 250 and reaches 6.331 by step 1,000; restoring the checkpoint reports the peak instead of the diverged state. On Tanakh at lr 0.01 the same model reaches 2.698 after 800 steps (ppl 14.85), versus 3.045 at the old 0.1 default.</p>
+<h3>5.5 Identity, transports and relay</h3>
+<table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>Evidence</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Per-account identity</td>
+<td>CLI created account <code>u_f6641973</code> labelled alice</td>
+<td>quotas 120 req/min, 100 MB/day, 6 scans/h, 10 anchors/h</td>
+</tr>
+<tr>
+<td>Cookie-only transports</td>
+<td>cookie jar, no headers</td>
+<td><code>/whoami</code>, <code>/proxy</code>, POST/GET <code>/anchors</code> succeed; headerless <code>/scan</code> 403</td>
+</tr>
+<tr>
+<td>Disable / rotate</td>
+<td>operator CLI, then requests</td>
+<td>403 on <code>/anchors</code>; <code>authenticated:false</code> on <code>/whoami</code></td>
+</tr>
+<tr>
+<td>Usage durability</td>
+<td>restart the host</td>
+<td>counters rebuilt from the append-only JSONL</td>
+</tr>
+<tr>
+<td>Log redaction</td>
+<td>bootstrap URL with token</td>
+<td>access log prints <code>[REDACTED]</code>, asserted by a test</td>
+</tr>
+<tr>
+<td>Cross-browser relay</td>
+<td>alice and bob, separate profiles</td>
+<td>late joiner snapshot, presence both, SHA-256 diff 0</td>
+</tr>
+<tr>
+<td>Relay identity</td>
+<td>forged author in payload</td>
+<td>server stamps the account label; payload names ignored</td>
+</tr>
+<tr>
+<td>Relay quota</td>
+<td>900 publishes/min</td>
+<td>publish bursts return 429</td>
+</tr>
+<tr>
+<td>Password login</td>
+<td>18 checks</td>
+<td>wrong password 401, HttpOnly cookie set, token-only account 401 on password form, disabled account 403, logout, 429 after repeated failures, scrypt hash at rest</td>
+</tr>
+<tr>
+<td>Workgroups</td>
+<td>86 checks</td>
+<td>roles, last-owner guard, CSRF, rate limits, restart persistence, owner transfer, roster/owner field, token-only accounts</td>
+</tr>
+<tr>
+<td>Session proofs</td>
+<td>9 checks</td>
+<td>edited receipt, dropped tail, replayed entry, swapped asset, changed site and witness-log tampering all fail</td>
+</tr>
+<tr>
+<td>VNC bridge</td>
+<td>fake type-2 server</td>
+<td>correct password relays framebuffer updates; wrong password returns <code>VNC auth failed</code>; the in-OS pane stays blank (<code>vnc2.wasm</code> 0×0 limitation)</td>
+</tr>
+<tr>
+<td>App Sandbox</td>
+<td>demo/manual</td>
+<td>bundled app tries its own folder, private keys, parent DOM and parent localStorage; broker receipts allow/deny; policy runs before consent</td>
+</tr>
+</tbody>
+</table>
+<h3>5.6 Build reproducibility and payload</h3>
+<table>
+<thead>
+<tr>
+<th>Artifact</th>
+<th style="text-align: right;">Size</th>
+<th>SHA-256 (first 16)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>qminsky_os.js</code></td>
+<td style="text-align: right;">635,390 B</td>
+<td><code>800202532c914b43</code></td>
+</tr>
+<tr>
+<td><code>qminsky_os.css</code></td>
+<td style="text-align: right;">91,430 B</td>
+<td><code>2d6f2a5e1fc11e42</code></td>
+</tr>
+<tr>
+<td><code>qminsky_os.html</code></td>
+<td style="text-align: right;">14,443 B</td>
+<td><code>204b6f683eb057ce</code></td>
+</tr>
+<tr>
+<td><code>retro_app.js</code> / <code>.css</code></td>
+<td style="text-align: right;">102,038 / 36,546 B</td>
+<td><code>cfe9b08825569fe3</code> / <code>5878cea7e2531ada</code></td>
+</tr>
+<tr>
+<td><code>nebula_app.js</code></td>
+<td style="text-align: right;">16,315 B</td>
+<td><code>d22bc1059771fc81</code></td>
+</tr>
+<tr>
+<td><code>field_core.js</code></td>
+<td style="text-align: right;">14,268 B</td>
+<td><code>cbbc9ad1c124cfd0</code></td>
+</tr>
+<tr>
+<td><code>desktop3d.js</code></td>
+<td style="text-align: right;">6,949 B</td>
+<td><code>c57f9e55e9872176</code></td>
+</tr>
+<tr>
+<td><code>interference_app.js</code> / <code>.css</code></td>
+<td style="text-align: right;">40,929 / 6,125 B</td>
+<td><code>8df544ac6af52909</code> / <code>33cbfbe50605743a</code></td>
+</tr>
+<tr>
+<td><code>wg_core.wasm</code></td>
+<td style="text-align: right;">35,483 B</td>
+<td><code>9038eb5d9c64752a</code></td>
+</tr>
+<tr>
+<td><code>vault_app.js</code></td>
+<td style="text-align: right;">48,753 B</td>
+<td><code>b82f0ef5609ca716</code></td>
+</tr>
+<tr>
+<td><code>vault_cluster_app.js</code></td>
+<td style="text-align: right;">33,487 B</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>cluster_app.js</code></td>
+<td style="text-align: right;">84,270 B</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>raft_app.js</code></td>
+<td style="text-align: right;">57,807 B</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>qms_store.js</code></td>
+<td style="text-align: right;">9,147 B</td>
+<td><code>5654646fc051c513</code></td>
+</tr>
+<tr>
+<td><code>qms_bus.js</code></td>
+<td style="text-align: right;">5,070 B</td>
+<td><code>fcea09f117ed111f</code></td>
+</tr>
+<tr>
+<td><code>qms_auth.js</code></td>
+<td style="text-align: right;">4,440 B</td>
+<td><code>9f2ff959e4dd9a03</code></td>
+</tr>
+<tr>
+<td><code>qminsky_qsim_batch.wasm</code></td>
+<td style="text-align: right;">2,027 B</td>
+<td><code>93af7eccd2d7c8ca</code></td>
+</tr>
+<tr>
+<td><code>qminsky_grover256.wasm</code></td>
+<td style="text-align: right;">2,201 B</td>
+<td><code>eb92dd1b1b8fd012</code></td>
+</tr>
+<tr>
+<td><code>h86v2.wasm</code></td>
+<td style="text-align: right;">16,154 B</td>
+<td><code>761295ba827d44a3</code></td>
+</tr>
+<tr>
+<td><code>browser.wasm</code></td>
+<td style="text-align: right;">41,387 B</td>
+<td><code>e65e15828d844c06</code></td>
+</tr>
+</tbody>
+</table>
+<p>The 72-file boot payload (HTML, CSS, every app module the page loads, shipped kernels and icons) is <strong>2,086,271 B raw / 538,895 B gzip</strong>. That excludes the 2.66 MB Tanakh corpus and test fixtures, which are not part of a product download. The page is a static app; there is no server-rendered component.</p>
+<hr>
+<h2>6. What is real, what is simulated, and what is not proven</h2>
+<p><strong>Real, executing code.</strong></p>
+<ul>
+<li>Window manager, app registry, launcher, snapping, VFS, process table, scheduler tick, taskbar, command palette, service worker cache, 3D desktop plane and live field.</li>
+<li>WebCrypto AES-256-GCM, SHA-256 and HKDF; the h86v2 C codec compiled to wasm; Reed–Solomon encode/repair/reconstruct; the workgroup SVL kernel and its WGB1 snapshot.</li>
+<li>The host server: static serving, bootstrap cookie, <code>/login</code>, <code>/logout</code>, <code>/whoami</code>, <code>/proxy</code>, <code>/img</code>, <code>/scan</code>, <code>/anchors</code>, <code>/collab/*</code>, <code>/api/wg/*</code>, <code>/qdz/*</code>, quota accounting, usage log, access-log redaction, scrypt password verification and the VNC type-2 auth bridge.</li>
+<li>The relay's SSE framing, replay buffer, room LRU, author stamping and quotas.</li>
+<li>The audit hash chain and verifier, snapshot manifest and verification, self-heal baseline/restore/re-hash, and the host-signed <code>.qmp</code> session proof.</li>
+<li>The identity CLI, account/quota enforcement, scrypt password verification, workgroup roles/authorization and WGB1 snapshots, and the app-sandbox capability broker (browser iframe boundary plus host policy).</li>
+<li>The qdozer host fork pool (350,373 templates, forked workers, independent verify re-run) and the Retro Cluster console's <code>/qdz/*</code> orchestration; the 3D desktop plane and the qsim-fed field are real rendering paths, not simulations of the desktop.</li>
+</ul>
+<p><strong>Simulated (the mechanism is a model).</strong></p>
+<ul>
+<li>Quantum circuits: statevector simulation; no QPU, no photonic hardware, no quantum advantage.</li>
+<li>QKD: BB84 protocol model producing bits, sifted keys and QBER statistics; not a quantum channel, not a detector model.</li>
+<li>Storage nodes: eight simulated nodes in the Vault, four IndexedDB-backed nodes in Vault Cluster; no network replication.</li>
+<li>Cluster and Raft: multi-tab simulations over BroadcastChannel; not multi-machine, no real partitions.</li>
+<li>Remote services: SSH, VNC and Nmap depend on host bridges and a reachable target; the desktop does not ship a remote host.</li>
+</ul>
+<p><strong>Not proven.</strong></p>
+<ul>
+<li>No paid customer, pilot contract, price, revenue or willingness-to-pay data.</li>
+<li>No external security audit, no FIPS/CMVP validation, no penetration test.</li>
+<li>No vault scale curve; the largest demonstrated file is under 1 KB.</li>
+<li>No server-side multi-tenancy, SSO/OIDC, or durable cloud storage; identity is a local account file and usage log.</li>
+<li>No production scheduler benchmark under real workloads; the scheduler numbers are a tight in-process loop.</li>
+<li>No hardware adapter; the "run the same kernel on a QPU" path is roadmap, not code.</li>
+<li>Rooms are single-host files under <code>~/.qms/collab/</code> with a bounded replay window; there is no cross-host fan-out, no per-room access control beyond being signed in and knowing the room name, and no retention or compaction policy yet.</li>
+<li>Workgroup sessions are in-memory (a restart signs everyone out; the WGB1 snapshot persists), there is no invite-token flow (the slug is the invite), every authenticated user can list all workgroups, and there is no cross-host fan-out or per-group access control beyond the kernel's roles.</li>
+<li>The VNC bridge authenticates correctly, but the in-OS pane stays blank because <code>vnc2.wasm</code> does not publish framebuffer dimensions from the synthetic type-1 ServerInit; a plain-RFB renderer or a wasm build with a working handshake path is required.</li>
+<li>The qdozer numbers are one 4-node/8-core/8 GB box, not a scale curve; the 350k-template library costs ~1 GB and ~40 s per restart.</li>
+<li>The App Sandbox is browser iframe isolation plus host policy, not a kernel; apps are in-file manifests with no signing, store or update path.</li>
+<li><code>.qmp</code> is a signed statement of the ledger and served assets at signing time, not a trusted timestamp authority or hardware attestation; the 3D/field presentation has no performance claim on software GL.</li>
+</ul>
+<p>These absences are the investment case's central caveat, and they are the reason the roadmap is milestones with acceptance criteria rather than a feature list.</p>
+<hr>
+<h2>7. Comparable systems</h2>
+<p>The comparison is order-of-magnitude and about footprint and deployment, not feature parity.</p>
+<table>
+<thead>
+<tr>
+<th>System</th>
+<th>What it is</th>
+<th>Minimum RAM</th>
+<th>Deployment</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>ChromeOS Flex</td>
+<td>Full Linux-based OS</td>
+<td>4 GB</td>
+<td>Certified device or UEFI/USB install</td>
+</tr>
+<tr>
+<td>Ubuntu Desktop VM</td>
+<td>Full desktop in a VM</td>
+<td>4 GB usable (8 GB recommended)</td>
+<td>Hypervisor + 25 GB disk</td>
+</tr>
+<tr>
+<td>Android Emulator</td>
+<td>Full Android guest</td>
+<td>4 GB for the AVD; 16 GB host</td>
+<td>Development tool</td>
+</tr>
+<tr>
+<td>AWS t3.micro</td>
+<td>Linux cloud VM</td>
+<td>1 GiB, 2 vCPU</td>
+<td>Network service, ~$0.0104/h</td>
+</tr>
+<tr>
+<td>v86</td>
+<td>x86 PC emulator in JS/WASM</td>
+<td>64 MiB guest default</td>
+<td>Disk image in a browser</td>
+</tr>
+<tr>
+<td>JSLinux</td>
+<td>Linux/Windows 2000 in a tab</td>
+<td>Host + guest wasm memory</td>
+<td>Browser, image load</td>
+</tr>
+<tr>
+<td>FreeRTOS</td>
+<td>Microcontroller RTOS</td>
+<td>10 KiB heap is a documented config</td>
+<td>MCU, no browser UI</td>
+</tr>
+<tr>
+<td><strong>QMinSky OS</strong></td>
+<td>Browser desktop + WASM kernels</td>
+<td><strong>9,092 B emulated OS layer</strong>; 16 MiB simulated machine</td>
+<td>Any modern browser; host services for fetch/scan/SSH/VNC</td>
+</tr>
+</tbody>
+</table>
+<p>The OS layer sits in the same class as a 10 KiB RTOS heap while adding a window manager, filesystem and 28 apps. The whole simulated machine is one quarter of a 64 MiB v86 guest and one sixty-fourth of a 1 GiB cloud VM. The delivery page is a 2.09 MB raw / 539 KB gzip static payload (72 files), not a multi-gigabyte image. That is the contrast that matters: QMinSky does not ask for a Chromebook-class device or a cloud VM to run the desktop and the workbench.</p>
+<p><strong>A different product shape.</strong> It is a workbench and a secure-data platform, not a general-purpose consumer OS. The comparison is about footprint and deployment, not feature parity.</p>
+<hr>
+<h2>8. Market and business model</h2>
+<p>Published estimates are context, not a forecast. They were checked on 10 December 2026 and vary by definition and scope.</p>
+<table>
+<thead>
+<tr>
+<th>Market</th>
+<th style="text-align: right;">2026 estimate</th>
+<th style="text-align: right;">Forecast</th>
+<th style="text-align: right;">CAGR</th>
+<th>Source</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Edge computing</td>
+<td style="text-align: right;">$111.34B–$257.76B</td>
+<td style="text-align: right;">$317.39B–$479.97B by 2031</td>
+<td style="text-align: right;">13.24–23.3%</td>
+<td>Research and Markets / GlobeNewswire</td>
+</tr>
+<tr>
+<td>Quantum machine learning</td>
+<td style="text-align: right;">$1.99B</td>
+<td style="text-align: right;">$5.58B by 2030</td>
+<td style="text-align: right;">29.4%</td>
+<td>The Business Research Company</td>
+</tr>
+<tr>
+<td>QML software</td>
+<td style="text-align: right;">$0.62B</td>
+<td style="text-align: right;">$2.49B by 2031</td>
+<td style="text-align: right;">32.06%</td>
+<td>Mordor Intelligence</td>
+</tr>
+<tr>
+<td>IDE-as-a-service</td>
+<td style="text-align: right;">$4.2B</td>
+<td style="text-align: right;">$7.2B by 2030</td>
+<td style="text-align: right;">14.4%</td>
+<td>Research and Markets</td>
+</tr>
+<tr>
+<td>Cloud development environments</td>
+<td style="text-align: right;">~$6.65B</td>
+<td style="text-align: right;">~$25B by 2035</td>
+<td style="text-align: right;">~14.2%</td>
+<td>Industry estimate</td>
+</tr>
+<tr>
+<td>Desktop-as-a-Service / cloud browser OS</td>
+<td style="text-align: right;">$6.2B (+ $7.4B adjacent)</td>
+<td style="text-align: right;">$24B+ by 2032</td>
+<td style="text-align: right;">14.5–18.2%</td>
+<td>Industry estimate</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Bottom-up worksheet.</strong> Reachable accounts × devices per account × annual price. For example, 1,000 × 100 × $1,000 = $100M serviceable; 1% share = $1M ARR. This is a worksheet: replace the units with design-partner data before using it in a plan.</p>
+<p><strong>Three revenue paths (proposed).</strong></p>
+<ol>
+<li><strong>SaaS lab/workbench subscriptions</strong> for researchers, students and hardware teams — hosted identity, persistence and collaboration.</li>
+<li><strong>Enterprise/security licences</strong> for self-healing storage, key management and audit — the vault wedge, sold on recovery evidence and rotation policy.</li>
+<li><strong>Embedded/runtime and adapter licensing</strong> — the SVL/WASM kernels and a documented QPU/cloud backend interface.</li>
+</ol>
+<p><strong>Go-to-market.</strong> Three design partners across the three wedges; paid or firm pilots with a defined success metric; case studies; conversion to subscription or enterprise contract. The first commercial metric is pilot-to-paid conversion and a customer-visible outcome (recovery time, audit findings closed, experiment throughput), not a feature count.</p>
+<p><strong>What must be validated.</strong> Price, willingness to pay, retention and the buyer's actual failure budget. This report does not claim a win, a price or a market share.</p>
+<hr>
+<h2>9. Roadmap and milestones</h2>
+<p>Workstreams and acceptance criteria, not a dated Gantt chart.</p>
+<p><strong>M1 — Clean, verifiable release (0–4 months).</strong></p>
+<ul>
+<li>Tag the shipped tree; separate demo surfaces from release surfaces; keep the app registry as the single source of truth.</li>
+<li>Run <code>make check</code> in CI on every change; keep the kernel hash check and the e2e gate blocking.</li>
+<li>Independent review of the vault/crypto path, the host proxy/bridges and the relay's room model.</li>
+<li>Package as a PWA with a documented host-service deployment (what <code>/proxy</code>, <code>/scan</code>, <code>/login</code>, <code>/api/wg/*</code>, <code>/qdz/*</code>, SSH and VNC expose, to whom).</li>
+<li>Done means: clean tree, reproducible kernel hashes, green gate, audit findings triaged, a release a third party can run.</li>
+</ul>
+<p><strong>M2 — Productisation and scale (4–9 months).</strong></p>
+<ul>
+<li>Server-side persistence and multi-tenant identity: accounts beyond a local JSON file, SSO/OIDC, per-tenant usage and backup/restore.</li>
+<li>Vault scale curve: encode/repair/reconstruct/read versus file size, shard count and node count; publish the numbers including the bad ones.</li>
+<li>Key management: external custody, rotation policy, audit export, tenant binding. Relay: retention/compaction, per-room access control, and multi-host fan-out.</li>
+<li>Hardware/QPU adapter: a documented interface that runs the same circuit description on a simulator or a real backend, with agreement tests.</li>
+<li>Done means: measured recovery at a stated file size, restart survival, working adapter in a lab, and a pilot-grade deployment document.</li>
+</ul>
+<p><strong>M3 — Commercial pilots (6–12 months).</strong></p>
+<ul>
+<li>Three design partners: secure/edge storage, quantum-ML research/workbench, secure remote access.</li>
+<li>Paid or firm pilot commitments with a written integration and support plan.</li>
+<li>Done means: at least one repeat use case, one measurable customer-visible outcome, and a path to a price.</li>
+</ul>
+<hr>
+<h2>10. Investment case and diligence</h2>
+<p><strong>What is genuinely notable.</strong></p>
+<ul>
+<li>A working browser desktop with 28 apps, a real process table, a shared VFS and a real identity/quota layer, including scrypt password login — not a mockup.</li>
+<li>An interlocking verification stack: coverage assertions, decode-free repair certificates, key rotation with a negative test, a hash-chained audit ledger, snapshot manifests, host-signed <code>.qmp</code> session proofs, a capability-brokered sandbox with receipted denials, and byte-identical kernel rebuilds.</li>
+<li>A coherent failure-path story across five apps (Vault, Vault Cluster, Chaos Mode, Snapshot Lab, Self-Healing Console), which is rare in a demo and directly relevant to buyers.</li>
+<li>Real multi-session collaboration on a small relay with server-stamped identity, plus a QKD handshake that never transmits the key and a workgroup service with enforced roles, approvals and revocation.</li>
+<li>A host-side qdozer fork pool for retrosynthesis with independent second-node verification, and a live 3D state field/3D desktop that presentation layers on top of the same scheduler and audit signals.</li>
+<li>A team that measures its own weak claims and fixes real bugs: the Adam optimizer-state bug, the scheduler truncation risk, the h86v2 boundary, the QKD announce storm.</li>
+</ul>
+<p><strong>Business thesis.</strong> The near-term product is the vault family: a browser-deployed, self-healing encrypted store with key rotation, decode-free repair and four-node reconstruction. The buyer is a team or operator who needs data and keys to survive node loss, bit rot or rotation without running a full decoder every time. The workbench is the research/education showcase; the OS shell is the distribution layer.</p>
+<p><strong>Why now.</strong> Browser/WASM delivery is mature; quantum-ML experimentation is active; edge/field and backup scenarios need self-healing storage; remote access is permanent. QMinSky can bundle these into one environment with one verification stack instead of asking a team to assemble four tools.</p>
+<p><strong>Use of funds (proposed $1.5M seed).</strong></p>
+<table>
+<thead>
+<tr>
+<th>Category</th>
+<th style="text-align: right;">Share</th>
+<th style="text-align: right;">Amount</th>
+<th>What it buys</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Engineering/product</td>
+<td style="text-align: right;">45%</td>
+<td style="text-align: right;">$675k</td>
+<td>Tagged release, CI, vault scale curve, server persistence/identity, relay durability, production scheduler benchmark</td>
+</tr>
+<tr>
+<td>Security/crypto audit + independent review</td>
+<td style="text-align: right;">25%</td>
+<td style="text-align: right;">$375k</td>
+<td>External review of vault/crypto, host bridges, relay rooms; remediation and audit summary</td>
+</tr>
+<tr>
+<td>Design partners/pilots</td>
+<td style="text-align: right;">20%</td>
+<td style="text-align: right;">$300k</td>
+<td>Three design partners, paid pilots, integration/support, customer-visible outcomes</td>
+</tr>
+<tr>
+<td>Distribution/operations</td>
+<td style="text-align: right;">10%</td>
+<td style="text-align: right;">$150k</td>
+<td>PWA packaging, documentation, developer experience, pilot operations</td>
+</tr>
+<tr>
+<td><strong>Total</strong></td>
+<td style="text-align: right;"><strong>100%</strong></td>
+<td style="text-align: right;"><strong>$1.5M</strong></td>
+<td><strong>Clean release + scale curve + audit + three design partners + one paid pilot</strong></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Team and operating model.</strong> Founders Robert Garrison and Chad Coulter built the OS, the WASM kernels, the vault, the relay and the measurement harnesses. The immediate hiring plan is a security/crypto lead, a storage/integration engineer, and a pilot/developer-experience lead. Key-person risk is managed by documenting the build, keeping the gate in CI, and pairing on the vault and relay paths. Cap table, IP assignments and org chart are in the data room.</p>
+<p><strong>Diligence responses.</strong></p>
+<table>
+<thead>
+<tr>
+<th>Question</th>
+<th>Answer / current status</th>
+<th>Milestone</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Which customer use case is paid?</td>
+<td>None yet; design-partner stage. Vault Cluster is the first wedge.</td>
+<td>M3: one paid pilot with a measurable outcome</td>
+</tr>
+<tr>
+<td>What is the moat beyond a demo?</td>
+<td>The verification stack: coverage assertions, decode-free repair certificates, rotation negative tests, audit chain, reproducible kernels, and now identity/quotas/relay.</td>
+<td>M1/M2: audit summary, production benchmark</td>
+</tr>
+<tr>
+<td>Is the quantum part real?</td>
+<td>Classical statevector simulation with exact gradients and honest limits; no hardware claim.</td>
+<td>M2: QPU/cloud adapter with agreement tests</td>
+</tr>
+<tr>
+<td>Who manages keys?</td>
+<td>Browser-local BB84/HKDF and rotation in the demos; external custody and policy are M2.</td>
+<td>M2: key management/audit</td>
+</tr>
+<tr>
+<td>Can two sessions collaborate?</td>
+<td>Yes, over the host relay with cookie auth and server-stamped identity; rooms persist per host and rehydrate after restart, with a bounded replay window.</td>
+<td>M2: retention policy and multi-host fan-out</td>
+</tr>
+<tr>
+<td>Do quotas survive restart?</td>
+<td>Yes: usage is an append-only JSONL rebuilt at startup; tokens can be disabled or rotated.</td>
+<td>M1: operator docs, alerting</td>
+</tr>
+<tr>
+<td>What does CI cover?</td>
+<td>Verify presets, core JS (QNN, seed, hybrid, text), five host suites (18/22/9/23/86 checks), a separate 18-check login suite, 27 e2e scenarios (28 with QNN), and the kernel hash rebuild.</td>
+<td>M1: blocking gate on tagged release</td>
+</tr>
+<tr>
+<td>Can a third party rebuild artifacts?</td>
+<td><code>build_kernels.py --check</code> passes; a tagged release and signed build are M1.</td>
+<td>M1: clean tagged release</td>
+</tr>
+<tr>
+<td>Can teams run workgroups?</td>
+<td>Yes: <code>make serve</code> starts the workgroup server on :8765; the app embeds <code>/wg.html</code>, roles are enforced in <code>wg_core.wasm</code>, and 86 host checks pass. Sessions are in-memory; the WGB1 snapshot persists.</td>
+<td>M2: durable sessions and multi-host fan-out</td>
+</tr>
+<tr>
+<td>Are session proofs independently verifiable?</td>
+<td>Yes: the standalone verifier imports no QMinSky code and passes 9 tamper-class checks; the witness key stays off-page.</td>
+<td>M1: publish the verifier and witness-key ceremony</td>
+</tr>
+<tr>
+<td>Does the in-OS VNC pane work?</td>
+<td>The bridge authenticates and relays frames (verified against a fake type-2 server), but <code>vnc2.wasm</code> reports a 0×0 framebuffer, so the pane is blank; a plain-RFB renderer is the fix.</td>
+<td>M2: VNC display path</td>
+</tr>
+</tbody>
+</table>
+<p>The data room should hold: a clean release, the test report, an audit summary, a pilot log, a reproducible build, and the vault scale measurements.</p>
+<hr>
+<h2>11. What we will measure next</h2>
+<table>
+<thead>
+<tr>
+<th>Workstream</th>
+<th>Question</th>
+<th>Metric</th>
+<th>Why it matters</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Vault scale</td>
+<td>How do repair/reconstruction behave at larger files and more nodes?</td>
+<td>Encode/repair/reconstruct/read ms vs file size and shard count</td>
+<td>The wedge needs a scale curve, not a 929 B demo</td>
+</tr>
+<tr>
+<td>Durability</td>
+<td>Do VFS, IndexedDB shards and relay rooms survive restart and backup/restore?</td>
+<td>Success rate, hash after restart, room recovery</td>
+<td>Multi-user and enterprise use need durable storage</td>
+</tr>
+<tr>
+<td>Identity at scale</td>
+<td>Do quotas, rotation and audit hold with many accounts and tenants?</td>
+<td>Enforcement accuracy, usage lag, admin time</td>
+<td>The identity layer is the pilot's control plane</td>
+</tr>
+<tr>
+<td>Relay</td>
+<td>What are the limits of SSE rooms under load and reconnects?</td>
+<td>Events/s, reconnect convergence, memory per room</td>
+<td>Collaboration is a headline feature; it needs numbers</td>
+</tr>
+<tr>
+<td>Security audit</td>
+<td>What do independent reviewers find?</td>
+<td>Findings, severity, time to triage</td>
+<td>Crypto and host services need external validation</td>
+</tr>
+<tr>
+<td>Scheduler production</td>
+<td>How does the dual-bank scheduler behave on real workloads?</td>
+<td>Ticks/s, latency, coverage, priority inversion</td>
+<td>The control plane is the differentiator</td>
+</tr>
+<tr>
+<td>QPU adapter</td>
+<td>Can the same circuit description run on a real backend?</td>
+<td>Agreement with simulation, latency, cost</td>
+<td>The workbench needs a path to hardware</td>
+</tr>
+<tr>
+<td>Workgroups</td>
+<td>Do roles, approvals and revocation hold under load, restarts and many groups?</td>
+<td>Checks/s, approval latency, snapshot size, restart convergence</td>
+<td>Collaboration is a second wedge; it needs operational numbers</td>
+</tr>
+<tr>
+<td>Login and brute force</td>
+<td>How do scrypt login, throttling and token-only accounts behave under attack?</td>
+<td>Latency per attempt, 429 timing, success rate under load</td>
+<td>Credentialed access is now a primary entry point</td>
+</tr>
+<tr>
+<td>Session proofs</td>
+<td>Does the verifier hold across hosts, witnesses and asset sets?</td>
+<td>Tamper-class pass rate, verification time, key rotation</td>
+<td>Proofs are only useful if third parties can check them</td>
+</tr>
+<tr>
+<td>Presentation cost</td>
+<td>What do 3D desktop and the qsim field cost on software GL?</td>
+<td>FPS, frame time, fallback trigger</td>
+<td>The desktop must stay smooth on commodity hardware</td>
+</tr>
+<tr>
+<td>Retro scale</td>
+<td>How does the qdozer pool scale with nodes, templates and molecule count?</td>
+<td>Solve/batch/bench throughput vs nodes and budget</td>
+<td>The chemistry wedge needs a scale curve, not one box</td>
+</tr>
+<tr>
+<td>QNN/LLM scale</td>
+<td>Do the training ideas hold with more qubits/params/data?</td>
+<td>Accuracy, stability, time</td>
+<td>The labs are showcases; credibility needs a scale curve</td>
+</tr>
+</tbody>
+</table>
+<p><strong>What success looks like.</strong> A buyer opens the page, runs the vault demo, sees the hash match after faults, sees the old key fail, reads the scheduler coverage, opens two sessions and watches them converge — then asks for the scale numbers and the audit. The company should have those answers ready.</p>
+<hr>
+<h2>Appendix A — Reproduce the demo</h2>
+<pre><code class="language-bash">cd /home/sudosudo/svl/product/qmesh_studio
+make serve                 # static site + host services on http://127.0.0.1:8000
+# open http://127.0.0.1:8000/qminsky_os.html
+</code></pre>
+<p>The page must be served over HTTP because it fetches WASM and JSON. A static server is enough for the shell, files, QNN, QMinSky and the labs; <code>fetch</code>, SSH, VNC, Nmap and the relay need the host server.</p>
+<p>Twenty-minute path:</p>
+<ol>
+<li>Wait for <code>QMinSky OS booted in … ms</code> and <code>running</code>; open <strong>Tasks</strong> and read the process table.</li>
+<li><strong>QMinSky</strong> → read dispatches, selected, coverage, passes and the register trace.</li>
+<li><strong>Vault</strong> → <strong>full demo</strong>: write, corrupt/repair, kill nodes/reconstruct, rotate/old-key-fail. Or <strong>Vault Cluster</strong> → write, kill two nodes, read, rotate.</li>
+<li><strong>Grover Race</strong> → <strong>Run</strong> (N=1024) and read 25 iterations, p≈0.9995, measured index.</li>
+<li><strong>Snapshot Lab</strong> → <strong>Create</strong>, then <strong>Verify</strong> (five checks), then <strong>Restore isolated</strong>.</li>
+<li><strong>Self-Healing Console</strong> → <strong>Run auto incident</strong>; read detect → restore → re-hash → receipt.</li>
+<li><strong>QKD Link</strong> or <strong>Collaborative Editor</strong> in two windows/browsers; watch the relay carry state.</li>
+<li><strong>Mission Runner</strong> → <strong>Run mission</strong> → <strong>Write report</strong> → <code>/tmp/mission_report.json</code>.</li>
+<li><strong>Retro Cluster</strong> → with <code>make qdozer</code> running (4 nodes on :8791, proxy forwards <code>/qdz/*</code> on :8000), paste a SMILES or pick a molecule, keep <strong>verify</strong> on, press <strong>Solve</strong>; then <strong>Bench</strong> (4 jobs) and read the serial/parallel times and the <code>qdozer.*</code> receipts.</li>
+<li><strong>Workgroups</strong> → with <code>make serve</code> (proxy :8000 + workgroup server :8765), sign in with a QMS account that has a password, create a group, have a second account join, approve it, and check the roster/roles; revoke and rejoin to see the pending flow.</li>
+<li><strong>Nebula</strong> and <strong>Interference</strong> → watch the field follow qsim ticks; in Interference, click the canvas to collapse, use <strong>Rephase</strong>, record the path, then <strong>Quantum eraser</strong> and flip <strong>Outcome</strong> to −1; read the coherence/path-vector panel.</li>
+<li>Desktop presentation → topbar <strong>Aurora/Field</strong> (or <code>field on / off / status</code>) and the <strong>3D</strong> button (or <code>3d on / off / toggle / status</code>); drag a window to a screen quarter and press Ctrl+Arrow to snap/maximise/restore.</li>
+<li><strong>attest</strong> → download the <code>.qmp</code>, then verify it with <code>python3 tools/verify_session.py &lt;file&gt;.qmp --site http://127.0.0.1:8000 --anchor-log ~/.qms/attest.jsonl</code>; expect <code>result: PROVEN</code>.</li>
+</ol>
+<p>Kernel rebuild check:</p>
+<pre><code class="language-bash">cd /home/sudosudo/svl/product/qmesh_studio
+python3 build_kernels.py --check
+</code></pre>
+<p>Expected: OK for both kernels with the shipped SHA-256 prefixes.</p>
+<hr>
+<h2>Appendix B — Snapshot manifest</h2>
+<p>Snapshot: 14 December 2026, HEAD <code>8d3fc79</code> plus a large uncommitted working tree (Apps launcher/field/3D, Interference and Retro integration, workgroup kernel rebuild, e2e additions). Service-worker cache <code>qminsky-os-v406</code>; HTML script tags include <code>qminsky_os.js?v=336</code>, <code>qminsky_os.css?v=40</code>, <code>qm_many.js?v=39</code>, <code>tinybrowser/client.js?v=17</code>, <code>retro_app.css?v=4</code>, <code>interference_app.css?v=2</code>, and the worker precache list matches every HTML reference exactly.</p>
+<table>
+<thead>
+<tr>
+<th>File</th>
+<th style="text-align: right;">Size</th>
+<th>SHA-256 (first 16)</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>qminsky_os.js</code></td>
+<td style="text-align: right;">635,390 B</td>
+<td><code>800202532c914b43</code></td>
+</tr>
+<tr>
+<td><code>qminsky_os.css</code></td>
+<td style="text-align: right;">91,430 B</td>
+<td><code>2d6f2a5e1fc11e42</code></td>
+</tr>
+<tr>
+<td><code>qminsky_os.html</code></td>
+<td style="text-align: right;">14,443 B</td>
+<td><code>204b6f683eb057ce</code></td>
+</tr>
+<tr>
+<td><code>retro_app.js</code> / <code>.css</code></td>
+<td style="text-align: right;">102,038 / 36,546 B</td>
+<td><code>cfe9b08825569fe3</code> / <code>5878cea7e2531ada</code></td>
+</tr>
+<tr>
+<td><code>nebula_app.js</code></td>
+<td style="text-align: right;">16,315 B</td>
+<td><code>d22bc1059771fc81</code></td>
+</tr>
+<tr>
+<td><code>field_core.js</code></td>
+<td style="text-align: right;">14,268 B</td>
+<td><code>cbbc9ad1c124cfd0</code></td>
+</tr>
+<tr>
+<td><code>desktop3d.js</code></td>
+<td style="text-align: right;">6,949 B</td>
+<td><code>c57f9e55e9872176</code></td>
+</tr>
+<tr>
+<td><code>interference_app.js</code> / <code>.css</code></td>
+<td style="text-align: right;">40,929 / 6,125 B</td>
+<td><code>8df544ac6af52909</code> / <code>33cbfbe50605743a</code></td>
+</tr>
+<tr>
+<td><code>wg_core.wasm</code></td>
+<td style="text-align: right;">35,483 B</td>
+<td><code>9038eb5d9c64752a</code></td>
+</tr>
+<tr>
+<td><code>vault_app.js</code></td>
+<td style="text-align: right;">48,753 B</td>
+<td><code>b82f0ef5609ca716</code></td>
+</tr>
+<tr>
+<td><code>vault_cluster_app.js</code></td>
+<td style="text-align: right;">33,487 B</td>
+<td>—</td>
+</tr>
+<tr>
+<td><code>qms_store.js</code></td>
+<td style="text-align: right;">9,147 B</td>
+<td><code>5654646fc051c513</code></td>
+</tr>
+<tr>
+<td><code>qms_bus.js</code></td>
+<td style="text-align: right;">5,070 B</td>
+<td><code>fcea09f117ed111f</code></td>
+</tr>
+<tr>
+<td><code>qms_auth.js</code></td>
+<td style="text-align: right;">4,440 B</td>
+<td><code>9f2ff959e4dd9a03</code></td>
+</tr>
+<tr>
+<td><code>qminsky_qsim_batch.wasm</code></td>
+<td style="text-align: right;">2,027 B</td>
+<td><code>93af7eccd2d7c8ca</code></td>
+</tr>
+<tr>
+<td><code>qminsky_grover256.wasm</code></td>
+<td style="text-align: right;">2,201 B</td>
+<td><code>eb92dd1b1b8fd012</code></td>
+</tr>
+</tbody>
+</table>
+<p>Repository state: HEAD <code>8d3fc79 feat(qminsky): drive the desktop field from the live qsim state</code>, with a large uncommitted working tree (launcher/field/3D, Interference and Retro integration, workgroup kernel rebuild, e2e additions). The manifest is the authority for what was measured; measurements apply to this snapshot, not to later edits.</p>
+<hr>
+<h2>Appendix C — File inventory (core)</h2>
+<ul>
+<li><code>qminsky_os.html</code> / <code>.js</code> / <code>.css</code> — shell, registry, window manager, Terminal, QMinSky, QNN, Seed, Tasks, VFS, identity chip.</li>
+<li><code>vault_app.js</code> — h86v2 vault UI, shards, repair, rotation.</li>
+<li><code>vault_cluster_app.js</code>, <code>qms_store.js</code> — four-node IndexedDB vault and its transactional store.</li>
+<li><code>chaos_app.js</code>, <code>snapshot_app.js</code>, <code>selfheal_app.js</code>, <code>scheduler_lab_app.js</code>, <code>grover_lab_app.js</code> — failure-path and teaching labs.</li>
+<li><code>retro_app.js</code> / <code>.css</code>, <code>nebula_app.js</code>, <code>field_core.js</code>, <code>desktop3d.js</code>, <code>interference_app.js</code> / <code>.css</code> — Retro control plane, live 3D state field, spatial desktop, and the interference hologram.</li>
+<li><code>qkd_chat_app.js</code>, <code>qkdlink_app.js</code>, <code>qms_bus.js</code> — QKD demos and the room bus.</li>
+<li><code>collab_app.js</code> — collaborative editor (BroadcastChannel + relay).</li>
+<li><code>wg_core.svl</code> / <code>site/wg_core.wasm</code>, <code>wg_db.py</code>, <code>wg_server.py</code>, <code>site/wg.html</code> / <code>wg_app.js</code> / <code>wg.css</code>, <code>docs/workgroups.md</code> — workgroup records, roles, approvals, WGB1 snapshot, HTTP host and UI.</li>
+<li><code>qms_password.py</code>, <code>qms_vnc_auth.py</code> — scrypt login gate and VNC type-2 auth bridge.</li>
+<li><code>cluster/qdozer_cluster.py</code>, <code>cluster/README.md</code> — host qdozer fork pool and its measured notes.</li>
+<li><code>site/attest_core.js</code>, <code>tools/verify_session.py</code> — in-page proof builder and the standalone verifier.</li>
+<li><code>site/sandbox_app.js</code> — App Sandbox iframe jail and capability broker.</li>
+<li><code>cluster_app.js</code>, <code>raft_app.js</code> — distributed-systems labs.</li>
+<li><code>audit_core.js</code>, <code>audit_app.js</code> — hash chain, verifier, drills, pin.</li>
+<li><code>circuit_core.js</code>, <code>circuit_app.js</code>, <code>mission_app.js</code> — statevector circuits, studio, integrated mission.</li>
+<li><code>qnn_core.js</code>, <code>qnn_text.js</code>, <code>llm_core.js</code> — QNN and character-level training.</li>
+<li><code>qm_many.js</code>, <code>qm_gates.js</code>, <code>qm_learn.js</code>, <code>qm_bench.js</code>, <code>qminsky_gates.wasm</code> — Control Plane register, samplers, encoders/decoders, policy learning, bench and gate/teleport kernels.</li>
+<li><code>agent_brain.js</code> (agent: deterministic file-goal planner plus a 31k-parameter GPT), <code>svl_browser.js</code>, <code>svl_fetch.js</code>, <code>qms_auth.js</code>, <code>git_core.js</code>.</li>
+<li><code>qminsky_qsim_batch.wasm</code>, <code>qminsky_grover256.wasm</code>, <code>h86v2.wasm</code>, <code>browser.wasm</code>, <code>vnc2.wasm</code>, <code>qminsky_seed.wasm</code>.</li>
+<li><code>proxy_server.py</code> — static host, <code>/login</code>, <code>/logout</code>, <code>/whoami</code>, <code>/proxy</code>, <code>/img</code>, <code>/scan</code>, <code>/api/hop</code>, <code>/anchors</code>, <code>/collab/*</code>, <code>/api/wg/*</code>, <code>/qdz/*</code>, the VNC bridge, quotas, usage log.</li>
+<li><code>tools/qms_accounts.py</code> — account CLI (<code>init</code>, <code>add</code>, <code>list</code>, <code>disable</code>, <code>enable</code>, <code>rotate</code>, <code>set-password</code>).</li>
+<li><code>tests/host/*.py</code>, <code>tests/e2e/run.mjs</code>, <code>Makefile</code>, <code>.github/workflows/qmesh-check.yml</code> — the gate.</li>
+</ul>
+<hr>
+<h2>Appendix D — Glossary</h2>
+<ul>
+<li><strong>qsim:</strong> classical statevector simulation of quantum circuits; not hardware.</li>
+<li><strong>Grover:</strong> amplitude amplification, simulated classically; the 256-entry kernel and the Grover Race lab are computational demonstrations, not cryptanalysis claims.</li>
+<li><strong>QNN:</strong> variational quantum circuit simulated classically; parameter-shift gradients are exact for the simulated circuit.</li>
+<li><strong>BB84:</strong> a quantum key distribution protocol; here a software model producing keys and QBER statistics, not a real quantum channel.</li>
+<li><strong>h86v2:</strong> an erasure-coded storage block with systematic Reed–Solomon codes, fingerprints and an HMAC-style anchor; unkeyed mode detects but does not authenticate.</li>
+<li><strong>RS(186,182):</strong> Reed–Solomon over GF(256), 182 data symbols and 186 total per half (t = 2 per half in the base scheme).</li>
+<li><strong>Decode-free certificate:</strong> a short repair certificate a verifier can check without running the full decoder.</li>
+<li><strong>RS 2+2:</strong> four shards, any two sufficient; used by Vault Cluster for both ciphertext and key.</li>
+<li><strong>IndexedDB:</strong> transactional browser database; durable across reloads in one profile, not synced.</li>
+<li><strong>localStorage:</strong> per-profile persistence; synchronous, ~5 MB, no atomicity across keys.</li>
+<li><strong>Relay / room:</strong> host-side SSE fan-out with a bounded replay log; persisted per host as a JSONL file, single-host and best-effort.</li>
+<li><strong>Coverage:</strong> the scheduler's assertion that every runnable PID was dispatched at least once in a pass.</li>
+<li><strong>baseMem:</strong> per-app emulated memory assignment (shell 900 B; Browser/QMinSky 4,096 B; Files 1,536 B; Retro Cluster 4,096 B; Nebula 3,072 B; Workgroups/Interference 2,048 B).</li>
+<li><strong>WGB1:</strong> the workgroup kernel's atomic snapshot format, written by <code>wg_db.py</code> and verified across a server restart.</li>
+<li><strong>.qmp:</strong> the signed session-proof bundle (ledger receipts + asset hashes + Ed25519 witness signature).</li>
+<li><strong>scrypt:</strong> the password KDF used by <code>/login</code> (n=16384, r=8, p=1, 16-byte salt, 32-byte key).</li>
+<li><strong>Workgroups:</strong> an SSO-style group service with owner/admin/member roles, join approvals, revocation and re-join, backed by <code>wg_core.wasm</code>.</li>
+<li><strong>Field / 3D desktop:</strong> presentation modes — a WebGL2 qsim-fed wallpaper and a CSS-3D window plane — with no change to geometry or hit-testing.</li>
+<li><strong>Evidence labels:</strong> <em>live</em> (run for this report), <em>recorded</em> (earlier run, reproducible via the gate), <em>simulated</em> (model, not hardware).</li>
+</ul>
+<hr>
+<h2>Appendix E — Measurement method</h2>
+<ul>
+<li><strong>Boot / app surface:</strong> headless Chromium at 780×437; boot to <code>running</code>; count desktop icons, Start-menu entries and processes; launch apps and check mounted content. Boot time includes page/WASM load and is cache/device sensitive.</li>
+<li><strong>Process memory:</strong> <code>baseMem</code> from the app registry plus the kernel's process table; the status bar rounds to two decimals of MB. The two memory layers (emulated OS vs host page) are reported separately.</li>
+<li><strong>Kernel throughput:</strong> SVL/WASM warm-up, then best or median of repeated calls; compile time excluded; full marginals <code>nmeas=bp</code>; the old per-gate driver is the baseline.</li>
+<li><strong>Scheduler:</strong> in-page multi-pass tick on the live page, warm run, wall clock around the whole tick, coverage assertion at every size.</li>
+<li><strong>Vault:</strong> live UI demo; timings include browser/JS/filesystem work and vary with cache and leftover files; the functional evidence is the hash match and the negative rotation result.</li>
+<li><strong>Labs:</strong> Grover Race, Snapshot Lab, Self-Healing Console, Scheduler Lab and Vault Cluster were exercised through the UI in this snapshot; the numbers quoted are the values the apps rendered.</li>
+<li><strong>Gate:</strong> <code>make check</code> with the five host suites and 27 e2e scenarios (28 with QNN), plus the separate 18-check login suite; scenario counts are not independent proofs.</li>
+<li><strong>Workgroups/login:</strong> real <code>wg_server.py</code> and proxy on ephemeral ports, real accounts CLI, HTTP calls with cookies/tokens/Origins, restart between phases; the workgroup suite runs 86 checks, the login suite 18.</li>
+<li><strong>Payload:</strong> the 72-file boot payload is the union of every HTML-referenced local file, shipped <code>.wasm</code> and icons, gzip-compressed as one stream; it excludes the Tanakh corpus and test fixtures.</li>
+<li><strong>Limits:</strong> software simulation and development-machine timings; the vault demos are functional prototypes; the market figures are published estimates, not forecasts.</li>
+</ul>
+<hr>
+<h2>Appendix F — Sources and market data</h2>
+<p>Market and system data checked 10 December 2026. Market estimates vary by definition and scope; they are context, not a forecast. Comparable-system minimums are published configurations, order-of-magnitude.</p>
+<table>
+<thead>
+<tr>
+<th>Claim</th>
+<th>Source</th>
+<th>Reference</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Edge computing $111.34B (2026) → $317.39B (2031), 23.3% CAGR</td>
+<td>Research and Markets via GlobeNewswire, 15 Sep 2026</td>
+<td>globenewswire.com/news-release/2026/09/15/3361722</td>
+</tr>
+<tr>
+<td>Edge computing $257.76B (2026) → $479.97B (2031), 13.24% CAGR</td>
+<td>GlobeNewswire, 4 Nov 2026</td>
+<td>globenewswire.com/news-release/2026/11/04/3395442</td>
+</tr>
+<tr>
+<td>Quantum machine learning $1.49B (2025) → $1.99B (2026) → $5.58B (2030), 29.4%</td>
+<td>The Business Research Company, Sep 2026</td>
+<td>thebusinessresearchcompany.com/report/quantum-machine-learning-global-market-report</td>
+</tr>
+<tr>
+<td>QML software $0.62B (2026) → $2.49B (2031), 32.06%</td>
+<td>Mordor Intelligence</td>
+<td>mordorintelligence.com/industry-reports/quantum-machine-learning-qml-software-market</td>
+</tr>
+<tr>
+<td>IDE-as-a-service $3.66B (2025) → $4.2B (2026) → $7.2B (2030), 14.4%</td>
+<td>Research and Markets</td>
+<td>researchandmarkets.com/reports/6226095</td>
+</tr>
+<tr>
+<td>Cloud development environments ~$6.65B (2026) → ~$25B (2035), ~14.2%</td>
+<td>Industry estimate / curated directory</td>
+<td>github.com/ishandutta2007/Awesome-Cloud-Development-Environment</td>
+</tr>
+<tr>
+<td>Desktop-as-a-Service / cloud browser OS $6.2B (2026), adjacent $7.4B, $24B+ by 2032</td>
+<td>Industry estimate / curated directory</td>
+<td>github.com/ishandutta2007/Awesome-Cloud-Browser-OS</td>
+</tr>
+<tr>
+<td>ChromeOS Flex 4 GB RAM / 16 GB storage</td>
+<td>Google ChromeOS Flex documentation</td>
+<td>google.com/chromeos/what-is-chromeos-flex</td>
+</tr>
+<tr>
+<td>Ubuntu Desktop 4 GB usable, 8 GB recommended, 25 GB disk</td>
+<td>Canonical Ubuntu tutorial</td>
+<td>ubuntu.com/tutorials/install-ubuntu-desktop</td>
+</tr>
+<tr>
+<td>Android emulator 4 GB AVD RAM; 16 GB host RAM/disk</td>
+<td>Android developer documentation</td>
+<td>developer.android.com/studio/run/emulator</td>
+</tr>
+<tr>
+<td>AWS t3.micro 2 vCPU / 1 GiB; ~$0.0104/hour</td>
+<td>AWS EC2 pricing</td>
+<td>aws.amazon.com/ec2/pricing/</td>
+</tr>
+<tr>
+<td>v86 64 MiB guest default; 128 MB–1 GB configurable</td>
+<td>v86 documentation</td>
+<td>copy.sh/v86/</td>
+</tr>
+<tr>
+<td>JSLinux Linux/Windows/FreeDOS in a tab; ~100 MIPS on 2017 Firefox</td>
+<td>JSLinux / Fabrice Bellard</td>
+<td>bellard.org/jslinux/</td>
+</tr>
+<tr>
+<td>FreeRTOS 236 B scheduler; 5–10 KB ROM; 128 KB per image</td>
+<td>FreeRTOS documentation / AWS</td>
+<td>freertos.org</td>
+</tr>
+</tbody>
+</table>
+<hr>
+<p><em>This document describes a working prototype and a proposed plan. It is not an offer of securities, a valuation, or investment advice. Measurements are labelled by source; simulated mechanisms are identified as such; no customer, revenue, price, hardware result or security certification is claimed.</em></p>
+</body>
+</html>

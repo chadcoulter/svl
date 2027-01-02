@@ -192,7 +192,25 @@ python3 -c "from svl.serialization import test_roundtrip; test_roundtrip()"
 python3 -c "from svl.mod5_types import verify_mod5_lattice; print(all(verify_mod5_lattice().values()))"
 ```
 
+
+## Semantic receipts
+
+The compile gate proves static properties, but it cannot see every behavior change:
+`n += 30` → `n += 31` is type-correct, in bounds, and passes every contract. `svl.semantic_receipt`
+runs the old and patched source through the reference interpreter and the compiled WASM, requires
+the two backends to agree on each side, and refuses the build when the observable result
+(return value + stdout) differs. The result is a JSON receipt bound to source/WAT/WASM hashes;
+the CLI exits 1 on refusal. The design is differential execution, not an equivalence proof: it
+covers the entry point's own execution and does not see uncalled helpers or unpinned inputs.
+
+Measured on a 19-edit curated corpus over `examples/sieve.svl` (1 gate refusal, 11 behavior
+changes, 8 no-effect edits): **11/11 behavior changes caught after the gate passed, 0 missed,
+0 false alarms**. That is a smoke corpus, not a statistical sample. See
+[`docs/semantic_receipt.md`](docs/semantic_receipt.md) for the spec, non-claims, and how to run
+it; `tests/test_semantic_receipt.py` is the regression test.
+
 A complete language program (see `examples/`):
+
 
 ```svl
 module prog {
@@ -392,6 +410,13 @@ holding an f64 literal (invalid WAT that still parsed) and `x + y` on two floats
   Not yet working: non-array iterators are rejected with a clear compile error (only ranges
   and arrays are iterable); allocations are reclaimed only through `free` or the entry-point
   heap reset (there is no garbage collector).
+- **Windows deployment (translation build)** — `tools/windows_exe/` turns SVL-compiled
+  WASM into a PE32+ x86-64 `.exe` through wasm2c C and MinGW-w64 (win32 thread model).
+  Verified: hello/negative/Collatz/fib match WASM, Linux C, and Windows output
+  (`42`, `-42`, `10753840`, `832040`); all four are PE32+ x86-64, import only
+  `KERNEL32.dll`/`msvcrt.dll`, and run without `libwinpthread-1.dll`; `test_pipeline.py`
+  is 4/4. This is not a native SVL backend — it supports `env.print_int` and a main-like
+  export, console x86-64 only, and SVL `int` is 32-bit. See `tools/windows_exe/README.md`.
 
 ## Repository Layout
 
@@ -417,6 +442,8 @@ examples/                    # Runnable example programs (see the table below)
   classify_seq.svl                                              # sequence classifier + controls
   bpe_tokenizer.svl                                               # BPE merge demo
   ml_frontier.svl                                                 # ML feature surface (see Known gaps)
+tools/                       # build/analysis utilities
+  windows_exe/               #   SVL -> WASM -> wasm2c C -> MinGW -> PE32+ .exe (README.md)
 tests/                       # pytest suite: assembles AND runs every compiled module (166 tests)
 .github/workflows/ci.yml     # CI: pytest, corpus, golden refs, alias contract, spike suite
 pytest.ini, requirements-dev.txt   # test paths + every dependency the suite/spikes import

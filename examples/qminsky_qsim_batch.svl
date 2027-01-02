@@ -1,0 +1,129 @@
+// Batched single-call qsim for the QMinSky Q-seeding register machine.
+//
+// The register machine evaluates bp branches sequentially.  The existing
+// qsim path (examples/qminsky_through_qsim.py) instead encodes all bp branches
+// as qubits 0..bp-1 of one 2^bp statevector, applies one Ry(2*pi*u_q) to
+// qubit q, and reads the |0> marginal of every qubit.  That is a legitimate
+// parallel encoding, but the host driver calls the wasm kernel once per gate
+// and copies the whole state in and out each time, so the measured cost is
+// dominated by driver round-trips and full-state copies, not by the quantum
+// work.
+//
+// This module applies all bp gates and all marginal scans inside ONE wasm
+// call.  The host supplies the state buffer and the output buffer; nothing is
+// allocated in the kernel.  The host can ask for the first nmeas marginals,
+// so the circuit-only cost (nmeas=1) and the full marginal extraction
+// (nmeas=bp) are separable.
+//
+// State: real amplitudes only.  Ry is real, the state starts at |0..0>, and
+// every gate is a single-qubit rotation, so an f32 flat array is exact up to
+// fp32 rounding.  Marginals are accumulated in f32 over the 2^(bp-1) terms
+// that have bit q clear; the relative error is ~sqrt(n)*eps.
+//
+// Run:  python3 examples/qminsky_qsim_batch.py
+// Test: python3 -m pytest tests/test_qminsky_qsim_batch.py -q
+
+module qminsky_qsim_batch {
+  extern "c" func cos_pi_u(u: int) type f32
+  extern "c" func sin_pi_u(u: int) type f32
+
+  // 31-bit xorshift.  Same stream as the compiled table kernel.
+  func xs31(s: int) type int {
+    let x: int = s & 2147483647
+    x = x ^ ((x << 13) & 2147483647)
+    x = x ^ (x >> 17)
+    x = x ^ ((x << 5) & 2147483647)
+    return x & 2147483647
+  }
+
+  // Ry(2*pi*u) on qubit q: [[c, -s], [s, c]] with c = cos(pi*u),
+  // s = sin(pi*u).  Each pair (i, i^step) is read before either is written,
+  // so the loop is order-independent.
+  func ry(amps: [f32], n: int, q: int, c: f32, s: f32) type void {
+    let step: int = 1 << q
+    let i: int = 0
+    while i < n {
+      let j: int = i ^ step
+      if i < j then {
+        let a: f32 = amps[i]
+        let b: f32 = amps[j]
+        amps[i] = c * a - s * b
+        amps[j] = s * a + c * b
+      }
+      i += 1
+    }
+  }
+
+  // Reset the state to |0..0>, apply Ry(2*pi*u_q) to qubit q for q in 0..bp-1
+  // (u_q from the same xorshift stream and register shift as the table
+  // kernel), and write the |0> marginal of the first nmeas qubits to out.
+  //
+  // A qubit's reduced state is final as soon as its own rotation has been
+  // applied: later rotations act on different qubits of a product state and
+  // cannot change it.  So the marginal of qubit q is scanned immediately
+  // after gate q, which keeps the scan count at nmeas instead of bp.
+  func qsim_batch(amps: [f32], out: [f32], bp: int, nmeas: int, sh: int,
+                  seed: int) type int {
+    let n: int = 1 << bp
+    let i: int = 0
+    while i < n {
+      amps[i] = 0.0
+      i += 1
+    }
+    amps[0] = 1.0
+
+    let ps: int = xs31(seed + 19088743)
+    let ts: int = xs31(seed + 165559113)
+    let sh_off: int = (sh << 24) & 2147483647
+    let q: int = 0
+    while q < bp {
+      ps = xs31(ps)
+      ts = xs31(ts)
+      let s2: int = (ps + sh_off) & 2147483647
+      let u: int = s2 >> 14
+      let c: f32 = cos_pi_u(u)
+      let sn: f32 = sin_pi_u(u)
+      ry(amps, n, q, c, sn)
+      if q < nmeas then {
+        let step: int = 1 << q
+        let acc: float = 0.0
+        let k: int = 0
+        while k < n {
+          if ((k >> q) & 1) == 0 then {
+            let a: f32 = amps[k]
+            acc = acc + a * a
+          }
+          k += 1
+        }
+        out[q] = acc
+      }
+      q += 1
+    }
+    return bp
+  }
+
+  // Timing helpers for the benchmark: the empty loop gives the per-call floor,
+  // bench_externs gives the host/extern callback cost so the kernel number can
+  // be decomposed into call overhead + transcendentals + quantum work.
+  func bench_empty(n: int) type int {
+    let i: int = 0
+    while i < n {
+      i += 1
+    }
+    return i
+  }
+
+  func bench_externs(n: int) type f32 {
+    let s: f32 = 0.0
+    let i: int = 0
+    while i < n {
+      s = s + cos_pi_u(i * 7919) + sin_pi_u(i * 104729)
+      i += 1
+    }
+    return s
+  }
+
+  func main() type int {
+    return 0
+  }
+}

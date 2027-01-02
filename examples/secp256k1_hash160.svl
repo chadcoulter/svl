@@ -1,0 +1,82 @@
+// secp256k1 hash160 in SVL: Q = d*G, then RIPEMD160(SHA256(0x04 || X || Y)).
+//
+// This is the scanner's address preimage for a compressed/uncompressed pubkey:
+// the EC core (secp256k1_lib.svl) produces the affine point, sha256.svl hashes
+// the 65-byte uncompressed key, and ripemd160.svl produces the 20-byte hash160.
+// The expected value for the fixed scalar below is computed independently with
+// the `cryptography` oracle; see secp256k1_hash160_harness.py.
+//
+// The fixed scalar is the same one used by the core's d=random public-key
+// vector, so the EC result is already cross-checked by secp256k1_core.svl.
+import "secp256k1_lib.svl"
+import "sha256.svl"
+import "ripemd160.svl"
+
+module secp256k1_hash160 {
+  func main() type int {
+    let p: int = [64559, 65535, 65534, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535, 65535]
+    let gx: int = [6040, 5880, 33115, 23026, 10457, 11726, 64731, 667, 2823, 52871, 25237, 21920, 48044, 63964, 26238, 31166]
+    let gy: int = [54456, 64272, 53391, 40007, 21529, 42629, 46152, 64791, 2216, 3601, 64508, 23972, 50277, 9891, 55927, 18490]
+    let two: int = zeros(16)
+    two[0] = 2
+    let exp: int = zeros(16)
+    sub16(p, two, exp)
+
+    let d: int = zeros(16)
+    d[0] = 525
+    d[1] = 52974
+    d[2] = 52057
+    d[3] = 14694
+    d[4] = 10051
+    d[5] = 6050
+    d[6] = 57452
+    d[7] = 39875
+    d[8] = 44363
+    d[9] = 40928
+    d[10] = 32869
+    d[11] = 25552
+    d[12] = 55046
+    d[13] = 39502
+    d[14] = 58072
+    d[15] = 47952
+
+    let px: int = zeros(16)
+    let py: int = zeros(16)
+    let pz: int = zeros(16)
+    let ax: int = zeros(16)
+    let ay: int = zeros(16)
+
+    scalar_mul(d, gx, gy, px, py, pz, p)
+    to_affine(px, py, pz, ax, ay, p, exp)
+
+    // 65-byte uncompressed key: 0x04 || X (32 bytes BE) || Y (32 bytes BE).
+    // The 16-bit limbs are little-endian; write them into big-endian bytes.
+    let pk: int = zeros(65)
+    pk[0] = 4
+    let j: int = 0
+    while j < 16 {
+      let hi: int = 30 - 2 * j
+      let lo: int = 31 - 2 * j
+      pk[1 + hi] = ax[j] / 256
+      pk[1 + lo] = ax[j] % 256
+      pk[33 + hi] = ay[j] / 256
+      pk[33 + lo] = ay[j] % 256
+      j += 1
+    }
+
+    let h32: int = zeros(32)
+    let h160: int = zeros(20)
+    sha256(pk, 65, h32)
+    ripemd160(h32, 32, h160)
+
+    print("H160 ")
+    let i: int = 0
+    while i < 20 {
+      if i > 0 then { print(" ") }
+      print_int(h160[i])
+      i += 1
+    }
+    print("\n")
+    return 0
+  }
+}

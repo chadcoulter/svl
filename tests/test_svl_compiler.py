@@ -22,6 +22,14 @@ def test_for_range_sum(wasmtime_module):
     assert run_main(wasmtime_module, wat) == 10
 
 
+def test_for_range_unroll_is_active_and_correct(wasmtime_module):
+    """A constant, side-effect-free loop is copied out, not emitted as a loop."""
+    wat = compile_file_to_wasm(
+        "module m { func main() type int { let s = 0 for i in 0..8 { s += i } return s } }")
+    assert "loop $for_" not in wat
+    assert run_main(wasmtime_module, wat) == 28
+
+
 def test_if_expression(wasmtime_module):
     wat = compile_file_to_wasm(
         "module m { func main() type int { let c = 0"
@@ -152,4 +160,21 @@ def test_hebrew_and_ascii_compile_identically(wasmtime_module):
            " let y: int = 2 return x + y } }")
     assert verify_alias(src)
     wat = compile_file_to_wasm(src)
+    assert run_main(wasmtime_module, wat) == 3
+
+
+def test_int_to_float_builtins_have_codegen(wasmtime_module):
+    """The library's index math needs int->float; both builtins must codegen.
+
+    16777217 is not exactly representable in f32, so this also catches an
+    accidental f32 narrowing of int_to_f64.  -5 checks the signed conversion.
+    """
+    wat = compile_file_to_wasm(
+        "module m { func main() type int {"
+        " let x: float = int_to_f64(16777217) + int_to_f64(-5)"
+        " let y: float32 = int_to_f32(-5)"
+        " let z: float = y * 1.0"
+        " if x == 16777212.0 then {"
+        " if z == -5.0 then { return 3 } else { return 2 }"
+        " } else { return 0 } } }")
     assert run_main(wasmtime_module, wat) == 3

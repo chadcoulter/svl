@@ -1,0 +1,418 @@
+// Chunk-parallel single-qubit and CNOT kernels for the host harness.
+//
+// `h_pairs` applies H to pair indices [p0, p1) of qubit q. A pair index maps to
+// (i, i + (1<<q)) inside the amplitude array, so a pair range touches only
+// amplitudes owned by that range. `cx_i` applies CNOT for i in [i0, i1) where the
+// control bit is set and the target bit is clear; the paired index i^(1<<targ)
+// is outside that i-domain, so disjoint i ranges are disjoint writes.
+//
+// The host harness initializes each worker's own wasm memory with the same input,
+// runs a chunk or pair range, and merges only the indices that worker owns. No shared wasm store
+// is needed. This is the host-side, per-chunk/per-pair parallelism that a single-threaded
+// wasm module cannot express by itself.
+//
+// The file also contains chunk-local kernels (`*_chunk`) and pair-local kernels
+// (`*_pairs_local`, `*_pairs_split`) used by examples/qsim_parallel.py. The
+// pair-local split kernels keep each worker's blocks contiguous; complex64 is
+// an interleaved flat f32 array (re, im, re, im, ...).
+//
+// Build/call: examples/qsim_parallel.py
+
+module qsim_parallel {
+  func h_pairs(amps: [f32], q: int, p0: int, p1: int) type void {
+    let step: int = 1 << q
+    let span: int = step << 1
+    for p in p0..p1 {
+      let block: int = p / step
+      let off: int = p - block * step
+      let i: int = block * span + off
+      let j: int = i + step
+      let a: f32 = amps[i]
+      let b: f32 = amps[j]
+      let h: f32 = f32(0.70710678118654752440)
+      amps[i] = (a + b) * h
+      amps[j] = (a - b) * h
+    }
+  }
+
+  func cx_i(amps: [f32], ctrl: int, targ: int, i0: int, i1: int) type void {
+    let cstep: int = 1 << ctrl
+    let tstep: int = 1 << targ
+    for i in i0..i1 {
+      if (i & cstep) != 0 then {
+        if (i & tstep) == 0 then {
+          let j: int = i ^ tstep
+          let a: f32 = amps[i]
+          let b: f32 = amps[j]
+          amps[i] = b
+          amps[j] = a
+        }
+      }
+    }
+  }
+
+  // Contiguous-chunk variant. The worker only touches [i0, i1): a pair whose
+  // other half lies outside the chunk is left for the host's boundary pass.
+  func h_idx(amps: [f32], q: int, i0: int, i1: int) type void {
+    let step: int = 1 << q
+    for i in i0..i1 {
+      let j: int = i ^ step
+      if i < j then {
+        if j < i1 then {
+          let a: f32 = amps[i]
+          let b: f32 = amps[j]
+          let h: f32 = f32(0.70710678118654752440)
+          amps[i] = (a + b) * h
+          amps[j] = (a - b) * h
+        }
+      }
+    }
+  }
+
+  func cx_idx(amps: [f32], ctrl: int, targ: int, i0: int, i1: int) type void {
+    let cstep: int = 1 << ctrl
+    let tstep: int = 1 << targ
+    for i in i0..i1 {
+      let j: int = i ^ tstep
+      if i < j then {
+        if j < i1 then {
+          if (i & cstep) != 0 then {
+            let a: f32 = amps[i]
+            let b: f32 = amps[j]
+            amps[i] = b
+            amps[j] = a
+          }
+        }
+      }
+    }
+  }
+
+  // Chunk-local kernels. `base` is the global index of amps[0]; the kernel only
+  // touches [i0, i1), so a worker can own a contiguous slice and the host can
+  // merge slices without ever copying the full state into every worker.
+  // A pair whose partner lies at or after i1 crosses a chunk boundary and is
+  // left for the host boundary pass, exactly like h_idx/cx_idx above.
+  func h_chunk(amps: [f32], q: int, base: int, i0: int, i1: int) type void {
+    let step: int = 1 << q
+    for i in i0..i1 {
+      let j: int = i ^ step
+      if i < j then {
+        if j < i1 then {
+          let li: int = i - base
+          let lj: int = j - base
+          let a: f32 = amps[li]
+          let b: f32 = amps[lj]
+          let h: f32 = f32(0.70710678118654752440)
+          amps[li] = (a + b) * h
+          amps[lj] = (a - b) * h
+        }
+      }
+    }
+  }
+
+  // Ry(theta) on qubit q, with c=cos(theta/2), s=sin(theta/2) supplied by the
+  // host (the SVL subset has no transcendentals).  This is the real
+  // single-qubit rotation whose |0> measurement probability is cos^2(theta/2);
+  // used to evaluate cos^2(pi*u) through the statevector instead of the
+  // fixed-point table.  Ry = [[c,-s],[s,c]].
+  func ry_chunk(amps: [f32], q: int, c: f32, s: f32, base: int, i0: int, i1: int) type void {
+    let step: int = 1 << q
+    for i in i0..i1 {
+      let j: int = i ^ step
+      if i < j then {
+        if j < i1 then {
+          let li: int = i - base
+          let lj: int = j - base
+          let a: f32 = amps[li]
+          let b: f32 = amps[lj]
+          amps[li] = c * a - s * b
+          amps[lj] = s * a + c * b
+        }
+      }
+    }
+  }
+
+  // q = 2 only: the 8-block layout (the lower four amplitudes of each
+  // 8-block pair with the upper four). The host's low-gate chunks are 8-
+  // aligned, so the full 8-blocks use the SIMD builtin; a non-8-aligned
+  // range falls back to the scalar h_chunk for the whole call.
+  func h_chunk_simd(amps: [f32], q: int, base: int, i0: int, i1: int) type void {
+    if (i0 % 8 != 0) then {
+      h_chunk(amps, 2, base, i0, i1)
+      return
+    }
+    if ((i1 - i0) % 8 != 0) then {
+      h_chunk(amps, 2, base, i0, i1)
+      return
+    }
+    let i = i0
+    while i + 8 <= i1 {
+      simd_h4_at(amps, i - base, i + 4 - base, 0)
+      i += 8
+    }
+  }
+
+  func cx_chunk(amps: [f32], ctrl: int, targ: int, base: int, i0: int, i1: int) type void {
+    let cstep: int = 1 << ctrl
+    let tstep: int = 1 << targ
+    for i in i0..i1 {
+      let j: int = i ^ tstep
+      if i < j then {
+        if j < i1 then {
+          if (i & cstep) != 0 then {
+            let li: int = i - base
+            let lj: int = j - base
+            let a: f32 = amps[li]
+            let b: f32 = amps[lj]
+            amps[li] = b
+            amps[lj] = a
+          }
+        }
+      }
+    }
+  }
+
+  // Complex64: one flat f32 array of length 2*n, interleaved as re, im, re, im.
+  // H is real-linear, so it acts separately on the two components. CNOT swaps
+  // the whole complex amplitude pair. No allocation happens inside the loops.
+  func ch_chunk(amps: [f32], q: int, base: int, i0: int, i1: int) type void {
+    let step: int = 1 << q
+    for i in i0..i1 {
+      let j: int = i ^ step
+      if i < j then {
+        if j < i1 then {
+          let li: int = i - base
+          let lj: int = j - base
+          let ar: f32 = amps[2 * li]
+          let ai: f32 = amps[2 * li + 1]
+          let br: f32 = amps[2 * lj]
+          let bi: f32 = amps[2 * lj + 1]
+          let h: f32 = f32(0.70710678118654752440)
+          amps[2 * li] = (ar + br) * h
+          amps[2 * li + 1] = (ai + bi) * h
+          amps[2 * lj] = (ar - br) * h
+          amps[2 * lj + 1] = (ai - bi) * h
+        }
+      }
+    }
+  }
+
+  // Complex64 Ry: real-linear, so the same 2x2 acts on the re and im
+  // components of each amplitude pair separately.
+  func rch_chunk(amps: [f32], q: int, c: f32, s: f32, base: int, i0: int, i1: int) type void {
+    let step: int = 1 << q
+    for i in i0..i1 {
+      let j: int = i ^ step
+      if i < j then {
+        if j < i1 then {
+          let li: int = i - base
+          let lj: int = j - base
+          let ar: f32 = amps[2 * li]
+          let ai: f32 = amps[2 * li + 1]
+          let br: f32 = amps[2 * lj]
+          let bi: f32 = amps[2 * lj + 1]
+          amps[2 * li] = c * ar - s * br
+          amps[2 * li + 1] = c * ai - s * bi
+          amps[2 * lj] = s * ar + c * br
+          amps[2 * lj + 1] = s * ai + c * bi
+        }
+      }
+    }
+  }
+
+  func ccx_chunk(amps: [f32], ctrl: int, targ: int, base: int, i0: int, i1: int) type void {
+    let cstep: int = 1 << ctrl
+    let tstep: int = 1 << targ
+    for i in i0..i1 {
+      let j: int = i ^ tstep
+      if i < j then {
+        if j < i1 then {
+          if (i & cstep) != 0 then {
+            let li: int = i - base
+            let lj: int = j - base
+            let ar: f32 = amps[2 * li]
+            let ai: f32 = amps[2 * li + 1]
+            amps[2 * li] = amps[2 * lj]
+            amps[2 * li + 1] = amps[2 * lj + 1]
+            amps[2 * lj] = ar
+            amps[2 * lj + 1] = ai
+          }
+        }
+      }
+    }
+  }
+
+  // Pair-local kernels. The host packs the two amplitudes of each pair
+  // contiguously: float32 uses [re_i, re_j] per pair, complex64 uses
+  // [re_i, im_i, re_j, im_j] per pair. A worker only sees its pair range, so
+  // there is no chunk-boundary pass and no full-state copy per worker. The
+  // pair index p maps back to the global amplitude i = block*(2*step)+off.
+  func h_pairs_local(pairs: [f32], base: int, count: int) type void {
+    for lp in 0..count {
+      let p: int = base + lp
+      let a: f32 = pairs[2 * lp]
+      let b: f32 = pairs[2 * lp + 1]
+      let h: f32 = f32(0.70710678118654752440)
+      pairs[2 * lp] = (a + b) * h
+      pairs[2 * lp + 1] = (a - b) * h
+    }
+  }
+
+  func cx_pairs_local(pairs: [f32], ctrl: int, q: int, base: int, count: int) type void {
+    let step: int = 1 << q
+    for lp in 0..count {
+      let p: int = base + lp
+      let block: int = p / step
+      let off: int = p - block * step
+      let i: int = block * (step + step) + off
+      if (i & (1 << ctrl)) != 0 then {
+        let a: f32 = pairs[2 * lp]
+        let b: f32 = pairs[2 * lp + 1]
+        pairs[2 * lp] = b
+        pairs[2 * lp + 1] = a
+      }
+    }
+  }
+
+  func ch_pairs_local(pairs: [f32], base: int, count: int) type void {
+    for lp in 0..count {
+      let p: int = base + lp
+      let ar: f32 = pairs[4 * lp]
+      let ai: f32 = pairs[4 * lp + 1]
+      let br: f32 = pairs[4 * lp + 2]
+      let bi: f32 = pairs[4 * lp + 3]
+      let h: f32 = f32(0.70710678118654752440)
+      pairs[4 * lp] = (ar + br) * h
+      pairs[4 * lp + 1] = (ai + bi) * h
+      pairs[4 * lp + 2] = (ar - br) * h
+      pairs[4 * lp + 3] = (ai - bi) * h
+    }
+  }
+
+  func ccx_pairs_local(pairs: [f32], ctrl: int, q: int, base: int, count: int) type void {
+    let step: int = 1 << q
+    for lp in 0..count {
+      let p: int = base + lp
+      let block: int = p / step
+      let off: int = p - block * step
+      let i: int = block * (step + step) + off
+      if (i & (1 << ctrl)) != 0 then {
+        let ar: f32 = pairs[4 * lp]
+        let ai: f32 = pairs[4 * lp + 1]
+        pairs[4 * lp] = pairs[4 * lp + 2]
+        pairs[4 * lp + 1] = pairs[4 * lp + 3]
+        pairs[4 * lp + 2] = ar
+        pairs[4 * lp + 3] = ai
+      }
+    }
+  }
+
+  // Split-block complex pair kernel: four contiguous blocks are re_i, im_i,
+  // re_j, im_j. This avoids strided gather/scatter in the host.
+  func ch_pairs_split(pairs: [f32], oi: int, oi_im: int, oj: int, oj_im: int, base: int, count: int) type void {
+    for lp in 0..count {
+      let ar: f32 = pairs[oi + lp]
+      let ai: f32 = pairs[oi_im + lp]
+      let br: f32 = pairs[oj + lp]
+      let bi: f32 = pairs[oj_im + lp]
+      let h: f32 = f32(0.70710678118654752440)
+      pairs[oi + lp] = (ar + br) * h
+      pairs[oi_im + lp] = (ai + bi) * h
+      pairs[oj + lp] = (ar - br) * h
+      pairs[oj_im + lp] = (ai - bi) * h
+    }
+  }
+
+  func ccx_pairs_split(pairs: [f32], oi: int, oi_im: int, oj: int, oj_im: int, ctrl: int, q: int, base: int, count: int) type void {
+    let step: int = 1 << q
+    for lp in 0..count {
+      let p: int = base + lp
+      let block: int = p / step
+      let off: int = p - block * step
+      let i: int = block * (step + step) + off
+      if (i & (1 << ctrl)) != 0 then {
+        let ar: f32 = pairs[oi + lp]
+        let ai: f32 = pairs[oi_im + lp]
+        pairs[oi + lp] = pairs[oj + lp]
+        pairs[oi_im + lp] = pairs[oj_im + lp]
+        pairs[oj + lp] = ar
+        pairs[oj_im + lp] = ai
+      }
+    }
+  }
+
+  // Split-block real pair kernel: two contiguous blocks are i and j.
+  func h_pairs_split(pairs: [f32], oi: int, oj: int, base: int, count: int) type void {
+    for lp in 0..count {
+      let a: f32 = pairs[oi + lp]
+      let b: f32 = pairs[oj + lp]
+      let h: f32 = f32(0.70710678118654752440)
+      pairs[oi + lp] = (a + b) * h
+      pairs[oj + lp] = (a - b) * h
+    }
+  }
+
+  func cx_pairs_split(pairs: [f32], oi: int, oj: int, ctrl: int, q: int, base: int, count: int) type void {
+    let step: int = 1 << q
+    for lp in 0..count {
+      let p: int = base + lp
+      let block: int = p / step
+      let off: int = p - block * step
+      let i: int = block * (step + step) + off
+      if (i & (1 << ctrl)) != 0 then {
+        let a: f32 = pairs[oi + lp]
+        let b: f32 = pairs[oj + lp]
+        pairs[oi + lp] = b
+        pairs[oj + lp] = a
+      }
+    }
+  }
+
+  // SIMD four-pair split kernels. A "four-pair group" is four consecutive
+  // local pair indices: the i block is pairs[oi+lp .. oi+lp+3] and the j block
+  // is pairs[oj+lp .. oj+lp+3]. Full groups use one 128-bit load/store per
+  // block; the remainder is handed to the scalar split kernel with shifted
+  // offsets. If the two blocks overlap the scalar kernel is used for the whole
+  // call, because read/write order there is defined by the scalar loop.
+  func simd_h4_split(pairs: [f32], oi: int, oj: int, base: int, count: int) type void {
+    // Full four-element groups go through the 128-bit builtin; the remainder
+    // is scalar. Overlapping blocks are handled by the scalar loop for the
+    // whole call because it reads both elements before writing either.
+    let overlap: int = 1
+    if oi >= oj + count then { overlap = 0 }
+    if oj >= oi + count then { overlap = 0 }
+    if overlap == 0 then {
+      let g: int = 0
+      while g + 16 <= count {
+        simd_h16_at(pairs, oi + g, oj + g, 0)
+        g += 16
+      }
+      while g + 4 <= count {
+        simd_h4_at(pairs, oi + g, oj + g, 0)
+        g += 4
+      }
+      if g < count then {
+        h_pairs_split(pairs, oi + g, oj + g, base + g, count - g)
+      }
+    } else {
+      h_pairs_split(pairs, oi, oj, base, count)
+    }
+  }
+
+  func simd_cx4_split(pairs: [f32], oi: int, oj: int, ctrl: int, q: int, base: int, count: int) type void {
+    // Same SIMD-disabled fallback as simd_h4_split: the scalar CX kernel
+    // evaluates the control bit per element, so groups and tail are exact.
+    let g: int = 0
+    while g + 4 <= count {
+      cx_pairs_split(pairs, oi + g, oj + g, ctrl, q, base + g, 4)
+      g += 4
+    }
+    if g < count then {
+      cx_pairs_split(pairs, oi + g, oj + g, ctrl, q, base + g, count - g)
+    }
+  }
+
+  func main() type int {
+    return 0
+  }
+}

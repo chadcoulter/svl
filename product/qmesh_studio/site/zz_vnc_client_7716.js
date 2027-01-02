@@ -1,0 +1,4151 @@
+/* =========================================================================
+   QMinSky OS — a browser operating system whose scheduler is a batched SVL
+   qsim and whose control plane is the qminsky register machine.
+
+   Design:
+     · qminsky_qsim_batch.wasm   — batched marginals for up to 8 qubits
+     · qminsky_grover256.wasm    — Grover search, 256 amplitudes, 12 iterations
+     · qminsky control plane     — 4x ctr/ctl register machine, 6 steps
+     · cooperative scheduler     — qminsky selects a runnable process each tick
+   ========================================================================= */
+'use strict';
+
+/* ------------------------------------------------------------------ utils */
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const nowMs = () => performance.now();
+const fmtInt = (n) => Number(n).toLocaleString('en-US');
+const fmtMs = (ms) => (ms < 1 ? `${(ms * 1000).toFixed(0)}µs` : `${ms.toFixed(2)} ms`);
+const fmtPct = (v) => `${(v * 100).toFixed(1)}%`;
+const esc = (s) =>
+  String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const hash31 = (s) => {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h & 0x7fffffff;
+};
+const xs31 = (s) => {
+  let x = s >>> 0;
+  x ^= (x << 13) & 0x7fffffff;
+  x ^= x >>> 17;
+  x ^= (x << 5) & 0x7fffffff;
+  return x >>> 0;
+};
+const wordsOf = (s) => String(s).toLowerCase().match(/[a-z0-9]+/g) || [];
+const shortHex = (n) => '0x' + (n >>> 0).toString(16).padStart(8, '0');
+
+/* ------------------------------------------------------------------ OS state */
+const OS_MEM = 16 * 1024 * 1024;          // simulated OS RAM
+const QSIM_AMPS = 0x100000;
+const QSIM_OUT = 0x900000;
+const QSIM_PAGES = 230;
+const G_HASHES = 0x10000;
+const G_AMPS = 0x20000;
+const G_OUT = 0x24000;
+const G_PAGES = 16;
+
+const OS = {
+  ready: false,
+  running: false,
+  pidSeq: 0,
+  windowSeq: 0,
+  tickId: 0,
+  processes: [],
+  windows: [],
+  fs: null,
+  shells: [],
+  qminskyApp: null,
+  sysinfoApp: null,
+  lastRec: null,
+  fsListeners: [],
+  commands: {},
+  startedAt: 0,
+  shutdownAt: 0,
+  qsimEx: null,
+  groverEx: null,
+  qsimMem: null,
+  groverMem: null,
+};
+
+const QMIN = {
+  ctr: [0, 0, 5, 0],
+  ctl: [0, 0, 2, 0],
+  reg: 2,
+  pc: 0,
+  step: 0,
+  seed: 0x9e3779b9,
+  calls: 0,
+  totalMs: 0,
+  history: [],
+  last: null,
+};
+
+/* ------------------------------------------------------------- wasm calls */
+async function loadQsim() {
+  const bytes = await (await fetch('qminsky_qsim_batch.wasm', { cache: 'no-store' })).arrayBuffer();
+  const mod = new WebAssembly.Module(bytes);
+  const inst = await WebAssembly.instantiate(mod, {
+    env: {
+      cos_pi_u: (u) => Math.cos((Math.PI * u) / 131072.0),
+      sin_pi_u: (u) => Math.sin((Math.PI * u) / 131072.0),
+    },
+  });
+  OS.qsimEx = inst.exports;
+  OS.qsimMem = inst.exports.memory;
+  const pages = OS.qsimMem.buffer.byteLength / 65536;
+  if (pages < QSIM_PAGES) OS.qsimMem.grow(QSIM_PAGES - pages);
+}
+
+async function loadGrover() {
+  const bytes = await (await fetch('qminsky_grover256.wasm', { cache: 'no-store' })).arrayBuffer();
+  const mod = new WebAssembly.Module(bytes);
+  const inst = await WebAssembly.instantiate(mod, {});
+  OS.groverEx = inst.exports;
+  OS.groverMem = inst.exports.memory;
+  const pages = OS.groverMem.buffer.byteLength / 65536;
+  if (pages < G_PAGES) OS.groverMem.grow(G_PAGES - pages);
+}
+
+function callQsim(bp, sh, seed) {
+  const nmeas = bp;
+  const n = 1 << bp;
+  const mem = OS.qsimMem.buffer;
+  const dv = new DataView(mem);
+  dv.setInt32(QSIM_AMPS, n, true);
+  dv.setInt32(QSIM_OUT, nmeas, true);
+  const t0 = nowMs();
+  const ret = OS.qsimEx.qminsky_qsim_batch_qsim_batch(QSIM_AMPS, QSIM_OUT, bp, nmeas, sh, seed);
+  const dt = nowMs() - t0;
+  if (ret !== bp) throw new Error(`qsim_batch returned ${ret}, expected ${bp}`);
+  return {
+    p: new Float32Array(mem, QSIM_OUT + 4, nmeas).slice(),
+    amps: new Float32Array(mem, QSIM_AMPS + 4, n).slice(),
+    dt,
+  };
+}
+
+function groverSearch(hashes, target, iters) {
+  const N = hashes.length;
+  const mem = OS.groverMem.buffer;
+  const dv = new DataView(mem);
+  dv.setInt32(G_HASHES, N, true);
+  for (let i = 0; i < N; i++) dv.setInt32(G_HASHES + 4 + i * 4, hashes[i] | 0, true);
+  dv.setInt32(G_AMPS, N, true);
+  dv.setInt32(G_OUT, N, true);
+  const t0 = nowMs();
+  const ret = OS.groverEx.grover_os_grover(G_HASHES, target | 0, iters | 0, G_AMPS, G_OUT);
+  const dt = nowMs() - t0;
+  if (ret < 0 || ret >= N) throw new Error(`grover returned ${ret}`);
+  const amps = new Float32Array(mem, G_OUT + 4, N).slice();
+  return { index: ret, amps, iters, dt };
+}
+
+/* ---------------------------------------------------------------- qminsky */
+function qminskyTick(runnable, tickId) {
+  if (!runnable.length) return null;
+  const bp = Math.min(8, runnable.length);
+  const reg = QMIN.reg;
+  const sh = Math.trunc((173 * QMIN.ctr[reg] + 419 * QMIN.ctl[reg]) * 128 / 6283) | 0;
+  const seed = (QMIN.seed + (tickId | 0) * 0x9e3779b1 + 0x1234) | 0;
+  const { p, amps, dt } = callQsim(bp, sh, seed);
+  QMIN.calls++;
+  QMIN.totalMs += dt;
+
+  const thrs = new Array(bp);
+  const bits = new Array(bp);
+  for (let q = 0; q < bp; q++) {
+    const x = xs31((seed + q * 0x9e3779b1 + 0x85ebca6b) | 0);
+    const thr = (x >>> 20) & 4095;
+    thrs[q] = thr;
+    bits[q] = thr * 10000 < p[q] * 4096 ? 1 : 0;
+  }
+  const ones = bits.reduce((a, b) => a + b, 0);
+
+  const total = p.reduce((a, b) => a + b, 0) || 1;
+  const cum = new Array(bp);
+  let acc = 0;
+  for (let q = 0; q < bp; q++) {
+    acc += p[q] / total;
+    cum[q] = acc;
+  }
+  const draw = (xs31((seed ^ (QMIN.step * 0x9e3779b1)) | 0) >>> 0) & 4095;
+  let sel = bp - 1;
+  for (let q = 0; q < bp; q++) {
+    if (draw < cum[q] * 4096) { sel = q; break; }
+  }
+  const selected = runnable[Math.min(sel, runnable.length - 1)];
+
+  const beforePc = QMIN.pc;
+  const beforeReg = QMIN.reg;
+  const beforeCtr = QMIN.ctr[reg];
+  const beforeCtl = QMIN.ctl[reg];
+  QMIN.ctr[reg] = (QMIN.ctr[reg] + ones) & 0xffff;
+  QMIN.ctl[reg] = (QMIN.ctl[reg] + 1) & 0xffff;
+  QMIN.reg = (QMIN.reg + 1) & 3;
+  QMIN.pc = (QMIN.pc + 1) % 6;
+  QMIN.step++;
+
+  const rec = {
+    step: QMIN.step,
+    tick: tickId,
+    pc: beforePc,
+    reg: beforeReg,
+    ctr: beforeCtr,
+    ctl: beforeCtl,
+    sh,
+    seed,
+    bp,
+    ones,
+    draw,
+    p: p.slice(),
+    amps: amps.slice(),
+    thrs,
+    bits,
+    cum,
+    selected: selected.name,
+    selectedPid: selected.pid,
+    sel: Math.min(sel, runnable.length - 1),
+    dt,
+    calls: QMIN.calls,
+    totalMs: QMIN.totalMs,
+    qminsky: { ctr: QMIN.ctr.slice(), ctl: QMIN.ctl.slice(), reg: QMIN.reg, pc: QMIN.pc },
+  };
+  QMIN.history.unshift(rec);
+  if (QMIN.history.length > 12) QMIN.history.pop();
+  QMIN.last = rec;
+  return rec;
+}
+
+/* ------------------------------------------------------------------ FS */
+const FS_KEY = 'qminsky_os_fs_v1';
+const DEMO_FILES = {
+  '/README': {
+    updated: Date.now() - 1000 * 60 * 60 * 20,
+    content: `QMinSky OS
+============
+
+A browser operating system whose scheduler is evaluated by a batched SVL
+qsim and whose control plane is the qminsky register machine.
+
+Try these:
+  qgrep quantum          Grover search over the indexed words
+  qfind qminsky          Grover search over filenames
+  qsim                   one scheduler tick and the qsim marginals
+  ps / top               processes and the last scheduler decision
+  files                  file manager
+  qminsky                live qsim field and branch table
+  help                   command list
+
+The qsim is a classical SVL/WASM statevector simulator. It is not a
+quantum hardware claim; the demo shows the scheduler and control plane
+running on a real compiled kernel. The qgrep Grover kernel is compiled
+from SVL with no host imports, so the browser only feeds buffers.
+
+Files live in memory and are persisted to localStorage under
+qminsky_os_fs_v1. Use sync after edits, resetfs to start over.
+`,
+  },
+  '/notes/welcome': {
+    updated: Date.now() - 1000 * 60 * 60 * 5,
+    content: `Welcome to QMinSky OS.
+
+The scheduler runs a qminsky register machine. Its qsim batch evaluates
+the current quantum state and returns marginals for up to eight runnable
+processes. The qminsky registers advance through six program steps and
+use the resulting bits to update the control plane.
+
+The qgrep app indexes words from the file system and calls the compiled
+Grover kernel. The qsim finds a candidate; the OS verifies the candidate
+against the index and shows the final amplitude. That verification is
+deliberate: the quantum answer is a hypothesis, the classical index is
+the check.
+`,
+  },
+  '/notes/qminsky': {
+    updated: Date.now() - 1000 * 60 * 60 * 4,
+    content: `qminsky control plane
+--------------------
+
+The register machine has four ctr/ctl register pairs and six steps:
+Q-seed, Marginals, Threshold, Bits, Update, Advance.
+
+Each scheduler tick:
+  · the qsim batch runs with a shift derived from the current register
+  · the qminsky thresholds the marginals and counts the set bits
+  · the qminsky updates its register and advances the program counter
+  · the qsim's weighted marginals select the next runnable process
+
+The loop is small, but every number is real: the wasm module is compiled
+from SVL, the buffers are linear-memory arrays, and the qsim call is a
+measured kernel. The QMinSky panel shows the field and the branch table
+while it runs.
+`,
+  },
+  '/projects/qos/README': {
+    updated: Date.now() - 1000 * 60 * 60 * 3,
+    content: `qos / the scheduler project
+==========================
+
+Goal: make a browser page that reads as a small VM supercomputer rather
+than a single-kernel demo. The qsim is the engine; the qminsky is the
+control plane; the shell, filesystem and apps are the userspace.
+
+Current capabilities:
+  · live qsim/qminsky scheduler in the taskbar and QMinSky panel
+  · Grover qgrep over a 256-amplitude compiled kernel
+  · terminal with redirection, process control and persistence
+  · file manager, editor, calculator, snake and sysinfo
+  · qminsky trace with the last twelve scheduler decisions
+
+The project is deliberately honest about the sandbox: the qsim is a
+classical statevector simulator, not hardware. The value is the stack:
+SVL source, WASM kernel, host buffers, scheduler, and userspace.
+`,
+  },
+  '/projects/qos/scheduler.svl': {
+    updated: Date.now() - 1000 * 60 * 60 * 2,
+    content: `module qos_scheduler
+func schedule(hashes: [i32], target: int, iters: int, amps: [f32], out: [f32]) type int
+  let n: int = 64
+  let q: int = 0
+  while q < 6 {
+    let i: int = 0
+    while i < n {
+      amps[i] = 0.0
+      i = i + 1
+    }
+    amps[0] = 1.0
+    let inv: f32 = 0.70710678
+    let h: int = 0
+    while h < 6 {
+      let i: int = 0
+      while i < n {
+        let a: f32 = amps[i]
+        let b: f32 = amps[i + (1 << h)]
+        amps[i] = (a + b) * inv
+        amps[i + (1 << h)] = (a - b) * inv
+        i = i + 1
+      }
+      h = h + 1
+    }
+    let it: int = 0
+    while it < iters {
+      let i: int = 0
+      while i < n {
+        if i == target { amps[i] = -amps[i] }
+        i = i + 1
+      }
+      let sum: f32 = 0.0
+      let i: int = 0
+      while i < n {
+        sum = sum + amps[i]
+        i = i + 1
+      }
+      let mean: f32 = sum / f32(64.0)
+      let i: int = 0
+      while i < n {
+        amps[i] = 2.0 * mean - amps[i]
+        i = i + 1
+      }
+      it = it + 1
+    }
+    let best: int = 0
+    let bestv: f32 = -1.0
+    let i: int = 0
+    while i < n {
+      let a: f32 = amps[i]
+      if a > bestv { best = i; bestv = a }
+      i = i + 1
+    }
+    out[0] = f32(best)
+    out[1] = bestv
+    return best
+  }
+  return -1
+end
+`,
+  },
+  '/projects/qos/grover.svl': {
+    updated: Date.now() - 1000 * 60 * 60,
+    content: `module qminsky_grover
+func grover(hashes: [i32], target: int, iters: int, amps: [f32], out: [f32]) type int
+  let n: int = 128
+  let q: int = 0
+  while q < 7 {
+    let i: int = 0
+    while i < n {
+      amps[i] = 0.0
+      i = i + 1
+    }
+    amps[0] = 1.0
+    let inv: f32 = 0.70710678
+    let h: int = 0
+    while h < 7 {
+      let i: int = 0
+      while i < n {
+        let a: f32 = amps[i]
+        let b: f32 = amps[i + (1 << h)]
+        amps[i] = (a + b) * inv
+        amps[i + (1 << h)] = (a - b) * inv
+        i = i + 1
+      }
+      h = h + 1
+    }
+    let it: int = 0
+    while it < iters {
+      let i: int = 0
+      while i < n {
+        if i == target { amps[i] = -amps[i] }
+        i = i + 1
+      }
+      let sum: f32 = 0.0
+      let i: int = 0
+      while i < n {
+        sum = sum + amps[i]
+        i = i + 1
+      }
+      let mean: f32 = sum / f32(128.0)
+      let i: int = 0
+      while i < n {
+        amps[i] = 2.0 * mean - amps[i]
+        i = i + 1
+      }
+      it = it + 1
+    }
+    let best: int = 0
+    let bestv: f32 = -1.0
+    let i: int = 0
+    while i < n {
+      let a: f32 = amps[i]
+      if a > bestv { best = i; bestv = a }
+      i = i + 1
+    }
+    out[0] = f32(best)
+    out[1] = bestv
+    return best
+  }
+  return -1
+end
+`,
+  },
+  '/poem.txt': {
+    updated: Date.now() - 1000 * 60 * 30,
+    content: `a quiet machine
+
+the scheduler wakes in a browser
+and a field of amplitudes bends
+around eight small runnable threads
+
+the control plane counts the bits
+and the register advances slowly
+while the qsim measures what is possible
+
+a word is sought in the index
+not by walking, but by turning
+the amplitudes toward the answer
+
+the machine is classical, the stack is real
+and the scheduler is awake
+`,
+  },
+  '/docs/commands.txt': {
+    updated: Date.now() - 1000 * 60 * 10,
+    content: `QMinSky OS commands
+==================
+
+help                 command list
+man <command>        one command
+ls [-l] [path]       list files
+cd <path>            change directory
+pwd                  print working directory
+cat <path>           print a file
+echo <text> > <path> write a file
+echo <text> >> <path> append
+mkdir <path>         make a directory
+touch <path>         make an empty file
+rm <path>            remove a file or directory
+cp <src> <dst>       copy
+mv <src> <dst>       move or rename
+find <name>          find filenames
+qfind <name>         Grover filename search
+qgrep <word>         Grover word search
+qsim                 one scheduler tick, branch table
+top                  process table and last scheduler decisions
+ps                   process table
+qnn train [file]     train the qubit QNN (qnn help for options)
+qnn text [file]      train/test the character QNN language model
+llm train [file] [steps] [dModel] [layers]   train a tiny char-level GPT
+                                         use 'tanakh' as the file for the full WLC text (2.66M chars)
+llm sample [prompt] [n] [temperature]         generate from the last trained model
+kill <pid>           terminate a process
+mem / free           OS memory
+df                   filesystem usage
+sync                 persist the filesystem
+reboot / shutdown    power the VM
+resetfs              clear the filesystem and reboot
+whoami / date / uptime
+calc / editor <path> / snake / files / tasks / qminsky / terminal
+`,
+  },
+};
+
+function fsClone(x) { return JSON.parse(JSON.stringify(x)); }
+
+function defaultFS() {
+  return { files: fsClone(DEMO_FILES), dirs: ['/', '/notes', '/projects', '/projects/qos', '/docs'], nextId: 1 };
+}
+
+function loadFS() {
+  try {
+    const raw = localStorage.getItem(FS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.files && parsed.dirs) return parsed;
+    }
+  } catch (e) {
+    console.warn('qminsky: could not load filesystem', e);
+  }
+  return defaultFS();
+}
+
+function saveFS() {
+  try {
+    localStorage.setItem(FS_KEY, JSON.stringify(OS.fs));
+    return true;
+  } catch (e) {
+    console.warn('qminsky: could not save filesystem', e);
+    return false;
+  }
+}
+
+function normalizePath(path, base) {
+  let p = String(path || '/');
+  if (!p.startsWith('/')) p = (base || '/') + '/' + p;
+  const parts = p.split('/').filter(Boolean);
+  const out = [];
+  for (const part of parts) {
+    if (part === '.') continue;
+    if (part === '..') out.pop();
+    else out.push(part);
+  }
+  return '/' + out.join('/');
+}
+
+function fsEntries() {
+  return Object.keys(OS.fs.files).filter((p) => normalizePath(p) === p).sort();
+}
+
+function listDir(path) {
+  const p = normalizePath(path, '/');
+  const prefix = p === '/' ? '/' : p + '/';
+  const base = p === '/' ? 1 : p.length + 1;
+  const dirs = new Set();
+  const files = new Set();
+  for (const d of OS.fs.dirs) {
+    const nd = normalizePath(d, '/');
+    if (nd === p) continue;
+    if (nd.startsWith(prefix)) {
+      const rest = nd.slice(prefix.length);
+      if (rest && !rest.includes('/')) dirs.add(nd);
+    }
+  }
+  for (const f of Object.keys(OS.fs.files)) {
+    const nf = normalizePath(f, '/');
+    if (nf === p) continue;
+    if (nf.startsWith(prefix)) {
+      const rest = nf.slice(prefix.length);
+      if (rest.includes('/')) {
+        const idx = rest.indexOf('/');
+        dirs.add(normalizePath(p + '/' + rest.slice(0, idx), '/'));
+      } else {
+        files.add(nf);
+      }
+    }
+  }
+  const out = [];
+  for (const d of dirs) out.push({ path: d, name: d.slice(base) || '/', type: 'dir', size: 0 });
+  for (const f of files) {
+    const meta = OS.fs.files[f];
+    out.push({ path: f, name: f.slice(base), type: 'file', size: new TextEncoder().encode(meta.content || '').length, updated: meta.updated });
+  }
+  out.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1));
+  return out;
+}
+
+function readFile(path) {
+  const p = normalizePath(path, '/');
+  const meta = OS.fs.files[p];
+  return meta ? String(meta.content || '') : null;
+}
+
+function writeFile(path, content, append = false) {
+  const p = normalizePath(path, '/');
+  const old = OS.fs.files[p];
+  const text = append ? String(old ? old.content : '') + String(content) : String(content);
+  OS.fs.files[p] = { content: text, updated: Date.now() };
+  if (p !== '/' && !OS.fs.dirs.includes('/')) OS.fs.dirs.push('/');
+  if (!isParentDir(p)) {
+    const parent = p.slice(0, p.lastIndexOf('/')) || '/';
+    if (!OS.fs.dirs.includes(parent)) {
+      let cur = parent;
+      while (cur && cur !== '/') {
+        if (!OS.fs.dirs.includes(cur)) OS.fs.dirs.push(cur);
+        cur = cur.slice(0, cur.lastIndexOf('/')) || '/';
+      }
+      if (!OS.fs.dirs.includes('/')) OS.fs.dirs.push('/');
+    }
+  }
+  saveFS();
+  notifyFSListeners();
+  return text;
+}
+
+function isParentDir(p) {
+  const i = p.lastIndexOf('/');
+  if (i <= 0) return true;
+  const parent = p.slice(0, i) || '/';
+  return OS.fs.dirs.includes(parent);
+}
+
+function mkdir(path) {
+  const p = normalizePath(path, '/');
+  if (p === '/') return false;
+  const parent = p.slice(0, p.lastIndexOf('/')) || '/';
+  if (!OS.fs.dirs.includes(parent)) return false;
+  if (OS.fs.dirs.includes(p) || OS.fs.files[p]) return false;
+  OS.fs.dirs.push(p);
+  saveFS();
+  notifyFSListeners();
+  return true;
+}
+
+function removePath(path) {
+  const p = normalizePath(path, '/');
+  if (p === '/') return false;
+  const prefix = p + '/';
+  const hadFile = Object.prototype.hasOwnProperty.call(OS.fs.files, p);
+  const hadDir = OS.fs.dirs.includes(p);
+  if (!hadFile && !hadDir) return false;
+  for (const f of Object.keys(OS.fs.files)) if (f === p || f.startsWith(prefix)) delete OS.fs.files[f];
+  OS.fs.dirs = OS.fs.dirs.filter((d) => d !== p && !d.startsWith(prefix));
+  saveFS();
+  notifyFSListeners();
+  return true;
+}
+
+function copyPath(src, dst) {
+  const s = normalizePath(src, '/');
+  const d = normalizePath(dst, '/');
+  const meta = OS.fs.files[s];
+  if (!meta) return false;
+  if (OS.fs.files[d] || OS.fs.dirs.includes(d)) return false;
+  OS.fs.files[d] = { content: meta.content, updated: meta.updated || Date.now() };
+  saveFS();
+  notifyFSListeners();
+  return true;
+}
+
+function movePath(src, dst) {
+  const s = normalizePath(src, '/');
+  const d = normalizePath(dst, '/');
+  if (s === d) return true;
+  const meta = OS.fs.files[s];
+  if (meta) {
+    if (OS.fs.files[d] || OS.fs.dirs.includes(d)) return false;
+    OS.fs.files[d] = meta;
+    delete OS.fs.files[s];
+    saveFS();
+    notifyFSListeners();
+    return true;
+  }
+  if (OS.fs.dirs.includes(s)) {
+    const prefix = s + '/';
+    for (const d0 of OS.fs.dirs) {
+      if (d0 === s) continue;
+      if (d0.startsWith(prefix)) {
+        const rel = d0.slice(s.length);
+        const nd = d.replace(/\/+$/, '') + rel;
+        if (!OS.fs.dirs.includes(nd)) OS.fs.dirs.push(nd);
+      }
+    }
+    OS.fs.dirs = OS.fs.dirs.filter((d0) => d0 !== s && !d0.startsWith(prefix));
+    saveFS();
+    notifyFSListeners();
+    return true;
+  }
+  return false;
+}
+
+function notifyFSListeners() {
+  for (const fn of OS.fsListeners) {
+    try { fn(); } catch (e) { console.warn(e); }
+  }
+}
+
+function fsUsage() {
+  let bytes = 0;
+  for (const meta of Object.values(OS.fs.files)) bytes += new TextEncoder().encode(meta.content || '').length;
+  for (const d of OS.fs.dirs) bytes += 32;
+  return bytes;
+}
+
+function refreshFileManagers() {
+  for (const fn of OS.fsListeners) {
+    try { fn(); } catch (e) { console.warn(e); }
+  }
+}
+
+/* ------------------------------------------------------------- windows/app */
+const windowsLayer = $('#windowsLayer');
+const startMenu = $('#startMenu');
+const startAppsEl = $('#startApps');
+const taskbarApps = $('#taskbarApps');
+const osStatus = $('#osStatus');
+const osStatusText = $('#osStatusText');
+const tbMetrics = $('#tbMetrics');
+const taskQsim = $('#taskQsim');
+const taskClock = $('#taskClock');
+const clockEl = $('#clock');
+const bootEl = $('#boot');
+const bootBar = $('#bootBar');
+const bootStatus = $('#bootStatus');
+const bootMeta = $('#bootMeta');
+const toastEl = $('#toast');
+
+const appRegistry = new Map();
+let zTop = 20;
+let focusedWin = null;
+let toastTimer = null;
+let clockTimer = null;
+let schedulerTimer = null;
+
+function toast(msg, kind = '') {
+  toastEl.textContent = msg;
+  toastEl.className = `toast show ${kind}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toastEl.className = 'toast'; }, 2600);
+}
+
+function setStatus(text, kind = 'ok') {
+  osStatusText.textContent = text;
+  osStatus.className = `pill ${kind === 'ok' ? '' : kind}`;
+}
+
+function updateClock() {
+  const d = new Date();
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  const time = `${hh}:${mm}:${ss}`;
+  if (clockEl) clockEl.textContent = time;
+  if (taskClock) taskClock.textContent = `${hh}:${mm}`;
+}
+
+function updateTaskMetrics() {
+  const used = OS.processes.reduce((a, p) => a + (p.mem || 0), 0);
+  const memPct = clamp(used / OS_MEM, 0, 1);
+  const cpu = clamp(Math.round(8 + (OS.tickId % 9) * 4 + memPct * 22 + (QMIN.last ? 6 : 0)), 0, 99);
+  if (tbMetrics) tbMetrics.textContent = `cpu ${cpu}% · mem ${(used / (1024 * 1024)).toFixed(3)} / ${(OS_MEM / (1024 * 1024)).toFixed(0)} MB`;
+  if (taskQsim) taskQsim.textContent = `${QMIN.calls} calls · ${fmtMs(QMIN.last ? QMIN.last.dt : 0)}`;
+}
+
+function renderTaskbar() {
+  if (!taskbarApps) return;
+  taskbarApps.innerHTML = OS.windows
+    .map((w) => {
+      const active = focusedWin === w && !w.minimized;
+      const mini = w.minimized ? ' minimized' : '';
+      return `<button class="task-app${active ? ' active' : ''}${w.app.kind === 'shell' ? '' : ' other'}${mini}" data-win="${w.id}" title="${esc(w.app.label || w.app.name)}">
+        <span class="ta-dot"></span><span>${esc(w.app.label || w.app.name)}</span>
+      </button>`;
+    })
+    .join('');
+  updateTaskMetrics();
+}
+
+function focusWindow(win) {
+  if (!win) return;
+  if (win.minimized) {
+    win.minimized = false;
+    win.el.classList.remove('minimized');
+  }
+  for (const w of OS.windows) w.el.classList.toggle('focused', w === win);
+  focusedWin = win;
+  zTop += 1;
+  win.el.style.zIndex = String(zTop);
+  renderTaskbar();
+  if (typeof win.onFocus === 'function') {
+    try { win.onFocus(); } catch (e) { /* ignore */ }
+  }
+}
+
+function minimizeWindow(win) {
+  if (!win) return;
+  win.minimized = true;
+  win.el.classList.add('minimized');
+  if (focusedWin === win) focusedWin = null;
+  renderTaskbar();
+}
+
+function removeWindow(win) {
+  if (!win) return;
+  const i = OS.windows.indexOf(win);
+  if (i >= 0) OS.windows.splice(i, 1);
+  if (win.el && win.el.parentNode) win.el.parentNode.removeChild(win.el);
+  if (focusedWin === win) focusedWin = null;
+  if (OS.qminskyApp === win.app) OS.qminskyApp = null;
+  if (OS.sysinfoApp === win.app) OS.sysinfoApp = null;
+  renderTaskbar();
+}
+
+function terminateProcess(pid, opts = {}) {
+  const p = OS.processes.find((x) => x.pid === pid);
+  if (!p) return false;
+  if (p.pid <= 2 && !opts.force) {
+    toast('refusing to kill the init/shell process', 'error');
+    return false;
+  }
+  p.state = 'terminated';
+  const win = OS.windows.find((w) => w.id === p.windowId);
+  if (win) {
+    removeWindow(win);
+    if (win.app && win.app.destroy) {
+      try { win.app.destroy(); } catch (e) { console.warn(e); }
+    }
+  } else if (p.app && p.app.destroy) {
+    try { p.app.destroy(); } catch (e) { console.warn(e); }
+  }
+  p.app = null;
+  return true;
+}
+
+function closeWindow(win) {
+  if (!win || !win.el || win.el.parentNode !== windowsLayer) return;
+  const app = win.app;
+  if (app && app.proc && app.proc.state !== 'terminated') terminateProcess(app.proc.pid, { force: true });
+  else if (app && app.destroy) {
+    try { app.destroy(); } catch (e) { console.warn(e); }
+  }
+  removeWindow(win);
+}
+
+class Window {
+  constructor(app, opts = {}) {
+    this.id = ++OS.windowSeq;
+    this.app = app;
+    this.minimized = false;
+    this.maximized = false;
+    this.prevRect = null;
+    this.onFocus = opts.onFocus || null;
+    this.el = document.createElement('div');
+    this.el.className = 'window';
+    this.el.dataset.win = String(this.id);
+    this.el.innerHTML = `
+      <div class="titlebar">
+        <div class="win-dots">
+          <button class="win-dot min" type="button" title="Minimize">_</button>
+          <button class="win-dot max" type="button" title="Maximize">▢</button>
+          <button class="win-dot close" type="button" title="Close">×</button>
+        </div>
+        <div class="win-title"><span style="color:var(--cyan);margin-right:6px">${esc(app.icon || '▪')}</span>${esc(app.label || app.name)}</div>
+      </div>
+      <div class="window-body"></div>
+    `;
+    this.body = this.el.querySelector('.window-body');
+    this.titlebar = this.el.querySelector('.titlebar');
+    this.makeControls();
+    this.makeDraggable();
+    this.el.addEventListener('pointerdown', () => focusWindow(this), true);
+  }
+  makeControls() {
+    const min = this.el.querySelector('.win-dot.min');
+    const max = this.el.querySelector('.win-dot.max');
+    const close = this.el.querySelector('.win-dot.close');
+    min.addEventListener('click', (e) => { e.stopPropagation(); minimizeWindow(this); });
+    max.addEventListener('click', (e) => { e.stopPropagation(); this.toggleMaximize(); });
+    close.addEventListener('click', (e) => { e.stopPropagation(); closeWindow(this); });
+  }
+  toggleMaximize() {
+    if (this.maximized) {
+      const r = this.prevRect || { left: 40, top: 80, width: 720, height: 480 };
+      this.el.style.left = `${r.left}px`;
+      this.el.style.top = `${r.top}px`;
+      this.el.style.width = `${r.width}px`;
+      this.el.style.height = `${r.height}px`;
+      this.maximized = false;
+      this.prevRect = null;
+    } else {
+      this.prevRect = {
+        left: parseFloat(this.el.style.left) || 40,
+        top: parseFloat(this.el.style.top) || 80,
+        width: parseFloat(this.el.style.width) || 720,
+        height: parseFloat(this.el.style.height) || 480,
+      };
+      const w = Math.max(360, windowsLayer.clientWidth - 24);
+      const h = Math.max(240, windowsLayer.clientHeight - 44 - 64);
+      this.el.style.left = '12px';
+      this.el.style.top = '60px';
+      this.el.style.width = `${w}px`;
+      this.el.style.height = `${h}px`;
+      this.maximized = true;
+    }
+    focusWindow(this);
+  }
+  makeDraggable() {
+    let drag = null;
+    this.titlebar.addEventListener('pointerdown', (e) => {
+      if (e.target.closest('button')) return;
+      if (this.maximized) this.toggleMaximize();
+      const r = this.el.getBoundingClientRect();
+      drag = { x: e.clientX, y: e.clientY, left: r.left, top: r.top };
+      this.titlebar.setPointerCapture(e.pointerId);
+      focusWindow(this);
+    });
+    this.titlebar.addEventListener('pointermove', (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x;
+      const dy = e.clientY - drag.y;
+      let left = drag.left + dx;
+      let top = drag.top + dy;
+      left = clamp(left, -160, windowsLayer.clientWidth - 180);
+      top = clamp(top, 48, windowsLayer.clientHeight - 80);
+      this.el.style.left = `${left}px`;
+      this.el.style.top = `${top}px`;
+    });
+    const end = (e) => {
+      if (!drag) return;
+      drag = null;
+      try { this.titlebar.releasePointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    };
+    this.titlebar.addEventListener('pointerup', end);
+    this.titlebar.addEventListener('pointercancel', end);
+  }
+  place(opts = {}) {
+    const w = clamp(opts.width || this.app.defaultWidth || 720, 320, windowsLayer.clientWidth - 24);
+    const h = clamp(opts.height || this.app.defaultHeight || 480, 220, windowsLayer.clientHeight - 110);
+    const off = (OS.windowSeq % 5 - 2) * 22;
+    this.el.style.width = `${w}px`;
+    this.el.style.height = `${h}px`;
+    this.el.style.left = `${clamp(opts.left != null ? opts.left : (windowsLayer.clientWidth - w) / 2 + off, 12, windowsLayer.clientWidth - w - 12)}px`;
+    this.el.style.top = `${clamp(opts.top != null ? opts.top : 72 + (OS.windowSeq % 4) * 16, 52, windowsLayer.clientHeight - h - 12)}px`;
+  }
+  open(opts = {}) {
+    if (!OS.windows.includes(this)) OS.windows.push(this);
+    windowsLayer.appendChild(this.el);
+    this.place(opts);
+    if (typeof this.app.mount === 'function') this.app.mount(this.body, this);
+    this.onFocus = this.app.onFocus || null;
+    focusWindow(this);
+    renderTaskbar();
+    return this;
+  }
+}
+
+function launch(name, opts = {}) {
+  const def = appRegistry.get(name);
+  if (!def) return null;
+  if (OS.processes.some((p) => p.name === def.label && p.state !== 'terminated' && !opts.force)) {
+    const existing = OS.windows.find((w) => w.app && w.app.name === name && !w.minimized);
+    if (existing) { focusWindow(existing); return existing; }
+  }
+  const app = def.create(opts);
+  const proc = makeProcess({
+    name: def.label,
+    kind: def.kind || name,
+    app,
+    priority: def.priority || 0,
+    mem: def.baseMem || 500,
+  });
+  app.proc = proc;
+  app.name = name;
+  app.label = def.label;
+  app.icon = def.icon;
+  const win = new Window(app, opts).open(opts);
+  proc.windowId = win.id;
+  app.win = win;
+  if (name === 'qminsky') OS.qminskyApp = app;
+  if (name === 'sysinfo') OS.sysinfoApp = app;
+  renderTaskbar();
+  return win;
+}
+
+function makeProcess({ name, kind, app, priority = 0, mem = 500 }) {
+  const p = {
+    pid: ++OS.pidSeq,
+    name,
+    kind,
+    state: 'ready',
+    priority,
+    mem,
+    cpu: 0,
+    ticks: 0,
+    lastTick: 0,
+    windowId: 0,
+    app,
+  };
+  OS.processes.push(p);
+  return p;
+}
+
+function killProcess(pid, opts = {}) {
+  return terminateProcess(pid, opts);
+}
+
+/* ------------------------------------------------------------- boot UI */
+function setBoot(pct, msg, meta) {
+  if (bootBar) bootBar.style.width = `${clamp(pct, 0, 1) * 100}%`;
+  if (bootStatus) bootStatus.textContent = msg;
+  if (bootMeta) bootMeta.textContent = meta || '';
+}
+
+function startClock() {
+  updateClock();
+  if (clockTimer) clearInterval(clockTimer);
+  clockTimer = setInterval(updateClock, 1000);
+}
+
+function startScheduler() {
+  if (schedulerTimer) clearInterval(schedulerTimer);
+  schedulerTimer = setInterval(() => schedulerTick(++OS.tickId), 100);
+}
+
+/* ------------------------------------------------------------- shell */
+function tokenize(s) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (quote) {
+      if (c === quote) quote = null;
+      else cur += c;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (/\s/.test(c)) {
+      if (cur) { out.push(cur); cur = ''; }
+    } else {
+      cur += c;
+    }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+class Shell {
+  constructor({ cwd = '/', history = [] } = {}) {
+    this.cwd = normalizePath(cwd, '/');
+    this.history = history.slice();
+    this.historyIdx = this.history.length;
+    this.proc = null;
+    this.pid = 0;
+    this.win = null;
+    this.output = null;
+    this.input = null;
+    this.onFocus = null;
+  }
+  prompt() { return `qminsky:${this.cwd}$ `; }
+  mount(body, win) {
+    this.win = win;
+    body.innerHTML = `
+      <div class="terminal">
+        <div class="terminal-output"></div>
+        <div class="terminal-input-row">
+          <span class="terminal-prompt"></span>
+          <input class="terminal-input" autocomplete="off" spellcheck="false" aria-label="QMinSky shell command" />
+          <span class="terminal-hint">Enter run · ↑ history · clear</span>
+        </div>
+      </div>
+    `;
+    this.output = $('.terminal-output', body);
+    this.input = $('.terminal-input', body);
+    this.promptEl = $('.terminal-prompt', body);
+    this.promptEl.textContent = this.prompt();
+    this.input.addEventListener('keydown', (e) => this.onKey(e));
+    body.addEventListener('pointerdown', () => this.input.focus());
+    this.onFocus = () => this.input.focus();
+    if (win) win.onFocus = () => this.input.focus();
+    this.printWelcome();
+    this.input.focus();
+  }
+  printWelcome() {
+    this.printLine('QMinSky OS 1.0 — browser VM · qsim scheduler · qminsky control plane', 'ok');
+    this.printLine('Type help for commands. The qsim is a classical SVL/WASM statevector simulator, not hardware.', 'dim');
+    this.printLine('Files persist in localStorage. Try: qgrep quantum · qsim · qnn train · qnn text · help', 'dim');
+    this.printLine('');
+  }
+  printLine(text, cls = 'out') {
+    if (!this.output) return;
+    const d = document.createElement('div');
+    d.className = `term-line ${cls}`;
+    d.textContent = text;
+    this.output.appendChild(d);
+    this.output.scrollTop = this.output.scrollHeight;
+  }
+  onKey(e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const line = this.input.value;
+      this.input.value = '';
+      if (!line.trim()) { this.input.focus(); return; }
+      this.printLine(this.prompt() + line, 'cmd');
+      this.history.push(line);
+      if (this.history.length > 120) this.history.shift();
+      this.historyIdx = this.history.length;
+      if (line.trim() === 'clear') {
+        this.output.innerHTML = '';
+      } else {
+        const out = this.execute(line);
+        for (const l of out) this.printLine(l.text, l.cls || 'out');
+      }
+      this.input.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      if (this.historyIdx > 0) {
+        this.historyIdx -= 1;
+        this.input.value = this.history[this.historyIdx] || '';
+      }
+    } else if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      if (this.historyIdx < this.history.length - 1) {
+        this.historyIdx += 1;
+        this.input.value = this.history[this.historyIdx] || '';
+      } else {
+        this.historyIdx = this.history.length;
+        this.input.value = '';
+      }
+    }
+  }
+  execute(line) {
+    const raw = String(line || '').trim();
+    if (!raw) return [];
+    let cmdPart = raw;
+    let redirectPath = null;
+    let append = false;
+    const m = raw.match(/^([\s\S]*?)(>>|>)([\s\S]*)$/);
+    if (m) {
+      cmdPart = m[1].trim();
+      redirectPath = m[3].trim();
+      append = m[2] === '>>';
+      if (!redirectPath) return [{ text: 'qminsky: redirection target missing', cls: 'err' }];
+    }
+    const tokens = tokenize(cmdPart);
+    const cmd = tokens[0] || '';
+    const handler = OS.commands[cmd];
+    if (!handler) return [{ text: `qminsky: ${cmd}: command not found (try help)`, cls: 'err' }];
+    let out;
+    try {
+      out = handler(tokens, this, redirectPath, append) || [];
+    } catch (err) {
+      return [{ text: `qminsky: ${err && err.message ? err.message : err}`, cls: 'err' }];
+    }
+    if (out && (out.__qnnAsync || out.__llmAsync)) return [];
+    if (redirectPath) {
+      const text = out.map((l) => l.text).join('\n') + (out.length ? '\n' : '');
+      writeFile(redirectPath, text, append);
+      return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }];
+    }
+    return Array.isArray(out) ? out : [{ text: String(out), cls: 'out' }];
+  }
+  run(line) {
+    const out = this.execute(line);
+    for (const l of out) this.printLine(l.text, l.cls || 'out');
+    return out;
+  }
+}
+
+/* ------------------------------------------------------------- commands */
+const L = (text, cls = 'out') => ({ text: String(text), cls });
+
+const HELP = {
+  help: 'list commands',
+  man: 'show command help: man <command>',
+  ls: 'list a directory: ls [-l] [path]',
+  cd: 'change directory: cd <path>',
+  pwd: 'print working directory',
+  cat: 'print a file: cat <path>',
+  echo: 'write text: echo <text> > <path>  (>> appends)',
+  mkdir: 'make a directory: mkdir <path>',
+  touch: 'make an empty file: touch <path>',
+  rm: 'remove a file or directory: rm <path>',
+  cp: 'copy a file: cp <src> <dst>',
+  mv: 'move or rename: mv <src> <dst>',
+  find: 'find filenames: find <name>',
+  qfind: 'Grover filename search: qfind <name>',
+  qgrep: 'Grover word search: qgrep <word>',
+  fetch: 'fetch an http(s) URL through the host: fetch <url>',
+  browser: 'fetch a page and print its title/text/links: browser <url>',
+  gui: 'open the graphical browser: gui [url]',
+   ssh: 'open an SSH terminal: ssh [user@]host[:port] [keyfile] (key in ~/.ssh)',
+  vnc: 'open a VNC viewer: vnc [host] [port] (default 127.0.0.1:5900)',
+  qnn: 'train a QNN from the shell: qnn train [dataset] [layers] [samples] [lr] [restarts] or qnn text [file] [ctx] [qubits] [layers] [steps] [restarts] (qnn open | qnn help)',
+  llm: 'train/sample a tiny GPT from the shell: llm train [file] [steps] [dModel] [layers] | llm sample [prompt] [n] | llm help',
+  qsim: 'run one scheduler tick and show the qsim branch table',
+  top: 'process table and the last scheduler decisions',
+  ps: 'process table',
+  kill: 'terminate a process: kill <pid|name>',
+  mem: 'OS and qsim memory: mem',
+  free: 'alias for mem',
+  df: 'filesystem usage',
+  sync: 'persist the filesystem to localStorage',
+  reboot: 'reboot the VM (reload)',
+  shutdown: 'power off the VM',
+  resetfs: 'clear the filesystem and reboot',
+  whoami: 'current user: root',
+  date: 'current date and time',
+  uptime: 'time since boot',
+  calc: 'open the calculator',
+  editor: 'open the editor: editor <path>',
+  snake: 'open the snake game',
+  files: 'open the file manager',
+  tasks: 'open the task manager / sysinfo',
+  qminsky: 'open the live QMinSky panel',
+  terminal: 'open a new terminal',
+  exit: 'the shell is your session; use shutdown to power off',
+  clear: 'clear the terminal',
+};
+
+function psLines() {
+  return OS.processes
+    .filter((p) => p.state !== 'terminated')
+    .slice()
+    .sort((a, b) => a.pid - b.pid)
+    .map((p) => {
+      const sel = OS.lastRec && OS.lastRec.selectedPid === p.pid ? ' *' : '';
+      return `PID ${String(p.pid).padStart(2)}  ${p.state.padEnd(8)} prio ${String(p.priority).padStart(2)}  mem ${(p.mem / 1024).toFixed(0).padStart(4)}KB  cpu ${String(p.cpu).padStart(3)}  tick ${String(p.ticks).padStart(3)}  ${p.name}${sel}`;
+    });
+}
+
+function processMemUsed() {
+  return OS.processes.reduce((a, p) => a + (p.mem || 0), 0);
+}
+
+function firstShell() {
+  return OS.shells.find((s) => s.proc && s.proc.state !== 'terminated') || null;
+}
+
+function fmtBytes(b) {
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 * 1024) return `${(b / 1024).toFixed(1)} KB`;
+  return `${(b / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function qfindSearch(query) {
+  const q = String(query).split('/').pop().toLowerCase();
+  const raw = [];
+  const seen = new Set();
+  const addEntry = (path, kind) => {
+    const name = path.split('/').filter(Boolean).pop() || '/';
+    const key = name.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    raw.push({ h: hash31(key), name, path, kind });
+  };
+  for (const d of OS.fs.dirs) addEntry(d, 'dir');
+  for (const f of Object.keys(OS.fs.files)) addEntry(f, 'file');
+  raw.sort((a, b) => a.path.localeCompare(b.path));
+  const indexed = raw.slice(0, 256);
+  const target = hash31(q);
+  const used = new Set(indexed.map((e) => e.h));
+  let pad = 0;
+  while (indexed.length < 256) {
+    const h = hash31('qfind:pad:' + pad);
+    pad++;
+    if (used.has(h) || h === target) continue;
+    used.add(h);
+    indexed.push({ h, name: '', path: '', kind: 'pad' });
+  }
+  const hashes = indexed.map((e) => e.h);
+  const targetIdx = hashes.indexOf(target);
+  if (targetIdx < 0) {
+    return {
+      query: q,
+      entries: indexed,
+      realEntries: raw.length,
+      target,
+      targetIdx,
+      index: -1,
+      candidate: null,
+      verified: false,
+      iters: 0,
+      pTarget: 0,
+      top: [],
+      dt: 0,
+      notFound: true,
+    };
+  }
+  const iters = Math.floor((Math.PI / 4) * Math.sqrt(hashes.length));
+  const res = groverSearch(hashes, target, iters);
+  const candidate = indexed[res.index];
+  const verified = !!candidate && candidate.kind !== 'pad' && candidate.name.toLowerCase() === q;
+  return {
+    query: q,
+    entries: indexed,
+    realEntries: raw.length,
+    target,
+    targetIdx,
+    index: res.index,
+    candidate,
+    verified,
+    iters,
+    pTarget: targetIdx >= 0 ? res.amps[targetIdx] ** 2 : 0,
+    top: (() => {
+      const order = res.amps.map((a, i) => ({ i, p: a * a })).sort((a, b) => b.p - a.p).slice(0, 5);
+      return order.map((x) => ({ index: x.i, p: x.p, word: indexed[x.i] ? indexed[x.i].name : '' }));
+    })(),
+    dt: res.dt,
+  };
+}
+
+function qgrepSearch(query) {
+  const q = query.toLowerCase().trim();
+  if (!q) return { error: 'empty query' };
+  const entries = [];
+  const seen = new Map();
+  for (const path of Object.keys(OS.fs.files)) {
+    for (const w of wordsOf(OS.fs.files[path].content || '')) {
+      if (seen.has(w)) continue;
+      seen.set(w, path);
+      entries.push({ h: hash31(w), word: w, file: path });
+      if (entries.length >= 256) break;
+    }
+    if (entries.length >= 256) break;
+  }
+  entries.sort((a, b) => a.word.localeCompare(b.word));
+  const target = hash31(q);
+  const hashes = entries.map((e) => e.h);
+  const iters = Math.floor((Math.PI / 4) * Math.sqrt(hashes.length));
+  const res = groverSearch(hashes, target, iters);
+  const candidate = entries[res.index];
+  const targetIdx = hashes.indexOf(target);
+  const verified = !!candidate && candidate.word === q;
+  const top = res.amps
+    .map((a, i) => ({ i, p: a * a }))
+    .sort((a, b) => b.p - a.p)
+    .slice(0, 5)
+    .map((x) => ({ index: x.i, p: x.p, word: entries[x.i] ? entries[x.i].word : '' }));
+  let snippet = '';
+  if (verified && candidate) {
+    const content = OS.fs.files[candidate.file] ? OS.fs.files[candidate.file].content : '';
+    const lines = content.split('\n');
+    const idx = lines.findIndex((l) => l.toLowerCase().includes(q));
+    snippet = idx >= 0 ? lines[idx].trim().slice(0, 220) : '';
+  }
+  return {
+    query: q,
+    count: entries.length,
+    target,
+    targetIdx,
+    index: res.index,
+    candidate,
+    verified,
+    iters,
+    pTarget: targetIdx >= 0 ? res.amps[targetIdx] ** 2 : 0,
+    top,
+    dt: res.dt,
+    file: candidate ? candidate.file : '',
+    snippet,
+  };
+}
+
+/* ------------------------------------------------------------- host fetch */
+/*
+ * The SVL module owns the HTTP/1.1 exchange; this host proxy owns DNS/TCP/TLS
+ * and the upstream connection.  The page cannot open sockets, so it asks
+ * /proxy?url=... for the raw upstream response and the SVL wasm parses it.
+ */
+const FETCH_BODY_LIMIT = 4000;
+
+function fetchCommand(args, sh) {
+  const url = (args[1] || '').trim();
+  if (!url) return [L('usage: fetch <http(s) url>', 'warn')];
+  if (!/^https?:\/\//i.test(url)) return [L(`fetch: unsupported scheme in '${url}' (only http/https through the host)`, 'err')];
+  if (typeof SvlFetch === 'undefined') return [L('fetch: svl_fetch.js failed to load', 'err')];
+  sh.printLine(`fetch ${url}`, 'dim');
+  sh.printLine('  via host proxy (SVL owns the protocol)', 'dim');
+  fetchRun(url, sh);
+  return { __llmAsync: true };
+}
+
+async function fetchRun(url, sh) {
+  const t0 = performance.now();
+  let r;
+  try {
+    r = await SvlFetch.runFetch(url);
+  } catch (err) {
+    sh.printLine(`fetch: ${err && err.message ? err.message : err}`, 'err');
+    return;
+  }
+  const out = String(r.output || '');
+  const ms = Math.round(performance.now() - t0);
+  const bi = out.indexOf('BODY:');
+  const head = (bi >= 0 ? out.slice(0, bi) : out).trim();
+  const body = bi >= 0 ? out.slice(bi + 4).replace(/^\n/, '') : '';
+  if (r.rc !== 0 || /^FETCH FAIL/.test(head)) {
+    sh.printLine(head || 'fetch failed', 'err');
+    return;
+  }
+  sh.printLine(`${head}  ·  ${ms} ms`, 'ok');
+  if (body.length > FETCH_BODY_LIMIT) {
+    sh.printLine(body.slice(0, FETCH_BODY_LIMIT) + `\n… [${body.length - FETCH_BODY_LIMIT} more chars]`, 'out');
+  } else {
+    sh.printLine(body.replace(/\n$/, ''), 'out');
+  }
+}
+
+/* ------------------------------------------------------------- SVL browser */
+/*
+ * browser <url> — fetch through the host proxy and run the SVL browser engine
+ * (browser.svl -> browser.wasm), which owns response framing and HTML
+ * extraction.  The transcript is printed as title/text/links.
+ */
+function guiCommand(tokens, sh) {
+  const url = tokens[1] || '';
+  if (url && !/^https?:\/\//i.test(url)) return [L(`gui: unsupported scheme in '${url}' (only http/https)`, 'err')];
+  const existing = OS.windows.find((w) => w.app && w.app.name === 'browser' && !w.minimized);
+  if (url && existing && typeof existing.app.load === 'function') {
+    existing.app.load(url);
+    focusWindow(existing);
+    return [L(`gui ${url}`, 'dim')];
+  }
+  if (!url && existing) { focusWindow(existing); return [L('gui: focused the open browser', 'dim')]; }
+  const w = launch('browser', url ? { url } : {});
+  if (!w) return [L('gui: browser app unavailable', 'err')];
+  return [L(`gui ${url || ''}`, 'dim')];
+}
+
+function sshCommand(tokens, sh) {
+  const target = (tokens[1] || '').trim();
+  const key = (tokens[2] || '').trim();
+  if (!target) return [L('usage: ssh [user@]host[:port] [keyfile]', 'warn')];
+  if (/[^\w@.:\[\]-]/.test(target)) return [L(`ssh: bad target '${target}'`, 'err')];
+  const w = launch('ssh', { target, key, autostart: true });
+  if (!w) return [L('ssh: SSH app unavailable', 'err')];
+  return [L(`ssh ${target}`, 'dim')];
+}
+
+function browserCommand(args, sh) {
+  const url = (args[1] || '').trim();
+  if (!url) return [L('usage: browser <http(s) url>', 'warn')];
+  if (!/^https?:\/\//i.test(url)) return [L(`browser: unsupported scheme in '${url}' (only http/https through the host)`, 'err')];
+  if (typeof SvlBrowser === 'undefined') return [L('browser: svl_browser.js failed to load', 'err')];
+  sh.printLine(`browser ${url}`, 'dim');
+  sh.printLine('  via host proxy (SVL owns the parsing)', 'dim');
+  browserRun(url, sh);
+  return { __llmAsync: true };
+}
+
+async function browserRun(url, sh) {
+  const t0 = performance.now();
+  let r;
+  try {
+    r = await SvlBrowser.runFetch(url);
+  } catch (err) {
+    sh.printLine(`browser: ${err && err.message ? err.message : err}`, 'err');
+    return;
+  }
+  const out = String(r.output || '');
+  const ms = Math.round(performance.now() - t0);
+  if (r.rc !== 0) {
+    sh.printLine(out.trim() || `browser failed (rc ${r.rc})`, 'err');
+    return;
+  }
+  for (const ln of out.split('\n')) {
+    if (!ln) continue;
+    if (ln.startsWith('STATUS ')) sh.printLine(ln.replace(/^STATUS /, 'status '), 'cyan');
+    else if (ln.startsWith('TITLE ')) sh.printLine('title: ' + ln.slice(6), 'ok');
+    else if (ln.startsWith('TEXT ')) sh.printLine(ln.slice(5), 'out');
+    else if (ln.startsWith('LINK ')) sh.printLine(ln, 'hl');
+    else if (ln.startsWith('LINKEXT ')) sh.printLine('  ' + ln.slice(8), 'dim');
+    else if (ln === 'END') sh.printLine(`— ${ms} ms`, 'dim');
+  }
+}
+
+Object.assign(OS.commands, {
+  help: () => [
+    L('QMinSky OS commands', 'ok'),
+    L('──────────────────────────────────────────────────────────────', 'dim'),
+    ...Object.entries(HELP).map(([k, v]) => L(`  ${k.padEnd(12)} ${v}`)),
+    L('──────────────────────────────────────────────────────────────', 'dim'),
+    L('qgrep uses the compiled Grover kernel; qsim shows the live scheduler.', 'dim'),
+  ],
+  man: (tokens) => {
+    const cmd = tokens[1];
+    if (!cmd) return [L('usage: man <command>', 'warn')];
+    if (!HELP[cmd]) return [L(`no manual entry for ${cmd}`, 'err')];
+    return [L(cmd, 'cyan'), L(HELP[cmd])];
+  },
+  ls: (tokens, sh) => {
+    const long = tokens.includes('-l') || tokens.includes('-la');
+    const pathToken = tokens.slice(1).find((t) => !t.startsWith('-')) || sh.cwd;
+    const p = normalizePath(pathToken, sh.cwd);
+    const exists = !!OS.fs.files[p] || OS.fs.dirs.includes(p);
+    if (!exists) return [L(`qminsky: ls: cannot access '${p}': no such file or directory`, 'err')];
+    const entries = listDir(p);
+    if (!entries.length) return [L(`${p} (empty)`, 'dim')];
+    const out = [];
+    if (long) {
+      out.push(L('TYPE  SIZE  MODIFIED  NAME'));
+      for (const e of entries) {
+        const size = e.type === 'dir' ? '<dir>' : fmtBytes(e.size);
+        const date = e.updated ? new Date(e.updated).toLocaleString() : '';
+        out.push(L(`${e.type === 'dir' ? 'd' : '-'}      ${size.padEnd(8)} ${date.padEnd(24)} ${e.name}`));
+      }
+    } else {
+      out.push(L(entries.map((e) => e.name).join('  ')));
+    }
+    return out;
+  },
+  cd: (tokens, sh) => {
+    if (!tokens[1]) return [L(`qminsky: cd: missing path`, 'err')];
+    const p = normalizePath(tokens[1], sh.cwd);
+    if (OS.fs.files[p]) return [L(`qminsky: cd: ${p}: not a directory`, 'err')];
+    if (!listDir(p).length && !OS.fs.files[p] && !OS.fs.dirs.includes(p)) {
+      // allow cd into a path that will be created by a later write? no
+      if (!OS.fs.dirs.includes(p) && !OS.fs.files[p]) return [L(`qminsky: cd: ${p}: no such file or directory`, 'err')];
+    }
+    sh.cwd = p;
+    if (sh.promptEl) sh.promptEl.textContent = sh.prompt();
+    return [];
+  },
+  pwd: (tokens, sh) => [L(sh.cwd)],
+  cat: (tokens, sh) => {
+    const p = normalizePath(tokens[1] || sh.cwd, sh.cwd);
+    const meta = OS.fs.files[p];
+    if (!meta) return [L(`qminsky: cat: ${p}: no such file`, 'err')];
+    const text = String(meta.content || '');
+    if (!text) return [L(`(${p} is empty)`)];
+    return text.split('\n').map((l) => L(l));
+  },
+  echo: (tokens) => [L(tokens.slice(1).join(' '))],
+  mkdir: (tokens, sh) => {
+    if (!tokens[1]) return [L('qminsky: mkdir: missing path', 'err')];
+    const p = normalizePath(tokens[1], sh.cwd);
+    if (mkdir(p)) return [L(`mkdir: ${p}`, 'ok')];
+    return [L(`qminsky: mkdir: ${p}: cannot create`, 'err')];
+  },
+  touch: (tokens, sh) => {
+    if (!tokens[1]) return [L('qminsky: touch: missing path', 'err')];
+    const p = normalizePath(tokens[1], sh.cwd);
+    const meta = OS.fs.files[p];
+    if (meta) {
+      meta.updated = Date.now();
+      saveFS();
+      notifyFSListeners();
+      return [L(`touch: ${p}`, 'ok')];
+    }
+    writeFile(p, '');
+    return [L(`touch: ${p}`, 'ok')];
+  },
+  rm: (tokens, sh) => {
+    if (!tokens[1]) return [L('qminsky: rm: missing path', 'err')];
+    const p = normalizePath(tokens[1], sh.cwd);
+    if (p === '/') return [L('qminsky: rm: refusing to remove /', 'err')];
+    if (removePath(p)) return [L(`removed ${p}`, 'ok')];
+    return [L(`qminsky: rm: ${p}: no such file or directory`, 'err')];
+  },
+  cp: (tokens, sh) => {
+    if (tokens.length < 3) return [L('usage: cp <src> <dst>', 'err')];
+    const s = normalizePath(tokens[1], sh.cwd);
+    const d = normalizePath(tokens[2], sh.cwd);
+    if (copyPath(s, d)) return [L(`copied ${s} -> ${d}`, 'ok')];
+    return [L(`qminsky: cp: cannot copy ${s}`, 'err')];
+  },
+  mv: (tokens, sh) => {
+    if (tokens.length < 3) return [L('usage: mv <src> <dst>', 'err')];
+    const s = normalizePath(tokens[1], sh.cwd);
+    const d = normalizePath(tokens[2], sh.cwd);
+    if (movePath(s, d)) return [L(`moved ${s} -> ${d}`, 'ok')];
+    return [L(`qminsky: mv: cannot move ${s}`, 'err')];
+  },
+  find: (tokens, sh) => {
+    const q = (tokens[1] || '').toLowerCase();
+    const out = [];
+    for (const d of OS.fs.dirs) if (d.toLowerCase().includes(q)) out.push(L(d));
+    for (const f of Object.keys(OS.fs.files)) if (f.toLowerCase().includes(q)) out.push(L(f));
+    if (!out.length) out.push(L('no matches', 'dim'));
+    return out;
+  },
+  qfind: (tokens) => {
+    if (!tokens[1]) return [L('usage: qfind <name>', 'err')];
+    const r = qfindSearch(tokens[1]);
+    if (!r.candidate) return [L(`qfind: no candidate for ${tokens[1]}`, 'err')];
+    const out = [
+      L(`qfind ${r.query || tokens[1]}`, 'ok'),
+      L(`  real: ${r.realEntries}   table: ${r.entries.length}   target: ${shortHex(r.target)}   iters: ${r.iters}   qsim: ${fmtMs(r.dt)}`, 'dim'),
+      L(`  candidate: ${r.index}  ${r.candidate.kind}  ${r.candidate.path}`, r.verified ? 'ok' : 'warn'),
+      L(`  verified: ${r.verified ? 'yes (exact filename match)' : 'NO — falling back to classical scan'}`, r.verified ? 'ok' : 'err'),
+      L(`  p_target: ${r.pTarget.toFixed(6)}`, 'dim'),
+    ];
+    if (!r.verified) {
+      const hit = r.entries.find((e) => e.name.toLowerCase().includes(tokens[1].toLowerCase()));
+      if (hit) out.push(L(`  classical hit: ${hit.path}`, 'amber'));
+    }
+    return out;
+  },
+  qgrep: (tokens) => {
+    if (!tokens[1]) return [L('usage: qgrep <word>', 'err')];
+    const r = qgrepSearch(tokens[1]);
+    if (r.error) return [L(`qgrep: ${r.error}`, 'err')];
+    const out = [
+      L(`qgrep ${r.query}`, 'ok'),
+      L(`  index: ${r.count} unique words   target: ${shortHex(r.target)}   iters: ${r.iters}   qsim: ${fmtMs(r.dt)}`, 'dim'),
+      L(`  candidate: ${r.index}  ${r.candidate ? r.candidate.file : '—'}`, r.verified ? 'ok' : 'warn'),
+      L(`  verified: ${r.verified ? 'yes (index word matches query)' : 'NO — falling back to classical scan'}`, r.verified ? 'ok' : 'err'),
+      L(`  p_target: ${r.pTarget.toFixed(6)}`, 'dim'),
+    ];
+    if (r.verified) {
+      out.push(L(`  file: ${r.file}`, 'cyan'));
+      if (r.snippet) out.push(L(`  > ${r.snippet}`, 'out'));
+    } else {
+      const hit = Object.entries(OS.fs.files).find(([p, m]) => wordsOf(m.content || '').includes(r.query));
+      if (hit) out.push(L(`  classical hit: ${hit[0]}`, 'amber'));
+      else out.push(L('  not found in the indexed words', 'warn'));
+    }
+    return out;
+  },
+  fetch: (tokens, sh) => fetchCommand(tokens, sh),
+  browser: (tokens, sh) => browserCommand(tokens, sh),
+  gui: (tokens, sh) => guiCommand(tokens, sh),
+  ssh: (tokens, sh) => sshCommand(tokens, sh),
+  qsim: (tokens, sh) => {
+    const rec = schedulerTick(++OS.tickId, true);
+    if (!rec) return [L('no runnable processes', 'warn')];
+    const out = [
+      L(`qsim tick ${rec.step}  pc ${rec.pc}  reg ${rec.reg}  ctr ${rec.ctr}  ctl ${rec.ctl}`, 'cyan'),
+      L(`  bp ${rec.bp}  ones ${rec.ones}  draw ${rec.draw}  dt ${fmtMs(rec.dt)}  calls ${rec.calls}`, 'dim'),
+      L('  q    p_qsim   thr     bit  cum%   process', 'dim'),
+    ];
+    for (let q = 0; q < rec.bp; q++) {
+      const name = OS.processes.find((p) => p.pid === (q === rec.sel ? rec.selectedPid : OS.processes.filter((x) => x.state !== 'terminated')[q]?.pid))?.name || '';
+      out.push(L(`  ${String(q).padEnd(2)}  ${(rec.p[q] * 100).toFixed(2).padStart(6)}%  ${String(rec.thrs[q]).padStart(5)}  ${rec.bits[q]}    ${(rec.cum[q] * 100).toFixed(1).padStart(5)}%   ${name}`, q === rec.sel ? 'hl' : 'out'));
+    }
+    out.push(L(`  selected: ${rec.selected} (pid ${rec.selectedPid})`, 'ok'));
+    return out;
+  },
+  top: (tokens, sh) => {
+    const out = [L('PID  STATE   PRIO  MEM(KB) CPU TICK  NAME', 'cyan'), ...psLines().map((l) => L(l))];
+    out.push(L('──────────────────────────────────────────────────────────────', 'dim'));
+    for (let i = 0; i < 3; i++) {
+      const rec = schedulerTick(++OS.tickId, true);
+      if (!rec) break;
+      out.push(L(`tick ${rec.step}  selected ${rec.selected}  pc ${rec.pc}  reg ${rec.reg}  ones ${rec.ones}  dt ${fmtMs(rec.dt)}`, i === 0 ? 'hl' : 'out'));
+    }
+    return out;
+  },
+  ps: (tokens, sh) => [L('PID  STATE   PRIO  MEM(KB) CPU TICK  NAME', 'cyan'), ...psLines().map((l) => L(l))],
+  kill: (tokens, sh) => {
+    if (!tokens[1]) return [L('usage: kill <pid|name>', 'err')];
+    let pid = Number(tokens[1]);
+    let target;
+    if (Number.isFinite(pid) && pid > 0) target = OS.processes.find((p) => p.pid === pid && p.state !== 'terminated');
+    if (!target) target = OS.processes.find((p) => p.name.toLowerCase() === tokens[1].toLowerCase() && p.state !== 'terminated');
+    if (!target) return [L(`kill: no such process: ${tokens[1]}`, 'err')];
+    if (target.pid <= 2) return [L(`kill: refusing to kill ${target.name} (pid ${target.pid})`, 'err')];
+    if (terminateProcess(target.pid, { quiet: true })) return [L(`killed ${target.name} (pid ${target.pid})`, 'ok')];
+    return [L(`kill: could not terminate ${target.name}`, 'err')];
+  },
+  mem: (tokens, sh) => {
+    const used = processMemUsed();
+    const qsimVM = (QSIM_PAGES + G_PAGES) * 64 * 1024;
+    return [
+      L(`OS RAM: ${fmtBytes(used)} / ${fmtBytes(OS_MEM)}  (${Math.round((used / OS_MEM) * 100)}%)`, 'ok'),
+      ...OS.processes.filter((p) => p.state !== 'terminated').map((p) => L(`  ${p.name.padEnd(14)} ${fmtBytes(p.mem)}`)),
+      L(`qsim VM: ${fmtBytes(qsimVM)} (${QSIM_PAGES} qsim pages + ${G_PAGES} grover pages)`, 'dim'),
+      L(`free OS RAM: ${fmtBytes(OS_MEM - used)}`, 'dim'),
+    ];
+  },
+  free: (tokens, sh) => OS.commands.mem(tokens, sh),
+  df: (tokens, sh) => {
+    const used = fsUsage();
+    const total = 1024 * 1024;
+    return [
+      L(`Filesystem      Size  Used  Available  Use%  Mounted on`, 'cyan'),
+      L(`/                ${fmtBytes(total)}  ${fmtBytes(used)}  ${fmtBytes(total - used)}  ${Math.round((used / total) * 100)}%  /`, 'out'),
+      L(`entries: ${Object.keys(OS.fs.files).length} files, ${OS.fs.dirs.length} directories`, 'dim'),
+    ];
+  },
+  sync: (tokens, sh) => {
+    const ok = saveFS();
+    return [L(ok ? 'filesystem synced to localStorage' : 'sync failed: localStorage quota', ok ? 'ok' : 'err')];
+  },
+  reboot: (tokens, sh) => {
+    saveFS();
+    setTimeout(() => location.reload(), 500);
+    return [L('rebooting QMinSky OS…', 'warn')];
+  },
+  shutdown: (tokens, sh) => {
+    OS.running = false;
+    if (schedulerTimer) clearInterval(schedulerTimer);
+    setBoot(1, 'QMinSky OS powered off', 'the qsim and qminsky control plane are idle');
+    if (bootEl) bootEl.classList.remove('gone');
+    return [L('shutdown complete', 'ok')];
+  },
+  resetfs: (tokens, sh) => {
+    try { localStorage.removeItem(FS_KEY); } catch (e) { /* ignore */ }
+    setTimeout(() => location.reload(), 400);
+    return [L('filesystem reset — reloading…', 'warn')];
+  },
+  whoami: () => [L('root')],
+  date: () => [L(new Date().toString())],
+  uptime: (tokens, sh) => [L(`up ${Math.floor((Date.now() - OS.startedAt) / 1000)} seconds`)],
+  calc: (tokens, sh) => {
+    launch('calculator');
+    return [L('opened calculator', 'ok')];
+  },
+  editor: (tokens, sh) => {
+    const p = normalizePath(tokens[1] || '/untitled.txt', sh.cwd);
+    launch('editor', { path: p });
+    return [L(`opened editor: ${p}`, 'ok')];
+  },
+  snake: (tokens, sh) => {
+    launch('snake');
+    return [L('opened snake', 'ok')];
+  },
+  files: (tokens, sh) => {
+    launch('filemanager');
+    return [L('opened file manager', 'ok')];
+  },
+  tasks: (tokens, sh) => {
+    launch('sysinfo');
+    return [L('opened task manager', 'ok')];
+  },
+  qminsky: (tokens, sh) => {
+    launch('qminsky');
+    return [L('opened QMinSky panel', 'ok')];
+  },
+  terminal: (tokens, sh) => {
+    const s = new Shell({ cwd: '/' });
+    const proc = makeProcess({ name: 'shell', kind: 'shell', app: s, priority: 0, mem: 900 });
+    s.proc = proc;
+    s.pid = proc.pid;
+    OS.shells.push(s);
+    const win = new Window(s, { width: 780, height: 520, top: 90, left: 160 }).open({ width: 780, height: 520, top: 90, left: 160 });
+    proc.windowId = win.id;
+    s.win = win;
+    win.onFocus = () => s.input && s.input.focus();
+    return [L('opened a new shell', 'ok')];
+  },
+  exit: () => [L('the qminsky shell is your session; use shutdown to power off', 'dim')],
+  clear: () => [L('terminal cleared', 'dim')],
+});
+
+
+/* ------------------------------------------------------------- qnn shell command */
+function qnnUsage() {
+  return [
+    L('qnn — train a quantum neural net from the shell', 'ok'),
+    L('  qnn train [dataset] [layers] [samples] [lr] [restarts N]', 'dim'),
+    L('  datasets: checker | circles | moons    (default checker)', 'dim'),
+    L('  layers: 2-4 (default 3)   samples: 60/100/160 (default 100)   lr: 0.03/0.08/0.15 (default 0.08)', 'dim'),
+    L('  restarts: fixed count (e.g. 10); omit for the staged 6→10→16 pool', 'dim'),
+    L('  qnn open [dataset] [layers] [samples]   open the QNN Lab with settings', 'dim'),
+    L('  qnn train moons 3 100 0.08 > /qnn_report.txt   redirect the report', 'dim'),
+    L('  qnn text [file] [ctx] [qubits] [layers] [steps] [restarts]', 'ok'),
+    L('  character-level next-character model; omit file for the built-in 4-character demo', 'dim'),
+    L('  ctx 1-8 (default 2)   qubits auto=ceil(log2(vocab)) (min 2)   layers 2-6 (default 3)', 'dim'),
+    L('  steps 10-5000 (default 500 demo / 400 file)   restarts 1-32 (default 6 demo / 4 file)', 'dim'),
+    L('  qnn text > /text_report.txt   redirect the report', 'dim'),
+  ];
+}
+
+function qnnTextAsync(sh, cfg, redirectPath, append) {
+  const lines = [];
+  const emit = (text, cls) => {
+    lines.push({ text: String(text), cls: cls || 'out' });
+    sh.printLine(text, cls || 'out');
+  };
+  const started = performance.now();
+  let finished = false;
+
+  const trainOne = (index) => new Promise((resolve) => {
+    const tr = QNNText.createTextTrainer({
+      data: cfg.split.train, q: cfg.q, layers: cfg.layers, lr: cfg.lr,
+      seed: 1 + index * 104729,
+    });
+    let step = 0;
+    const chunk = () => {
+      const t0 = performance.now();
+      while (step < cfg.steps && performance.now() - t0 < 100) {
+        tr.step();
+        step++;
+      }
+      if (step < cfg.steps) { setTimeout(chunk, 0); return; }
+      resolve({
+        params: Float64Array.from(tr.params()),
+        train: QNNText.evaluateText(tr.params(), cfg.split.train, cfg.q, cfg.layers),
+        val: QNNText.evaluateText(tr.params(), cfg.split.val, cfg.q, cfg.layers),
+        test: QNNText.evaluateText(tr.params(), cfg.split.test, cfg.q, cfg.layers),
+        restart: index + 1,
+      });
+    };
+    chunk();
+  });
+
+  let idx = 0;
+  const pool = [];
+  const next = async () => {
+    if (finished) return;
+    if (idx >= cfg.restarts) {
+      let best = pool[0];
+      for (const e of pool) {
+        if (e.val.loss < best.val.loss || (e.val.loss === best.val.loss && e.val.acc > best.val.acc)) best = e;
+      }
+      const base = QNNText.baselines(cfg.split.train, cfg.split.val, cfg.split.test, cfg.ctx);
+      const dt = Math.round(performance.now() - started);
+      emit(`best restart: ${best.restart} (val loss ${best.val.loss.toFixed(3)}, val acc ${(best.val.acc * 100).toFixed(1)}%)`, 'dim');
+      emit(`train ${(best.train.acc * 100).toFixed(1)}% / val ${(best.val.acc * 100).toFixed(1)}% / test ${(best.test.acc * 100).toFixed(1)}% · val loss ${best.val.loss.toFixed(3)} · test ppl ${best.test.ppl.toFixed(2)}`, 'ok');
+      emit(`baselines: majority val ${(base.majority.valAcc * 100).toFixed(1)}% / test ${(base.majority.testAcc * 100).toFixed(1)}% · n-gram val ${(base.ngram.valAcc * 100).toFixed(1)}% / test ${(base.ngram.testAcc * 100).toFixed(1)}%`, 'dim');
+      emit(`params ${cfg.q * cfg.layers * 2} · time ${dt} ms`, 'dim');
+      emit('per restart:', 'dim');
+      for (const e of pool) {
+        emit(`  ${String(e.restart).padStart(2)}  train ${(e.train.acc * 100).toFixed(1).padStart(5)}%  val ${(e.val.acc * 100).toFixed(1).padStart(5)}%  test ${(e.test.acc * 100).toFixed(1).padStart(5)}%  loss ${e.train.loss.toFixed(3)}`, 'out');
+      }
+      if (redirectPath) {
+        writeFile(redirectPath, lines.map((l) => l.text).join('\n') + '\n', append);
+        sh.printLine(`[wrote ${redirectPath}]`, 'ok');
+      }
+      finished = true;
+      return;
+    }
+    const e = await trainOne(idx);
+    pool.push(e);
+    emit(`  ${String(e.restart).padStart(2)}  train ${(e.train.acc * 100).toFixed(1).padStart(5)}%  val ${(e.val.acc * 100).toFixed(1).padStart(5)}%  test ${(e.test.acc * 100).toFixed(1).padStart(5)}%  loss ${e.train.loss.toFixed(3)}`, 'out');
+    idx++;
+    setTimeout(next, 0);
+  };
+
+  next().catch((err) => {
+    emit(`qnn text: ${err && err.message ? err.message : err}`, 'err');
+    finished = true;
+  });
+}
+
+function qnnTextCommand(tokens, sh, redirectPath, append) {
+  const args = tokens.slice(1);
+  if (args[0] === 'help') {
+    return [
+      L('qnn text — train a character-level next-character quantum model', 'ok'),
+      L('  qnn text [file] [ctx] [qubits] [layers] [steps] [restarts]', 'dim'),
+      L('  omit the file for the built-in 4-character cycle demo', 'dim'),
+      L('  ctx 1-8 (default 2)   qubits auto=ceil(log2(vocab)) (min 2)   layers 2-6 (default 3)', 'dim'),
+      L('  steps 10-5000 (default 500 demo / 400 file)   restarts 1-32 (default 6 demo / 4 file)', 'dim'),
+      L('  qnn text > /text_report.txt   redirect the report', 'dim'),
+    ];
+  }
+  let path = null;
+  let start = 0;
+  if (args.length && args[0] === 'demo') {
+    start = 1;
+  } else if (args.length && !/^-?\d+$/.test(args[0])) {
+    path = args[0];
+    start = 1;
+  }
+  const spec = [
+    ['ctx', 2, 1, 8],
+    ['qubits', 0, 0, 16],
+    ['layers', 3, 2, 6],
+    ['steps', 0, 10, 5000],
+    ['restarts', 0, 1, 32],
+  ];
+  const vals = { ctx: 2, qubits: 0, layers: 3, steps: 0, restarts: 0 };
+  let ni = start;
+  for (const [name, _def, min, max] of spec) {
+    if (ni >= args.length) break;
+    const v = Number(args[ni]);
+    if (!Number.isInteger(v) || v < min || v > max) {
+      return [L(`qnn text: unexpected argument '${args[ni]}' (try qnn text help)`, 'err')];
+    }
+    vals[name] = v;
+    ni++;
+  }
+  if (ni !== args.length) {
+    return [L(`qnn text: unexpected argument '${args[ni]}' (try qnn text help)`, 'err')];
+  }
+  let corpus;
+  let isDemo = false;
+  if (path) {
+    try {
+      corpus = readFile(path);
+    } catch (err) {
+      return [L(`qnn text: cannot read ${path}`, 'err')];
+    }
+    if (corpus === null) return [L(`qnn text: no such file: ${path}`, 'err')];
+  } else {
+    corpus = QNNText.demoCorpus();
+    isDemo = true;
+  }
+  let tokenizer;
+  try {
+    tokenizer = QNNText.charTokenizer(corpus);
+  } catch (err) {
+    return [L(`qnn text: ${err.message}`, 'err')];
+  }
+  if (tokenizer.size < 2) return [L('qnn text: vocab must have at least 2 characters', 'err')];
+  const q = vals.qubits > 0 ? vals.qubits : QNNText.planQubits(tokenizer.size);
+  if (vals.qubits > 0 && (1 << vals.qubits) < tokenizer.size) {
+    return [L(`qnn text: vocab ${tokenizer.size} needs at least ${QNNText.planQubits(tokenizer.size)} qubits`, 'err')];
+  }
+  const steps = vals.steps || (isDemo ? 500 : 400);
+  const restarts = vals.restarts || (isDemo ? 6 : 4);
+  let data, split;
+  try {
+    data = QNNText.makeWindows(corpus, vals.ctx, tokenizer);
+    split = QNNText.splitWindows(data, 0.7, 0.15);
+  } catch (err) {
+    return [L(`qnn text: ${err.message}`, 'err')];
+  }
+  qnnTextAsync(sh, {
+    corpus, path: path || 'demo', isDemo, ctx: vals.ctx, q,
+    layers: vals.layers, steps, restarts, lr: 0.1, data, split, vocabSize: tokenizer.size,
+  }, redirectPath, append);
+  return { __qnnAsync: true };
+}
+
+function qnnTrainAsync(sh, cfg, redirectPath, append) {
+  const lines = [];
+  const emit = (text, cls) => {
+    lines.push({ text: String(text), cls: cls || 'out' });
+    sh.printLine(text, cls || 'out');
+  };
+  const nTest = Math.max(9, Math.round(cfg.samples * 0.15));
+  const nVal = Math.max(9, Math.round(cfg.samples * 0.15));
+  const split = QNNCore.makeSplit3(cfg.dataset, cfg.samples - nTest - nVal, nVal, nTest, 11);
+  const steps = 240;
+  const pool = [];
+  let idx = 0;
+  let target = cfg.fixed || 6;
+  let bestVal = -1;
+  let finished = false;
+  const started = performance.now();
+
+  emit(`QNN train · ${cfg.dataset} · q=2 · layers=${cfg.layers} · samples=${cfg.samples} · lr=${cfg.lr} · steps=${steps}`, 'ok');
+  emit(`split: train ${split.train.n} / val ${split.val.n} / test ${split.test.n} (seed 11)`, 'dim');
+  emit(`restarts: ${target}${cfg.fixed ? ' (fixed)' : ' (staged 6→10→16)'}`, 'dim');
+  emit('training…', 'dim');
+
+  const trainOne = (index) => new Promise((resolve) => {
+    const tr = QNNCore.createTrainer(split.train, 2, cfg.layers, cfg.lr, 1 + index * 104729);
+    let step = 0;
+    const chunk = () => {
+      const t0 = performance.now();
+      while (step < steps && performance.now() - t0 < 100) {
+        tr.step();
+        step++;
+      }
+      if (step < steps) {
+        setTimeout(chunk, 0);
+        return;
+      }
+      const vp = QNNCore.evaluate(tr.params(), 2, cfg.layers, split.val);
+      const tp = QNNCore.evaluate(tr.params(), 2, cfg.layers, split.test);
+      const trp = QNNCore.evaluate(tr.params(), 2, cfg.layers, split.train);
+      resolve({
+        params: Float64Array.from(tr.params()),
+        valAcc: vp.acc, valLoss: vp.loss,
+        testAcc: tp.acc,
+        trainAcc: trp.acc, trainLoss: trp.loss,
+        restart: index + 1,
+      });
+    };
+    chunk();
+  });
+
+  const next = async () => {
+    if (finished) return;
+    if (idx >= target) {
+      const sel = QNNCore.selectEnsemble(pool, split.val, 2, cfg.layers, 5);
+      const ensTrain = QNNCore.evaluateEnsemble(sel.ensemble, 2, cfg.layers, split.train);
+      const ensTest = QNNCore.evaluateEnsemble(sel.ensemble, 2, cfg.layers, split.test);
+      const ranked = pool.slice().sort((a, b) => (b.valAcc - a.valAcc) || (a.valLoss - b.valLoss));
+      const best = ranked[0];
+      const dt = Math.round(performance.now() - started);
+      emit(`best restart: ${best.restart} (val ${(best.valAcc * 100).toFixed(1)}%, val loss ${best.valLoss.toFixed(3)})`, 'dim');
+      emit(`ensemble: k=${sel.k}${sel.k > 1 ? ' (top-k by val)' : ' (best by val)'}`, 'dim');
+      emit(`train ${(ensTrain.acc * 100).toFixed(1)}% · val ${(sel.valAcc * 100).toFixed(1)}% · test ${(ensTest.acc * 100).toFixed(1)}% · loss ${ensTrain.loss.toFixed(3)}`, 'ok');
+      emit(`params ${sel.k > 1 ? sel.k + 'x' : ''}${pool[0].params.length} · time ${dt} ms`, 'dim');
+      emit('per restart:', 'dim');
+      for (const e of pool) {
+        emit(`  ${String(e.restart).padStart(2)}  train ${(e.trainAcc * 100).toFixed(1).padStart(5)}%  val ${(e.valAcc * 100).toFixed(1).padStart(5)}%  test ${(e.testAcc * 100).toFixed(1).padStart(5)}%  loss ${e.trainLoss.toFixed(3)}`, 'out');
+      }
+      if (redirectPath) {
+        writeFile(redirectPath, lines.map((l) => l.text).join('\n') + '\n', append);
+        sh.printLine(`[wrote ${redirectPath}]`, 'ok');
+      }
+      finished = true;
+      return;
+    }
+    const e = await trainOne(idx);
+    pool.push(e);
+    bestVal = Math.max(bestVal, e.valAcc);
+    emit(`  ${String(e.restart).padStart(2)}  train ${(e.trainAcc * 100).toFixed(1).padStart(5)}%  val ${(e.valAcc * 100).toFixed(1).padStart(5)}%  test ${(e.testAcc * 100).toFixed(1).padStart(5)}%  loss ${e.trainLoss.toFixed(3)}`, 'out');
+    if (idx === 5 && !cfg.fixed) {
+      target = bestVal < 0.7 ? 16 : bestVal < 0.8 ? 10 : 6;
+      emit(`stage: best val ${(bestVal * 100).toFixed(1)}% → ${target} restarts`, 'dim');
+    }
+    idx++;
+    setTimeout(next, 0);
+  };
+  next();
+}
+
+function qnnCommand(tokens, sh, redirectPath, append) {
+  const args = tokens.slice(1);
+  if (!args.length || args[0] === 'help') return qnnUsage();
+  if (args[0] === 'text') return qnnTextCommand(args, sh, redirectPath, append);
+  if (args[0] === 'open') {
+    const rest = args.slice(1);
+    const opts = {};
+    if (rest[0] && ['checker', 'circles', 'moons'].includes(rest[0])) opts.dataset = rest[0];
+    const layers = parseInt(rest[1] || '0', 10);
+    if (layers >= 2 && layers <= 4) opts.layers = layers;
+    const samples = parseInt(rest[2] || '0', 10);
+    if (samples >= 60 && samples <= 160) opts.samples = samples;
+    launch('qnn', opts);
+    return [L('QNN Lab opened', 'ok'), L('adjust the controls if needed, then press Train', 'dim')];
+  }
+  if (args[0] !== 'train') return [L(`qnn: unknown '${args[0]}' (try qnn help)`, 'err')];
+  const rest = args.slice(1);
+  const dataset = rest[0] || 'checker';
+  if (!['checker', 'circles', 'moons'].includes(dataset)) return [L(`qnn: unknown dataset '${dataset}' (checker|circles|moons)`, 'err')];
+  const layers = parseInt(rest[1] || '3', 10);
+  const samples = parseInt(rest[2] || '100', 10);
+  const lr = parseFloat(rest[3] || '0.08');
+  if (![2, 3, 4].includes(layers)) return [L('qnn: layers must be 2, 3 or 4', 'err')];
+  if (![60, 100, 160].includes(samples)) return [L('qnn: samples must be 60, 100 or 160', 'err')];
+  if (!(lr > 0 && lr <= 1)) return [L('qnn: lr must be in (0, 1]', 'err')];
+  let fixed = null;
+  for (let i = 4; i < rest.length; i++) {
+    if (rest[i] === 'restarts') {
+      fixed = parseInt(rest[++i], 10);
+      if (!fixed || fixed < 1 || fixed > 32) return [L('qnn: restarts must be 1..32', 'err')];
+    } else {
+      return [L(`qnn: unknown argument '${rest[i]}' (try qnn help)`, 'err')];
+    }
+  }
+  qnnTrainAsync(sh, { dataset, layers, samples, lr, fixed }, redirectPath, append);
+  return { __qnnAsync: true };
+}
+
+function llmUsage() {
+  return [
+    L('llm — train/sample a tiny GPT from the shell', 'ok'),
+    L('  llm train [file] [steps] [dModel] [layers]', 'dim'),
+    L('  omit the file for the built-in demo corpus, or use tanakh (WLC, 2.66M chars)', 'dim'),
+    L('  steps 10-2000 (default 300); the Tanakh usually needs 1000+', 'dim'),
+    L('  dModel 16-128 (default 64)   layers 1-6 (default 4)   block 32   heads 8', 'dim'),
+    L('  optional 5th argument: lr 0.001-1 (default 0.01; tanakh defaults to 0.1)', 'dim'),
+    L('  llm sample [prompt] [n] [temperature]   generate from the last trained model', 'dim'),
+    L('  llm train > /llm_report.txt   redirect the report', 'dim'),
+  ];
+}
+
+function llmTrainAsync(args, sh, redirectPath, append) {
+  let start = 0;
+  let path = null;
+  if (args[0] === 'demo') { start = 1; path = null; }
+  else if (args[0] === 'tanakh') { start = 1; path = 'tanakh'; }
+  else if (args.length && !/^\d+$/.test(args[0])) {
+    path = args[0]; start = 1;
+    let exists = true;
+    try { exists = readFile(path) !== null; } catch (err) { exists = false; }
+    if (!exists) return [L(`llm: no such file: ${path}`, 'err')];
+  }
+  const spec = [['steps', 300, 10, 2000], ['dModel', 64, 16, 128], ['layers', 4, 1, 6]];
+  const vals = { steps: 300, dModel: 64, layers: 4 };
+  let ni = start;
+  for (const [name, _def, min, max] of spec) {
+    if (ni >= args.length) break;
+    const v = Number(args[ni]);
+    if (!Number.isInteger(v) || v < min || v > max) return [L(`llm train: unexpected argument '${args[ni]}' (try llm help)`, 'err')];
+    vals[name] = v; ni++;
+  }
+  let lr = 0.01;
+  let lrGiven = false;
+  if (ni < args.length) {
+    lr = Number(args[ni]);
+    if (!Number.isFinite(lr) || lr <= 0 || lr > 1) return [L(`llm train: lr must be 0.001-1, got '${args[ni]}' (try llm help)`, 'err')];
+    lrGiven = true;
+    ni++;
+  }
+  if (ni !== args.length) return [L(`llm train: unexpected argument '${args[ni]}' (try llm help)`, 'err')];
+  if (path === 'tanakh' && !lrGiven) lr = 0.1;
+  let corpus;
+  if (path === 'tanakh') {
+    if (!OS.llmTanakh) return [L('llm train tanakh: corpus still loading, retry in a moment', 'err')];
+    corpus = OS.llmTanakh;
+  }
+  else if (path) { try { corpus = readFile(path); } catch (err) { return [L(`llm: cannot read ${path}`, 'err')]; } }
+  else corpus = LLMCore.demoCorpus();
+  const block = 32;
+  let prepared;
+  try { prepared = LLMCore.prepare(corpus, block, 0.9); }
+  catch (err) { return [L(`llm train: ${err.message}`, 'err')]; }
+  if (prepared.val.tokens.length > 40000) {
+    // Cap the eval set so a large corpus doesn't make every validation
+    // pass minutes long; the training set stays full.
+    prepared.val = Object.assign({}, prepared.val, { tokens: prepared.val.tokens.slice(0, 40000) });
+  }
+  const cfg = { vocab: prepared.vocabSize, block, dModel: vals.dModel, heads: 8, layers: vals.layers };
+  if (cfg.dModel % cfg.heads !== 0) return [L(`llm train: dModel ${vals.dModel} not divisible by 8 heads`, 'err')];
+  const trainer = LLMCore.createTrainer(prepared, cfg, { lr, batch: 8, seed: 1 });
+  OS.llmTrainer = trainer;
+  OS.llmPrepared = prepared;
+  const lines = [];
+  const emit = (text, cls) => { lines.push({ text: String(text), cls: cls || 'out' }); sh.printLine(text, cls || 'out'); };
+  const started = performance.now();
+  const before = trainer.evaluate(prepared.val);
+  emit(`llm train: vocab ${prepared.vocabSize} block ${block} dModel ${vals.dModel} heads 8 layers ${vals.layers} params ${LLMCore.countParams(cfg)}`, 'dim');
+  emit(`val loss before ${before.loss.toFixed(4)}`, 'dim');
+  let step = 0;
+  let paused = false;
+  let lastLoss = NaN;
+  let nextReport = 100;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    paused = true;
+    emit('note: this tab is hidden, so browser timer throttling would stall training; it starts when the tab is visible', 'dim');
+  }
+  const chunk = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+      if (!paused) { paused = true; emit('paused: tab hidden — training resumes when this tab is visible', 'dim'); }
+      setTimeout(chunk, 1000);
+      return;
+    }
+    if (paused) { paused = false; emit('resumed', 'dim'); }
+    const t0 = performance.now();
+    while (step < vals.steps && performance.now() - t0 < 100) { lastLoss = trainer.step(); step++; }
+    if (step < vals.steps) {
+      while (nextReport <= step && nextReport < vals.steps) {
+        emit(`step ${nextReport}/${vals.steps} · loss ${lastLoss.toFixed(4)} · ${Math.round(performance.now() - started)} ms`, 'dim');
+        nextReport += 100;
+      }
+      setTimeout(chunk, 0);
+      return;
+    }
+    const after = trainer.evaluate(prepared.val);
+    const gen = trainer.generate('QMin', 40, { temperature: 0.8, topK: 10, seed: 1 });
+    emit(`val loss after ${after.loss.toFixed(4)} (ppl ${after.ppl.toFixed(2)})`, 'ok');
+    emit(`trained ${step} steps in ${Math.round(performance.now() - started)} ms`, 'dim');
+    emit(`sample: ${JSON.stringify(gen)}`, 'out');
+    if (redirectPath) {
+      writeFile(redirectPath, lines.map((l) => l.text).join('\n') + '\n', append);
+      emit(`[wrote ${redirectPath}]`, 'ok');
+    }
+  };
+  chunk();
+  return { __llmAsync: true };
+}
+
+function llmSampleCommand(args, sh, redirectPath, append) {
+  if (!OS.llmTrainer) return [L('llm: no model yet — run "llm train" first', 'err')];
+  const prompt = args[0] || 'QMin';
+  const n = parseInt(args[1] || '40', 10);
+  const temperature = parseFloat(args[2] || '0.8');
+  if (!Number.isFinite(n) || n < 1 || n > 500) return [L('llm sample: n must be 1-500', 'err')];
+  if (!(temperature >= 0 && temperature <= 2)) return [L('llm sample: temperature must be 0-2', 'err')];
+  let gen;
+  try { gen = OS.llmTrainer.generate(prompt, n, { temperature, topK: 10, seed: 1 }); }
+  catch (err) { return [L(`llm sample: ${err.message}`, 'err')]; }
+  const lines = [L(`${prompt} -> ${JSON.stringify(gen)}`, 'out')];
+  if (redirectPath) { writeFile(redirectPath, gen + '\n', append); return [{ text: `[wrote ${redirectPath}]`, cls: 'ok' }]; }
+  return lines;
+}
+
+function llmCommand(tokens, sh, redirectPath, append) {
+  const args = tokens.slice(1);
+  if (!args.length || args[0] === 'help') return llmUsage();
+  if (args[0] === 'train') return llmTrainAsync(args.slice(1), sh, redirectPath, append);
+  if (args[0] === 'sample') return llmSampleCommand(args.slice(1), sh, redirectPath, append);
+  return [L(`llm: unknown '${args[0]}' (try llm help)`, 'err')];
+}
+
+Object.assign(OS.commands, {
+  qnn: (tokens, sh, redirectPath, append) => qnnCommand(tokens, sh, redirectPath, append),
+  llm: (tokens, sh, redirectPath, append) => llmCommand(tokens, sh, redirectPath, append),
+  vnc: (tokens, sh, redirectPath, append) => {
+    const host = tokens[1] || '127.0.0.1';
+    const port = tokens[2] || '5900';
+    launch('vnc', { host, port });
+    return [];
+  },
+});
+
+
+/* ============================================================= scheduler */
+function runnableProcesses() {
+  return OS.processes
+    .filter((p) => (p.state === 'ready' || p.state === 'running') && p.app)
+    .slice()
+    .sort((a, b) => a.priority - b.priority || a.pid - b.pid);
+}
+
+function schedulerTick(tickId, force = false) {
+  if (!OS.running || !OS.qsimEx) { OS.lastRec = null; return null; }
+  const runnable = runnableProcesses();
+  if (!runnable.length) { OS.lastRec = null; return null; }
+  let rec;
+  try {
+    rec = qminskyTick(runnable, tickId);
+  } catch (e) {
+    console.error('qminskyTick failed', e);
+    toast(`qsim error: ${e.message}`, 'error');
+    return null;
+  }
+  if (!rec) return null;
+  OS.lastRec = rec;
+  for (const p of runnable) {
+    if (p.pid === rec.selectedPid) {
+      p.state = 'running';
+      p.ticks++;
+      p.cpu = Math.round(rec.p[rec.sel] * 100);
+      p.lastTick = rec.step;
+      if (p.app && typeof p.app.onTick === 'function') {
+        try {
+          const keep = p.app.onTick(p, rec);
+          if (keep === false) p.state = 'terminated';
+        } catch (e) {
+          console.warn('onTick failed for', p.name, e);
+        }
+      }
+    } else {
+      p.state = 'ready';
+      p.cpu = 0;
+    }
+  }
+  updateTaskMetrics();
+  return rec;
+}
+
+/* ============================================================== apps */
+function makeCalculator() {
+  const app = {
+    label: 'Calculator', icon: '▤', defaultWidth: 330, defaultHeight: 460, baseMem: 512,
+    mount(body) {
+      body.innerHTML = `
+        <div class="calc-app">
+          <div class="calc-display">
+            <div class="calc-expr" data-expr></div>
+            <div class="calc-result" data-result></div>
+          </div>
+          <div class="calc-keys" data-keys></div>
+        </div>`;
+      let expr = '';
+      const exprEl = body.querySelector('[data-expr]');
+      const resultEl = body.querySelector('[data-result]');
+      const keys = body.querySelector('[data-keys]');
+      const safeExpr = () => expr.replace(/×/g, '*').replace(/÷/g, '/').replace(/−/g, '-');
+      const live = () => {
+        exprEl.textContent = expr || '0';
+        let shown = '0';
+        const e = safeExpr();
+        if (e) {
+          if (/^[0-9+\-*/%.()\s]+$/.test(e)) {
+            try {
+              const v = Function('"use strict"; return (' + e + ');')();
+              if (Number.isFinite(v)) shown = String(v);
+            } catch (err) { shown = '…'; }
+          } else shown = '…';
+        }
+        resultEl.textContent = shown;
+      };
+      const press = (k) => {
+        if (k === 'C') expr = '';
+        else if (k === '⌫') expr = expr.slice(0, -1);
+        else if (k === '=') {
+          const e = safeExpr();
+          if (e && /^[0-9+\-*/%.()\s]+$/.test(e)) {
+            try {
+              const v = Function('"use strict"; return (' + e + ');')();
+              if (Number.isFinite(v)) { expr = String(v); }
+            } catch (err) { /* keep expression */ }
+          }
+        } else expr += k;
+        live();
+      };
+      keys.innerHTML = `
+        <button class="calc-key" data-k="C">C</button>
+        <button class="calc-key" data-k="(">(</button>
+        <button class="calc-key" data-k=")">)</button>
+        <button class="calc-key op" data-k="÷">÷</button>
+        <button class="calc-key" data-k="7">7</button>
+        <button class="calc-key" data-k="8">8</button>
+        <button class="calc-key" data-k="9">9</button>
+        <button class="calc-key op" data-k="×">×</button>
+        <button class="calc-key" data-k="4">4</button>
+        <button class="calc-key" data-k="5">5</button>
+        <button class="calc-key" data-k="6">6</button>
+        <button class="calc-key op" data-k="−">−</button>
+        <button class="calc-key" data-k="1">1</button>
+        <button class="calc-key" data-k="2">2</button>
+        <button class="calc-key" data-k="3">3</button>
+        <button class="calc-key op" data-k="+">+</button>
+        <button class="calc-key zero" data-k="0">0</button>
+        <button class="calc-key" data-k=".">.</button>
+        <button class="calc-key eq" data-k="⌫">⌫</button>
+        <button class="calc-key eq" data-k="=">=</button>
+      `;
+      keys.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-k]');
+        if (b) press(b.dataset.k);
+      });
+      live();
+    },
+  };
+  return app;
+}
+
+function makeBrowserApp(opts = {}) {
+  let initial = opts.url || '';
+  let history = [];
+  let hindex = -1;
+  let token = 0;
+  let current = '';
+  let urlEl = null;
+  let statusEl = null;
+  let bodyEl = null;
+  let goEl = null;
+  let backEl = null;
+  let reloadEl = null;
+
+  const resolve = (u, base) => {
+    try { return new URL(u, base).href; } catch (e) { return null; }
+  };
+
+  const parseTranscript = (out) => {
+    const st = { status: '', title: '', text: '', links: [] };
+    const anchors = new Map();
+    for (const ln of String(out || '').split('\n')) {
+      if (ln.startsWith('STATUS ')) st.status = ln.slice(7);
+      else if (ln.startsWith('TITLE ')) st.title = ln.slice(6);
+      else if (ln.startsWith('TEXT ')) st.text = ln.slice(5);
+      else if (ln.startsWith('LINKEXT ')) {
+        const p = ln.split(' ');
+        anchors.set(Number(p[1]), p.slice(2).join(' '));
+      } else if (ln.startsWith('LINK ')) {
+        const p = ln.split(' ');
+        st.links.push({ idx: Number(p[1]), url: p.slice(2).join(' ') });
+      }
+    }
+    for (const l of st.links) l.anchor = anchors.get(l.idx) || l.url;
+    return st;
+  };
+
+  const showStart = () => {
+    bodyEl.innerHTML = '';
+    const h = document.createElement('h1');
+    h.textContent = 'SVL Browser';
+    bodyEl.appendChild(h);
+    const p = document.createElement('p');
+    p.className = 'dim';
+    p.textContent = 'Type an http(s) URL above and press Go. Pages are fetched through the host proxy and parsed by browser.wasm, which is written in SVL.';
+    bodyEl.appendChild(p);
+    const row = document.createElement('p');
+    const mk = (label, href) => {
+      const a = document.createElement('a');
+      a.href = '#';
+      a.textContent = label;
+      a.addEventListener('click', (e) => { e.preventDefault(); navigate(href, true); });
+      row.appendChild(a);
+      row.appendChild(document.createTextNode('   ·   '));
+    };
+    mk('example.com', 'https://example.com/');
+    mk('example.org', 'https://example.org/');
+    bodyEl.appendChild(row);
+  };
+
+  const render = (st, url, ms) => {
+    bodyEl.innerHTML = '';
+    if (st.title) {
+      const h = document.createElement('h1');
+      h.style.fontSize = '20px';
+      h.style.margin = '0 0 4px';
+      h.textContent = st.title;
+      bodyEl.appendChild(h);
+    }
+    const meta = document.createElement('div');
+    meta.className = 'dim';
+    meta.style.fontSize = '12px';
+    meta.style.margin = '0 0 12px';
+    meta.textContent = `HTTP ${st.status} · ${ms} ms · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
+    bodyEl.appendChild(meta);
+    if (st.text) {
+      const p = document.createElement('p');
+      p.style.whiteSpace = 'pre-wrap';
+      p.style.lineHeight = '1.5';
+      p.textContent = st.text;
+      bodyEl.appendChild(p);
+    }
+    if (st.links.length) {
+      const h2 = document.createElement('h2');
+      h2.style.fontSize = '14px';
+      h2.style.margin = '18px 0 8px';
+      h2.textContent = 'Links';
+      bodyEl.appendChild(h2);
+      for (const l of st.links) {
+        const row = document.createElement('div');
+        row.style.margin = '4px 0';
+        const a = document.createElement('a');
+        const abs = resolve(l.url, url) || l.url;
+        a.href = abs;
+        a.textContent = l.anchor || l.url;
+        a.addEventListener('click', (e) => { e.preventDefault(); navigate(abs, true); });
+        const u = document.createElement('span');
+        u.className = 'dim';
+        u.style.fontSize = '11px';
+        u.style.marginLeft = '8px';
+        u.textContent = abs;
+        row.appendChild(a);
+        row.appendChild(u);
+        bodyEl.appendChild(row);
+      }
+    }
+  };
+
+  const navigate = async (raw, add = true) => {
+    let url = String(raw || '').trim();
+    if (!url) { statusEl.textContent = 'type a URL first'; return; }
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//i.test(url)) {
+      if (!/^https?:\/\//i.test(url)) { statusEl.textContent = `unsupported scheme (http/https only): ${url}`; return; }
+    } else {
+      url = 'http://' + url;
+    }
+    if (typeof SvlBrowser === 'undefined') { statusEl.textContent = 'svl_browser.js not loaded'; return; }
+    urlEl.value = url;
+    const mine = ++token;
+    statusEl.textContent = `loading ${url} …`;
+    if (goEl) { goEl.disabled = true; backEl.disabled = true; reloadEl.disabled = true; }
+    const t0 = performance.now();
+    try {
+      const res = await SvlBrowser.runFetch(url);
+      if (mine !== token) return;
+      const ms = Math.round(performance.now() - t0);
+      if (res.rc !== 0) {
+        statusEl.textContent = `browser: engine failed (rc ${res.rc})`;
+        bodyEl.innerHTML = '';
+        const p = document.createElement('p');
+        p.className = 'dim';
+        p.textContent = `browser: engine returned rc ${res.rc}`;
+        bodyEl.appendChild(p);
+        return;
+      }
+      const st = parseTranscript(res.output);
+      if (add) {
+        if (hindex >= 0 && history[hindex] === url) history[hindex] = url;
+        else { history = history.slice(0, hindex + 1); history.push(url); hindex = history.length - 1; }
+      }
+      current = url;
+      render(st, url, ms);
+      statusEl.textContent = `HTTP ${st.status} · ${ms} ms · ${st.links.length} link${st.links.length === 1 ? '' : 's'} · ${url}`;
+    } catch (err) {
+      if (mine !== token) return;
+      statusEl.textContent = 'browser: request failed';
+      bodyEl.innerHTML = '';
+      const p = document.createElement('p');
+      p.className = 'dim';
+      p.textContent = `browser: ${err && err.message ? err.message : err}`;
+      bodyEl.appendChild(p);
+    } finally {
+      if (mine === token) { goEl.disabled = false; backEl.disabled = false; reloadEl.disabled = false; }
+    }
+  };
+
+  const app = {
+    label: 'Browser',
+    icon: '◧',
+    defaultWidth: 980,
+    defaultHeight: 640,
+    baseMem: 4096,
+    mount(body, win) {
+      body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+        <div style="display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex:0 0 auto">
+          <button class="btn ghost" data-back title="Back">←</button>
+          <input class="input grow" data-url placeholder="https://example.com" spellcheck="false" aria-label="URL" />
+          <button class="btn primary" data-go>Go</button>
+          <button class="btn ghost" data-reload title="Reload">⟳</button>
+        </div>
+        <div class="dim" data-status style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;flex:0 0 auto">…</div>
+        <div data-body style="flex:1;min-height:0;overflow:auto;padding:14px 16px"></div>
+      </div>`;
+      urlEl = body.querySelector('[data-url]');
+      statusEl = body.querySelector('[data-status]');
+      bodyEl = body.querySelector('[data-body]');
+      goEl = body.querySelector('[data-go]');
+      backEl = body.querySelector('[data-back]');
+      reloadEl = body.querySelector('[data-reload]');
+      goEl.addEventListener('click', () => navigate(urlEl.value, true));
+      reloadEl.addEventListener('click', () => navigate(current || urlEl.value, false));
+      backEl.addEventListener('click', () => {
+        if (hindex > 0) { hindex -= 1; navigate(history[hindex], false); }
+        else statusEl.textContent = 'no earlier page';
+      });
+      urlEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') navigate(urlEl.value, true); });
+      if (initial) navigate(initial, false);
+      else showStart();
+    },
+    load(url) { if (urlEl) navigate(url, true); },
+    destroy() {
+      token += 1;
+      urlEl = null; statusEl = null; bodyEl = null; goEl = null; backEl = null; reloadEl = null;
+    },
+  };
+  return app;
+}
+
+function makeSSHApp(opts = {}) {
+  let target = opts.target || '';
+  let key = opts.key || '';
+  let ws = null;
+  let connected = false;
+  let exitTimer = null;
+  let outEl = null, inputEl = null, statusEl = null;
+
+  const stripAnsi = (s) => {
+    let t = String(s);
+    t = t.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '');
+    t = t.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+    t = t.replace(/\x1b[@-Z\\-_]/g, '');
+    return t.replace(/\r\n/g, '\n').replace(/\r/g, '');
+  };
+
+  const append = (text) => {
+    if (!outEl) return;
+    outEl.textContent += stripAnsi(text);
+    outEl.scrollTop = outEl.scrollHeight;
+  };
+  const setStatus = (s) => { if (statusEl) statusEl.textContent = s; };
+
+  const disconnect = (message) => {
+    if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
+    if (ws) {
+      try { ws.send(JSON.stringify({ t: 'close' })); } catch (e) {}
+      try { ws.close(); } catch (e) {}
+      ws = null;
+    }
+    connected = false;
+    if (inputEl) inputEl.disabled = true;
+    setStatus(message || 'disconnected');
+  };
+
+  const connect = () => {
+    if (!target) { setStatus('enter a target like user@host:port'); return; }
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const url = `${proto}://${location.hostname}:8001/ssh?target=${encodeURIComponent(target)}&key=${encodeURIComponent(key)}`;
+    setStatus('connecting…');
+    if (inputEl) inputEl.disabled = true;
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      connected = true;
+      if (inputEl) { inputEl.disabled = false; inputEl.focus(); }
+      setStatus(`connected: ${target} — type a command`);
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        let obj = null;
+        try { obj = JSON.parse(ev.data); } catch (e) { append(ev.data + '\n'); return; }
+        if (obj && obj.t === 'error') {
+          disconnect(`error: ${obj.msg}`);
+        } else if (obj && obj.t === 'exit') {
+          if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
+          connected = false;
+          ws = null;
+          if (inputEl) inputEl.disabled = true;
+          setStatus(`session closed (exit ${obj.code})`);
+        }
+      } else {
+        append(new TextDecoder().decode(ev.data));
+      }
+    };
+    ws.onclose = () => {
+      if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
+      if (connected) { connected = false; if (inputEl) inputEl.disabled = true; setStatus('connection closed'); }
+      ws = null;
+    };
+    ws.onerror = () => disconnect('connection error');
+  };
+
+  const submit = (line) => {
+    if (!connected || !ws || ws.readyState !== 1) return;
+    ws.send(new TextEncoder().encode(line + '\n'));
+    inputEl.value = '';
+    if (line.trim().toLowerCase() === 'exit') {
+      setStatus('exiting…');
+      exitTimer = setTimeout(() => {
+        exitTimer = null;
+        if (ws && ws.readyState === 1) {
+          try { ws.send(JSON.stringify({ t: 'close' })); } catch (e) {}
+        }
+      }, 1200);
+    }
+  };
+
+  const app = {
+    label: 'SSH', icon: '⏣', defaultWidth: 880, defaultHeight: 560, baseMem: 1024,
+    mount(body, win) {
+      body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+        <div style="display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex:0 0 auto;flex-wrap:wrap">
+          <span style="font-weight:600">⏣ SSH</span>
+          <input class="input" data-target value="${esc(target)}" placeholder="user@host:port" aria-label="SSH target" style="flex:1 1 220px" />
+          <input class="input" data-key value="${esc(key)}" placeholder="key file (optional)" aria-label="SSH key" style="flex:0 1 220px" />
+          <button class="btn primary" data-connect>Connect</button>
+        </div>
+        <div class="dim" data-status style="padding:6px 10px;border-bottom:1px solid var(--line);font-size:12px;flex:0 0 auto">not connected</div>
+        <pre data-out style="flex:1;min-height:0;overflow:auto;margin:0;padding:10px 12px;font-size:12.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word"></pre>
+        <div style="display:flex;gap:6px;padding:8px;border-top:1px solid var(--line);flex:0 0 auto">
+          <input class="input grow" data-in placeholder="command or input" disabled aria-label="SSH input" />
+          <button class="btn ghost" data-close>Disconnect</button>
+        </div>
+      </div>`;
+      outEl = body.querySelector('[data-out]');
+      statusEl = body.querySelector('[data-status]');
+      inputEl = body.querySelector('[data-in]');
+      const targetEl = body.querySelector('[data-target]');
+      const keyEl = body.querySelector('[data-key]');
+      const connectEl = body.querySelector('[data-connect]');
+      const closeEl = body.querySelector('[data-close]');
+      const doConnect = () => {
+        target = targetEl.value.trim();
+        key = keyEl.value.trim();
+        connect();
+      };
+      connectEl.addEventListener('click', doConnect);
+      targetEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') doConnect(); });
+      keyEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') doConnect(); });
+      inputEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') submit(inputEl.value); });
+      closeEl.addEventListener('click', () => disconnect('disconnected'));
+      if (opts.autostart && target) connect();
+    },
+    destroy() {
+      if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
+      if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+      outEl = inputEl = statusEl = null;
+    },
+  };
+  return app;
+}
+
+function makeVncApp(opts = {}) {
+  let host = opts.host || '127.0.0.1';
+  let port = opts.port || '5900';
+  let ws = null;
+  let ex = null;
+  let connected = false;
+  let out = 0;
+  let inb = 0;
+  let canvas = null;
+  let ctx = null;
+  let img = null;
+  let img32 = null;
+  let fbW = 0;
+  let fbH = 0;
+  let statusEl = null;
+  let bodyHostEl = null;
+  let bodyPortEl = null;
+  let versionBytes = null;
+  let wasmLoading = null;
+  let mouseDown = 0;
+  let serverBuf = new Uint8Array(0);
+  let hsChosen = false;
+  let hsChosenSet = false;
+  let hsInit = false;
+
+  const ensureWasm = () => {
+    if (wasmLoading) return wasmLoading;
+    wasmLoading = (async () => {
+      const bytes = await (await fetch('vnc2.wasm', { cache: 'no-store' })).arrayBuffer();
+      const res = await WebAssembly.instantiate(bytes, {});
+      ex = res.instance.exports;
+      out = ex.vnc_alloc(8192);
+      inb = ex.vnc_alloc(1 << 20);
+      const v = ex.vnc_vnc_start(out);
+      const u32 = new Uint32Array(ex.memory.buffer);
+      versionBytes = new Uint8Array(v);
+      for (let i = 0; i < v; i++) versionBytes[i] = u32[(out >>> 2) + 1 + i] & 0xff;
+      return ex;
+    })();
+    return wasmLoading;
+  };
+
+  const send = (bytes) => { if (ws && ws.readyState === 1) ws.send(bytes); };
+
+  const feedServer = (data) => {
+    if (!ex) return new Uint8Array(0);
+    const u32 = new Uint32Array(ex.memory.buffer);
+    const inBase = inb >>> 2;
+    u32[inBase] = data.length;
+    for (let i = 0; i < data.length; i++) u32[inBase + 1 + i] = data[i];
+    const n = ex.vnc_vnc_feed(inb, data.length);
+    const outBase = out >>> 2;
+    const reply = new Uint8Array(n);
+    for (let i = 0; i < n; i++) reply[i] = u32[outBase + 1 + i] & 0xff;
+    return reply;
+  };
+
+  const readOut = (n) => {
+    const u32 = new Uint32Array(ex.memory.buffer);
+    const outBase = out >>> 2;
+    const bytes = new Uint8Array(n);
+    for (let i = 0; i < n; i++) bytes[i] = u32[outBase + 1 + i] & 0xff;
+    return bytes;
+  };
+
+  let furSent = false;
+  const render = () => {
+    if (!ex || !canvas) return;
+    const w = ex.vnc_vnc_fb_w();
+    const h = ex.vnc_vnc_fb_h();
+    if (!w || !h) return;
+    if (fbW !== w || fbH !== h) {
+      fbW = w;
+      fbH = h;
+      canvas.width = w;
+      canvas.height = h;
+      ctx = canvas.getContext('2d');
+      img = ctx.createImageData(w, h);
+      img32 = new Uint32Array(img.data.buffer);
+      if (!furSent) {
+        furSent = true;
+        // FramebufferUpdateRequest (full frame) so the server sends pixels.
+        send(new Uint8Array([3, 0, 0, 0, 0, 0, 0, (w >> 8) & 255, w & 255, (h >> 8) & 255, h & 255]));
+      }
+    }
+    const fb = ex.vnc_vnc_fb_ptr() >>> 2;
+    const u32 = new Uint32Array(ex.memory.buffer);
+    const base = fb + 1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const p = u32[base + y * w + x];
+        img32[y * w + x] = 0xff000000 | (((p >> 16) & 0xff) << 16) | (((p >> 8) & 0xff) << 8) | (p & 0xff);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  };
+
+  const sendPointer = (x, y, buttons) => {
+    if (!ex) return;
+    const n = ex.vnc_vnc_pointer(out, x | 0, y | 0, buttons | 0);
+    send(readOut(n));
+  };
+
+  const sendKey = (down, keysym) => {
+    if (!ex) return;
+    const n = ex.vnc_vnc_key(out, down | 0, keysym | 0);
+    send(readOut(n));
+  };
+
+  const disconnect = (message) => {
+    if (ws) {
+      try { ws.close(); } catch (e) {}
+      ws = null;
+    }
+    connected = false;
+    if (statusEl) statusEl.textContent = message || 'disconnected';
+  };
+
+  const connect = async () => {
+    host = (bodyHostEl && bodyHostEl.value) || '127.0.0.1';
+    port = (bodyPortEl && bodyPortEl.value) || '5900';
+    // Reset handshake state so a reconnect starts from a clean cumulative stream
+    serverBuf = new Uint8Array(0);
+    hsChosen = false;
+    hsChosenSet = false;
+    hsInit = false;
+    statusEl.textContent = 'loading client…';
+    try {
+      await ensureWasm();
+    } catch (e) {
+      statusEl.textContent = 'wasm load failed: ' + e.message;
+      return;
+    }
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    const url = `${proto}://${location.hostname}:8001/vnc?host=${encodeURIComponent(host)}&port=${encodeURIComponent(port)}`;
+    statusEl.textContent = `connecting to ${host}:${port}…`;
+    ws = new WebSocket(url);
+    ws.binaryType = 'arraybuffer';
+    ws.onopen = () => {
+      connected = true;
+      statusEl.textContent = `connected: ${host}:${port}`;
+      send(versionBytes);
+    };
+    ws.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        let obj = null;
+        try { obj = JSON.parse(ev.data); } catch (e) { return; }
+        if (obj && obj.t === 'error') disconnect('error: ' + obj.msg);
+        else if (obj && obj.t === 'exit') disconnect(`session closed (exit ${obj.code})`);
+        return;
+      }
+      const data = new Uint8Array(ev.data);
+      // The wasm consumes a cumulative stream from its own read offset (the
+      // conformance harness model).  Its stream is the banner, security
+      // types, the client's chosen type, the client's ClientInit, the
+      // ServerInit and updates -- the server's 4-byte SecurityResult is NOT
+      // part of it (the harness omits it, and including it desyncs the parser).
+      const commit = (bytes) => {
+        const merged = new Uint8Array(serverBuf.length + bytes.length);
+        merged.set(serverBuf, 0);
+        merged.set(bytes, serverBuf.length);
+        serverBuf = merged;
+        return feedServer(serverBuf);
+      };
+      let reply = 0;
+      window.__vncdbg = window.__vncdbg || [];
+      window.__vncdbg.push('MSG len=' + data.length + ' serverBuf=' + serverBuf.length + ' hsChosen=' + hsChosen + ' hsInit=' + hsInit);
+      if (!hsInit) {
+        // Handshake (harness model): feed the cumulative stream INCLUDING the
+        // client's chosen type, the server's 4-byte SecurityResult and the
+        // client's ClientInit.  The app sends the chosen + ClientInit to the
+        // server directly (the wasm does not emit them in the full-stream path)
+        // and feeds the full stream to the wasm in one go.  The SecurityResult
+        // is fed to the wasm but NOT sent to the server (it is server->client).
+        const merged = new Uint8Array(serverBuf.length + data.length);
+        merged.set(serverBuf, 0);
+        merged.set(data, serverBuf.length);
+        serverBuf = merged;
+        if (!hsChosen && serverBuf.length >= 14) {
+          const n = serverBuf[12];
+          if (13 + n <= serverBuf.length) {
+            let chosen = 0;
+            for (let i = 13; i < 13 + n; i++) if (serverBuf[i] === 2) { chosen = 2; break; }
+            hsChosen = chosen;
+            hsChosenSet = true;
+            send(new Uint8Array([chosen])); // client->server: chosen security type
+            send(new Uint8Array([0]));      // client->server: ClientInit (shared flag)
+          }
+        }
+        if (hsChosenSet) {
+          const chPos = 13 + serverBuf[12]; // chosen security type position (banner 12 + list count + list)
+          // Feed the harness L35 stream as 5 SEPARATE calls (banner, list, chosen,
+          // ClientInit, ServerInit) -- only that pattern yields the 22-byte reply.
+          if (serverBuf.length >= chPos + 28) {
+            const feeds = [
+              serverBuf.slice(0, 12),                       // banner
+              serverBuf.slice(12, chPos),                   // list count + list (server->client)
+              new Uint8Array([hsChosen]),                   // chosen security type (client->server, chosen=2)
+              new Uint8Array([0]),                          // ClientInit (client->server, shared flag=0)
+              serverBuf.slice(chPos),                       // ServerInit 28 (after the list; chosen/ClientInit are client->server)
+            ];
+            let reply = new Uint8Array(0);
+            for (const f of feeds) {
+              const r = feedServer(f);
+              if (r && r.length) reply = r;
+              if (f === feeds[4]) window.__vncdbg.push('FULL len=' + f.length + ' lastReply=' + r.length + ' hex=' + Array.from(r.slice(0, 26)).join(','));
+            }
+            if (reply && reply.length) send(reply);
+            hsInit = true;
+            serverBuf = new Uint8Array(0);
+            return;
+          }
+        }
+        return;
+      }
+      const sendAll = (r) => {
+        // The wasm output is client->server: send it, but do NOT feed it back
+        // into the server stream (serverBuf holds server->client data only).
+        if (r && r.length) send(r);
+      };
+      reply = commit(data);
+      sendAll(reply);
+      render();
+    };
+    ws.onclose = () => { if (connected) { connected = false; statusEl.textContent = 'connection closed'; } };
+    ws.onerror = () => disconnect('connection error');
+  };
+
+  const app = {
+    label: 'VNC', icon: '🖥', defaultWidth: 900, defaultHeight: 620, baseMem: 2048,
+    mount(body, win) {
+      body.innerHTML = `<div style="height:100%;display:flex;flex-direction:column;min-height:0;background:var(--bg-2)">
+        <div style="display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid var(--line);flex:0 0 auto;flex-wrap:wrap">
+          <span style="font-weight:600">🖥 VNC</span>
+          <input class="input" data-host value="${esc(host)}" placeholder="host" aria-label="VNC host" style="flex:0 1 160px" />
+          <input class="input" data-port value="${esc(port)}" placeholder="port" aria-label="VNC port" style="flex:0 1 90px" />
+          <button class="btn primary" data-connect>Connect</button>
+          <span class="dim" data-status style="font-size:12px">loading…</span>
+        </div>
+        <div style="flex:1;min-height:0;display:flex;align-items:center;justify-content:center;background:#000;padding:8px;overflow:auto">
+          <canvas data-canvas style="max-width:100%;max-height:100%"></canvas>
+        </div>
+        <div style="display:flex;gap:6px;padding:8px;border-top:1px solid var(--line);flex:0 0 auto">
+          <button class="btn ghost" data-close>Disconnect</button>
+          <span class="app-hint">SVL RFB client (vnc2.wasm) · binary frames via the host bridge</span>
+        </div>
+      </div>`;
+      const bodyHost = body.querySelector('[data-host]');
+      const bodyPort = body.querySelector('[data-port]');
+      bodyHostEl = bodyHost;
+      bodyPortEl = bodyPort;
+      statusEl = body.querySelector('[data-status]');
+      canvas = body.querySelector('[data-canvas]');
+      ctx = canvas.getContext('2d');
+      const connectEl = body.querySelector('[data-connect]');
+      const closeEl = body.querySelector('[data-close]');
+      const doConnect = () => { connect(); };
+      connectEl.addEventListener('click', doConnect);
+      bodyHost.addEventListener('keydown', (e) => { if (e.key === 'Enter') doConnect(); });
+      bodyPort.addEventListener('keydown', (e) => { if (e.key === 'Enter') doConnect(); });
+      closeEl.addEventListener('click', () => disconnect('disconnected'));
+      const localPos = (e) => {
+        const r = canvas.getBoundingClientRect();
+        return [
+          Math.round(((e.clientX - r.left) / r.width) * (fbW || 1)),
+          Math.round(((e.clientY - r.top) / r.height) * (fbH || 1)),
+        ];
+      };
+      canvas.addEventListener('pointerdown', (e) => {
+        mouseDown = 1;
+        canvas.setPointerCapture(e.pointerId);
+        const [x, y] = localPos(e);
+        sendPointer(x, y, 1);
+      });
+      canvas.addEventListener('pointermove', (e) => {
+        if (!mouseDown) return;
+        const [x, y] = localPos(e);
+        sendPointer(x, y, 1);
+      });
+      canvas.addEventListener('pointerup', (e) => {
+        mouseDown = 0;
+        const [x, y] = localPos(e);
+        sendPointer(x, y, 0);
+      });
+      canvas.addEventListener('pointercancel', () => { mouseDown = 0; });
+      const keymap = {
+        Enter: 0xff0d, Escape: 0xff1b, Backspace: 0xff08, Tab: 0xff09,
+        ' ': 0x20, ArrowUp: 0xff52, ArrowDown: 0xff54, ArrowLeft: 0xff50, ArrowRight: 0xff53,
+      };
+      canvas.addEventListener('keydown', (e) => {
+        const ks = keymap[e.key] || e.keyCode || 0;
+        if (!ks) return;
+        e.preventDefault();
+        sendKey(1, ks);
+      });
+      canvas.addEventListener('keyup', (e) => {
+        const ks = keymap[e.key] || e.keyCode || 0;
+        if (!ks) return;
+        e.preventDefault();
+        sendKey(0, ks);
+      });
+      canvas.tabIndex = 0;
+      if (opts.host && opts.port) connect();
+    },
+    destroy() {
+      if (ws) { try { ws.close(); } catch (e) {} ws = null; }
+      connected = false;
+      canvas = null;
+      ctx = null;
+      img = null;
+      img32 = null;
+    },
+  };
+  return app;
+}
+
+function makeEditor(opts = {}) {
+  let path = opts.path || '/untitled.txt';
+  let dirty = false;
+  const app = {
+    label: 'Editor', icon: '▧', defaultWidth: 780, defaultHeight: 520, baseMem: 2048,
+    setPath(p) {
+      path = normalizePath(p, '/');
+      if (this.ta) this.load(path);
+    },
+    mount(body, win) {
+      body.innerHTML = `<div class="editor-app">
+        <div class="editor-toolbar">
+          <input class="input" data-path value="${esc(path)}" aria-label="File path" />
+          <button class="btn primary" data-save>Save</button>
+          <button class="btn ghost" data-new>New</button>
+          <button class="btn ghost" data-open>Open</button>
+          <span class="app-hint grow">Ctrl/Cmd+S saves · the file lives in the virtual filesystem</span>
+        </div>
+        <textarea class="editor-text" data-text spellcheck="false"></textarea>
+        <div class="editor-status"><span data-status>…</span><span data-meta>…</span></div>
+      </div>`;
+      this.bodyEl = body;
+      this.ta = body.querySelector('[data-text]');
+      this.pathEl = body.querySelector('[data-path]');
+      this.statusEl = body.querySelector('[data-status]');
+      this.metaEl = body.querySelector('[data-meta]');
+      const update = () => {
+        this.statusEl.textContent = dirty ? 'modified — unsaved' : 'saved';
+        this.metaEl.textContent = `${this.ta.value.split('\n').length} lines · ${new TextEncoder().encode(this.ta.value).length} bytes`;
+        this.statusEl.classList.toggle('dirty', dirty);
+      };
+      const load = (p) => {
+        const text = readFile(p);
+        if (text === null) { this.statusEl.textContent = 'not found'; this.pathEl.value = p; return false; }
+        path = normalizePath(p, '/');
+        this.pathEl.value = path;
+        this.ta.value = text;
+        dirty = false;
+        update();
+        return true;
+      };
+      const save = () => {
+        const p = normalizePath(this.pathEl.value || path, '/');
+        try {
+          writeFile(p, this.ta.value);
+          path = p;
+          this.pathEl.value = p;
+          dirty = false;
+          update();
+          toast(`saved ${p}`, 'ok');
+          return true;
+        } catch (e) {
+          this.statusEl.textContent = `save failed: ${e.message}`;
+          return false;
+        }
+      };
+      this.load = load;
+      this.ta.addEventListener('input', () => { dirty = true; update(); });
+      this.pathEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') load(normalizePath(this.pathEl.value, '/')); });
+      body.querySelector('[data-save]').addEventListener('click', save);
+      body.querySelector('[data-new]').addEventListener('click', () => {
+        path = '/untitled.txt';
+        this.pathEl.value = path;
+        this.ta.value = '';
+        dirty = true;
+        update();
+      });
+      body.querySelector('[data-open]').addEventListener('click', () => load(normalizePath(this.pathEl.value || path, '/')));
+      this.ta.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); save(); }
+      });
+      load(path);
+    },
+    destroy() { this.bodyEl = null; this.ta = null; },
+  };
+  return app;
+}
+
+function makeFileManager(opts = {}) {
+  let path = opts.path || '/';
+  const app = {
+    label: 'Files', icon: '▤', defaultWidth: 880, defaultHeight: 560, baseMem: 1536,
+    mount(body, win) {
+      body.innerHTML = `<div class="filemanager" style="height:100%;display:flex;flex-direction:column;min-height:0">
+        <div class="row app-pad" style="padding:8px 10px;border-bottom:1px solid var(--line);flex:0 0 auto">
+          <button class="btn ghost" data-up>↑ Up</button>
+          <input class="input grow" data-path value="${esc(path)}" aria-label="Directory path" />
+          <button class="btn ghost" data-mkdir>New folder</button>
+          <button class="btn ghost" data-refresh>Refresh</button>
+        </div>
+        <div class="fm-body" style="flex:1;min-height:0;height:auto">
+          <div class="fm-left"><div class="fm-list" data-list></div></div>
+          <div class="fm-right"><div class="fm-preview" data-preview></div></div>
+        </div>
+      </div>`;
+      this.bodyEl = body;
+      this.pathEl = body.querySelector('[data-path]');
+      this.listEl = body.querySelector('[data-list]');
+      this.previewEl = body.querySelector('[data-preview]');
+      const render = () => {
+        this.pathEl.value = path;
+        const entries = listDir(path);
+        this.listEl.innerHTML = entries.length
+          ? entries.map((e) => `<button class="fm-item ${e.type === 'dir' ? 'di-dir' : 'di'}" data-path="${esc(e.path)}">
+              <span class="fi-ico">${e.type === 'dir' ? '▸' : '·'}</span>
+              <span class="grow">${esc(e.name)}</span>
+              <span class="fi-size">${e.type === 'dir' ? 'dir' : fmtBytes(e.size)}</span>
+            </button>`).join('')
+          : '<div class="app-hint" style="padding:14px">empty directory</div>';
+        this.renderPreview(entries.find((e) => e.path === this.previewPath) || null);
+      };
+      this.renderPreview = (entry) => {
+        if (!entry) {
+          this.previewEl.innerHTML = '<div class="app-hint" style="padding:14px">Select a file to preview it, or a folder to inspect it.</div>';
+          return;
+        }
+        if (entry.type === 'dir') {
+          this.previewEl.innerHTML = `<div class="row between" style="margin-bottom:8px"><span class="mono" style="color:var(--cyan)">${esc(entry.path)}</span><span class="app-hint">directory</span></div>
+            <div class="app-hint">Use the list to enter this folder.</div>`;
+          return;
+        }
+        const text = readFile(entry.path);
+        if (text === null) { this.previewEl.innerHTML = '<div class="app-hint">Not a file.</div>'; return; }
+        const size = new TextEncoder().encode(text).length;
+        this.previewEl.innerHTML = `<div class="row between" style="margin-bottom:8px;gap:8px">
+            <span class="mono" style="color:var(--cyan);font-size:10.5px;word-break:break-all">${esc(entry.path)}</span>
+            <span class="app-hint">${fmtBytes(size)}</span>
+          </div>
+          <div style="max-height:calc(100% - 42px);overflow:auto;background:#061015;border:1px solid var(--line);border-radius:8px;padding:10px">
+            <pre style="margin:0;white-space:pre-wrap;word-break:break-word">${esc(text.slice(0, 20000))}</pre>
+          </div>
+          <div class="row" style="margin-top:8px"><button class="btn primary" data-open-editor>Open in editor</button></div>`;
+      };
+      this.listEl.addEventListener('click', (e) => {
+        const b = e.target.closest('.fm-item');
+        if (!b) return;
+        const p = b.dataset.path;
+        const entry = listDir(path).find((x) => x.path === p);
+        if (!entry) return;
+        if (entry.type === 'dir') { path = entry.path; this.previewPath = null; render(); }
+        else { this.previewPath = entry.path; this.renderPreview(entry); }
+      });
+      body.querySelector('[data-up]').addEventListener('click', () => {
+        const p = normalizePath(path + '/..', '/');
+        if (p !== '/') { path = p; this.previewPath = null; render(); }
+      });
+      body.querySelector('[data-refresh]').addEventListener('click', render);
+      body.querySelector('[data-mkdir]').addEventListener('click', () => {
+        const name = window.prompt('New folder name');
+        if (!name) return;
+        const p = normalizePath(path + '/' + name, '/');
+        if (mkdir(p)) { this.previewPath = null; render(); notifyFSListeners(); }
+        else toast(`could not create ${p}`, 'error');
+      });
+      this.pathEl.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { path = normalizePath(this.pathEl.value, '/'); this.previewPath = null; render(); }
+      });
+      this.previewEl.addEventListener('click', (e) => {
+        if (!e.target.closest('[data-open-editor]')) return;
+        const entry = listDir(path).find((x) => x.path === this.previewPath);
+        if (entry) launch('editor', { path: entry.path });
+      });
+      const onFs = () => { this.previewPath = null; render(); };
+      OS.fsListeners.push(onFs);
+      this.destroy = () => {
+        const i = OS.fsListeners.indexOf(onFs);
+        if (i >= 0) OS.fsListeners.splice(i, 1);
+      };
+      render();
+    },
+  };
+  return app;
+}
+
+function makeSysInfo() {
+  const app = {
+    label: 'Tasks', icon: '▦', defaultWidth: 880, defaultHeight: 580, baseMem: 2048,
+    mount(body, win) {
+      body.innerHTML = `<div class="sysinfo-app">
+        <div class="app-head">
+          <div><div class="app-title">Task manager</div><div class="app-sub">processes · scheduler · qminsky registers</div></div>
+          <div class="row"><span class="pill-soft ok" data-live>live</span><button class="btn ghost" data-refresh>Refresh</button></div>
+        </div>
+        <div class="sysinfo-body" data-body></div>
+      </div>`;
+      this.bodyEl = body.querySelector('[data-body]');
+      this.liveEl = body.querySelector('[data-live]');
+      this.timer = 0;
+      this.render = this.render.bind(this);
+      body.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-kill]');
+        if (b) terminateProcess(Number(b.dataset.kill), { force: true });
+        if (e.target.closest('[data-refresh]')) this.render();
+      });
+      this.timer = setInterval(() => { try { this.render(); } catch (e) { /* panel may be closing */ } }, 500);
+      this.render();
+    },
+    destroy() {
+      if (this.timer) clearInterval(this.timer);
+      this.timer = 0;
+    },
+    render() {
+      const body = this.bodyEl;
+      if (!body) return;
+      const used = processMemUsed();
+      const procs = OS.processes.filter((p) => p.state !== 'terminated');
+      const rec = OS.lastRec;
+      const rows = procs.map((p) => `<tr class="${p.pid === (rec && rec.selectedPid) ? 'sel' : ''}">
+        <td>${p.pid}</td><td>${p.state}</td><td>${p.priority}</td><td>${(p.mem / 1024).toFixed(0)}</td><td>${p.cpu}</td><td>${p.ticks}</td><td>${esc(p.name)}</td>
+        <td>${p.pid <= 2 ? '<span class="dim">init</span>' : `<button class="kill" data-kill="${p.pid}">kill</button>`}</td>
+      </tr>`).join('');
+      const branch = rec
+        ? Array.from({ length: rec.bp }, (_, q) => `<tr><td>${q}</td><td>${(rec.p[q] * 100).toFixed(2)}%</td><td>${rec.thrs[q]}</td><td>${rec.bits[q]}</td><td>${(rec.cum[q] * 100).toFixed(1)}%</td></tr>`).join('')
+        : '<tr><td colspan="5">no tick yet</td></tr>';
+      body.innerHTML = `<div class="sys-grid">
+        <div class="sys-card"><h4>System</h4><dl class="kv">
+          <dt>Kernel</dt><dd>QMinSky 1.0 (browser VM)</dd>
+          <dt>qsim</dt><dd>${OS.qsimEx ? 'online' : 'offline'} · ${QSIM_PAGES} pages</dd>
+          <dt>Grover</dt><dd>${OS.groverEx ? 'online' : 'offline'} · ${G_PAGES} pages</dd>
+          <dt>OS RAM</dt><dd>${fmtBytes(used)} / ${fmtBytes(OS_MEM)}</dd>
+          <dt>Filesystem</dt><dd>${Object.keys(OS.fs.files).length} files · ${OS.fs.dirs.length} dirs · ${fmtBytes(fsUsage())} used</dd>
+          <dt>QMinSky</dt><dd>step ${QMIN.step} · pc ${QMIN.pc} · reg ${QMIN.reg}</dd>
+        </dl></div>
+        <div class="sys-card"><h4>Processes <span class="dim">(${procs.length})</span></h4>
+          <table class="sys-table"><thead><tr><th>pid</th><th>state</th><th>pri</th><th>mem</th><th>cpu</th><th>tick</th><th>name</th><th></th></tr></thead>
+          <tbody>${rows || '<tr><td colspan="8">no processes</td></tr>'}</tbody></table>
+        </div>
+        <div class="sys-card"><h4>Scheduler <span class="dim">last tick ${rec ? rec.step : '—'}</span></h4>
+          <table class="sys-table"><thead><tr><th>q</th><th>p_qsim</th><th>thr</th><th>bit</th><th>cum%</th></tr></thead><tbody>${branch}</tbody></table>
+          <div class="app-hint" style="margin-top:8px">selected: ${rec ? `${esc(rec.selected)} (pid ${rec.selectedPid})` : '—'} · ${rec ? fmtMs(rec.dt) : '—'}</div>
+        </div>
+      </div>`;
+      this.liveEl.textContent = rec ? 'live' : 'awaiting';
+      this.liveEl.className = 'pill-soft ' + (rec ? 'ok' : 'warn');
+    },
+  };
+  return app;
+}
+
+function makeSnake() {
+  const app = {
+    label: 'Snake', icon: '▭', defaultWidth: 480, defaultHeight: 560, baseMem: 1024,
+    mount(body, win) {
+      body.innerHTML = `<div class="snake-app">
+        <div class="snake-top"><div class="score">SCORE <b data-score>0</b></div><div class="row"><button class="btn ghost" data-restart>Restart</button><span class="app-hint">Arrows / WASD</span></div></div>
+        <div class="snake-canvas-wrap"><canvas class="snake-canvas" width="440" height="440" data-canvas></canvas></div>
+        <div class="snake-controls">
+          <button data-up>▲</button><button data-left>◀</button><button data-right>▶</button><button data-down>▼</button>
+        </div>
+      </div>`;
+      const canvas = body.querySelector('[data-canvas]');
+      const ctx = canvas.getContext('2d');
+      const scoreEl = body.querySelector('[data-score]');
+      const COLS = 22, ROWS = 22, CELL = 20;
+      let snake, dir, nextDir, food, score, alive, tick;
+      const draw = () => {
+        ctx.fillStyle = '#040b0f'; ctx.fillRect(0, 0, 440, 440);
+        ctx.strokeStyle = 'rgba(77,208,225,0.06)';
+        ctx.lineWidth = 1;
+        for (let i = 1; i < COLS; i++) {
+          ctx.beginPath(); ctx.moveTo(i * CELL, 0); ctx.lineTo(i * CELL, 440); ctx.stroke();
+          ctx.beginPath(); ctx.moveTo(0, i * CELL); ctx.lineTo(440, i * CELL); ctx.stroke();
+        }
+        ctx.fillStyle = '#ff6b8a';
+        ctx.beginPath(); ctx.arc(food.x * CELL + CELL / 2, food.y * CELL + CELL / 2, CELL * 0.32, 0, Math.PI * 2); ctx.fill();
+        snake.forEach((seg, i) => {
+          ctx.fillStyle = i === 0 ? '#63e6a2' : 'rgba(77,208,225,0.72)';
+          ctx.fillRect(seg.x * CELL + 1, seg.y * CELL + 1, CELL - 2, CELL - 2);
+        });
+      };
+      const reset = () => {
+        body.querySelector('.game-over')?.remove();
+        snake = [{ x: 11, y: 11 }, { x: 10, y: 11 }, { x: 9, y: 11 }];
+        dir = { x: 1, y: 0 }; nextDir = dir;
+        score = 0; alive = true; tick = 0;
+        food = { x: 18, y: 11 };
+        scoreEl.textContent = '0';
+        draw();
+      };
+      const step = () => {
+        if (!alive) return;
+        dir = nextDir;
+        const head = { x: snake[0].x + dir.x, y: snake[0].y + dir.y };
+        if (head.x < 0 || head.y < 0 || head.x >= COLS || head.y >= ROWS || snake.some((s) => s.x === head.x && s.y === head.y)) {
+          alive = false;
+          scoreEl.textContent = String(score);
+          const wrap = body.querySelector('.snake-canvas-wrap');
+          wrap.style.position = 'relative';
+          const ov = document.createElement('div');
+          ov.className = 'game-over';
+          ov.style.cssText = 'position:absolute;inset:0;display:grid;place-items:center;background:rgba(4,11,15,0.84);color:var(--text);text-align:center;font-family:var(--mono);border-radius:8px';
+          ov.innerHTML = `<div><div style="font-size:22px;color:var(--amber)">GAME OVER</div><div style="margin:6px 0">score ${score}</div><button class="btn primary" data-restart2>Restart</button></div>`;
+          ov.querySelector('[data-restart2]').addEventListener('click', reset);
+          wrap.appendChild(ov);
+          return;
+        }
+        snake.unshift(head);
+        if (head.x === food.x && head.y === food.y) {
+          score++;
+          scoreEl.textContent = String(score);
+          do { food = { x: Math.floor(Math.random() * COLS), y: Math.floor(Math.random() * ROWS) }; } while (snake.some((s) => s.x === food.x && s.y === food.y));
+        } else {
+          snake.pop();
+        }
+        draw();
+      };
+      const setDir = (d) => {
+        if (d.x === -dir.x && d.y === -dir.y) return;
+        nextDir = d;
+      };
+      const key = (e) => {
+        const k = e.key.toLowerCase();
+        if (k === 'arrowup' || k === 'w') { e.preventDefault(); setDir({ x: 0, y: -1 }); }
+        else if (k === 'arrowdown' || k === 's') { e.preventDefault(); setDir({ x: 0, y: 1 }); }
+        else if (k === 'arrowleft' || k === 'a') { e.preventDefault(); setDir({ x: -1, y: 0 }); }
+        else if (k === 'arrowright' || k === 'd') { e.preventDefault(); setDir({ x: 1, y: 0 }); }
+      };
+      window.addEventListener('keydown', key);
+      body.querySelector('[data-restart]').addEventListener('click', reset);
+      body.querySelectorAll('.snake-controls button').forEach((b) => b.addEventListener('click', () => {
+        if (b.dataset.up) setDir({ x: 0, y: -1 });
+        if (b.dataset.down) setDir({ x: 0, y: 1 });
+        if (b.dataset.left) setDir({ x: -1, y: 0 });
+        if (b.dataset.right) setDir({ x: 1, y: 0 });
+      }));
+      app.step = step;
+      app.reset = reset;
+      app.bodyEl = body;
+      this._key = key;
+      this.gameTimer = setInterval(() => { try { if (alive) step(); } catch (e) { /* panel may be closing */ } }, 120);
+      reset();
+    },
+    destroy() {
+      if (this.gameTimer) clearInterval(this.gameTimer);
+      this.gameTimer = 0;
+      if (this._key) window.removeEventListener('keydown', this._key);
+    },
+  };
+  return app;
+}
+
+
+function makeQMinSky() {
+  const app = {
+    label: 'QMinSky', icon: '◆', defaultWidth: 1000, defaultHeight: 660, baseMem: 4096,
+    mount(body, win) {
+      body.innerHTML = `<div class="qminsky-app">
+        <div class="qm-wrap">
+          <div class="qm-left">
+            <div class="qm-top">
+              <div><div class="qm-title">qsim batched marginals</div><div class="qm-sub">qminsky_qsim_batch.wasm · up to 8 qubits</div></div>
+              <span class="pill-soft ok" data-state>live</span>
+            </div>
+            <div class="qm-canvas-wrap"><canvas width="640" height="360" data-canvas></canvas></div>
+            <div class="qm-canvas-foot"><span data-foot>awaiting first tick</span><span>qminsky register machine</span></div>
+          </div>
+          <div class="qm-right">
+            <div class="qm-top">
+              <div><div class="qm-title">branch table</div><div class="qm-sub">q · probability · threshold · bit · cumulative</div></div>
+              <span class="pill-soft warn" data-branch>bp 0</span>
+            </div>
+            <div class="qm-table-wrap">
+              <table class="qm-table"><thead><tr><th>q</th><th>p_qsim</th><th>thr</th><th>bit</th><th>cum%</th><th>process</th></tr></thead>
+              <tbody data-tbody><tr><td colspan="6">awaiting first tick</td></tr></tbody></table>
+            </div>
+            <div class="qm-mini">
+              <div class="mini-card"><div class="mini-k">calls</div><div class="mini-v" data-calls>0</div></div>
+              <div class="mini-card"><div class="mini-k">last dt</div><div class="mini-v" data-dt>—</div></div>
+              <div class="mini-card"><div class="mini-k">ctr / ctl</div><div class="mini-v" data-ctr>0 / 0</div></div>
+              <div class="mini-card"><div class="mini-k">step / pc</div><div class="mini-v" data-step>0 / 0</div></div>
+            </div>
+            <div class="qm-trace" data-trace></div>
+          </div>
+        </div>
+      </div>`;
+      this.bodyEl = body;
+      this.canvas = body.querySelector('[data-canvas]');
+      this.ctx = this.canvas.getContext('2d');
+      this.tbody = body.querySelector('[data-tbody]');
+      this.trace = body.querySelector('[data-trace]');
+      this.callsEl = body.querySelector('[data-calls]');
+      this.dtEl = body.querySelector('[data-dt]');
+      this.ctrEl = body.querySelector('[data-ctr]');
+      this.stepEl = body.querySelector('[data-step]');
+      this.footEl = body.querySelector('[data-foot]');
+      this.branchEl = body.querySelector('[data-branch]');
+      this.stateEl = body.querySelector('[data-state]');
+      this.uiTimer = setInterval(() => { try { this.renderAll(); } catch (e) { /* panel may be closing */ } }, 500);
+      this.renderAll();
+    },
+    destroy() {
+      if (this.uiTimer) clearInterval(this.uiTimer);
+      this.uiTimer = 0;
+    },
+    renderAll() {
+      const rec = QMIN.last;
+      this.branchEl.textContent = rec ? `bp ${rec.bp}` : 'bp 0';
+      this.stateEl.textContent = OS.qsimEx ? 'live' : 'offline';
+      this.stateEl.className = 'pill-soft ' + (OS.qsimEx ? 'ok' : 'warn');
+      this.callsEl.textContent = String(QMIN.calls);
+      this.dtEl.textContent = rec ? fmtMs(rec.dt) : '—';
+      const reg = QMIN.reg;
+      this.ctrEl.textContent = `${QMIN.ctr[reg]} / ${QMIN.ctl[reg]}`;
+      this.stepEl.textContent = `${QMIN.step} / ${QMIN.pc}`;
+      this.footEl.textContent = rec ? `tick ${rec.step} · ${rec.selected} · ${fmtMs(rec.dt)}` : 'awaiting first tick';
+      if (!rec) {
+        this.tbody.innerHTML = '<tr><td colspan="6" style="color:var(--dim)">awaiting first tick</td></tr>';
+        this.trace.innerHTML = '';
+        return;
+      }
+      const runnable = runnableProcesses();
+      this.tbody.innerHTML = Array.from({ length: rec.bp }, (_, q) => {
+        const p = runnable[q];
+        return `<tr class="${q === rec.sel ? 'sel' : ''}"><td>${q}</td><td>${(rec.p[q] * 100).toFixed(2)}%</td><td>${rec.thrs[q]}</td><td>${rec.bits[q]}</td><td>${(rec.cum[q] * 100).toFixed(1)}%</td><td>${p ? esc(p.name) : '—'}</td></tr>`;
+      }).join('');
+      const ctx = this.ctx;
+      const W = this.canvas.width, H = this.canvas.height;
+      ctx.fillStyle = '#040b0f'; ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = 'rgba(77,208,225,0.08)';
+      ctx.lineWidth = 1;
+      for (let x = 0; x < W; x += 40) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+      for (let y = 0; y < H; y += 40) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+      const max = Math.max(...rec.p, 0.0001);
+      const bw = W / Math.max(1, rec.bp);
+      for (let q = 0; q < rec.bp; q++) {
+        const h = Math.max(3, (rec.p[q] / max) * (H * 0.7));
+        const x = q * bw + bw * 0.08;
+        const w = bw * 0.84;
+        ctx.fillStyle = q === rec.sel ? 'rgba(255,184,107,0.95)' : 'rgba(77,208,225,0.85)';
+        ctx.fillRect(x, H - h, w, h);
+        ctx.fillStyle = q === rec.sel ? '#ffd19a' : '#7f99a8';
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText(`q${q}`, x + 2, H - h - 4);
+        ctx.fillText(`${(rec.p[q] * 100).toFixed(1)}%`, x + 2, H - 6);
+      }
+      ctx.fillStyle = '#4dd0e1';
+      ctx.font = 'bold 13px ui-monospace, monospace';
+      ctx.fillText('qsim batched marginals', 14, 22);
+      ctx.fillStyle = '#7f99a8';
+      ctx.font = '10px ui-monospace, monospace';
+      ctx.fillText(`bp ${rec.bp} · ${rec.ones} ones · draw ${rec.draw} · ${fmtMs(rec.dt)}`, 14, 40);
+      this.trace.innerHTML = QMIN.history.slice(0, 12).map((r) => `<div class="trace-row ${r.step === rec.step ? 'sel' : ''}"><span>${r.step}</span><span>${esc(r.selected)}</span><span>pc ${r.pc} reg ${r.reg}</span><span>ones ${r.ones}</span><span>${fmtMs(r.dt)}</span></div>`).join('');
+    },
+  };
+  return app;
+}
+
+/* ============================================================== QNN lab */
+function makeQNN(opts = {}) {
+  const app = {
+    label: 'QNN Lab', icon: '◈', defaultWidth: 1180, defaultHeight: 840, baseMem: 3072,
+    mount(body, win) {
+      body.innerHTML = `<div class="qnn-app">
+        <div class="qnn-head">
+          <div><div class="qnn-title">quantum neural net</div><div class="qnn-sub">2-qubit variational classifier · exact parameter-shift gradients · no autodiff</div></div>
+          <span class="pill-soft ok" data-status>ready</span>
+        </div>
+        <div class="qnn-body">
+          <div class="qnn-left">
+            <div class="qnn-plot-wrap"><canvas width="640" height="410" data-plot></canvas></div>
+            <div class="qnn-plot-foot"><span data-foot>click the map to query the circuit</span><span>p(q0 = 0)</span></div>
+          </div>
+          <div class="qnn-right">
+            <div class="qnn-controls">
+              <label class="qnn-field">dataset<select class="select" data-dataset>
+                <option value="checker">checkerboard / XOR</option>
+                <option value="circles">two circles</option>
+                <option value="moons">two moons</option>
+              </select></label>
+              <label class="qnn-field">layers<select class="select" data-layers>
+                <option value="2">2</option>
+                <option value="3" selected>3</option>
+                <option value="4">4</option>
+              </select></label>
+              <label class="qnn-field">samples<select class="select" data-samples>
+                <option value="60">60</option>
+                <option value="100" selected>100</option>
+                <option value="160">160</option>
+              </select></label>
+              <label class="qnn-field">learning rate<select class="select" data-lr>
+                <option value="0.03">0.03</option>
+                <option value="0.08" selected>0.08</option>
+                <option value="0.15">0.15</option>
+              </select></label>
+              <div class="qnn-buttons">
+                <button class="btn primary" data-train>Train</button>
+                <button class="btn ghost" data-pause disabled>Pause</button>
+                <button class="btn ghost" data-reset>Reset</button>
+              </div>
+            </div>
+            <div class="qnn-metrics">
+              <div class="mini-card"><div class="mini-k">test accuracy</div><div class="mini-v" data-acc>—</div></div>
+              <div class="mini-card"><div class="mini-k">train loss</div><div class="mini-v" data-loss>—</div></div>
+              <div class="mini-card"><div class="mini-k">steps</div><div class="mini-v" data-steps>0 / 240</div></div>
+              <div class="mini-card"><div class="mini-k">params</div><div class="mini-v" data-params>12</div></div>
+            </div>
+            <div class="qnn-tabs" role="tablist">
+              <button class="qnn-tab active" data-tab="circuit" type="button">Circuit</button>
+              <button class="qnn-tab" data-tab="bloch" type="button">Bloch</button>
+              <button class="qnn-tab" data-tab="readout" type="button">Readout</button>
+            </div>
+            <div class="qnn-inspect">
+              <div class="qnn-panel qnn-panel-page active" data-page="circuit">
+                <div class="panel-k">ansatz · RY / RZ + CNOT ring (q=2 both directions)</div>
+                <canvas width="640" height="170" data-circuit></canvas>
+              </div>
+              <div class="qnn-panel qnn-panel-page" data-page="bloch">
+                <div class="panel-k">qubit 0 · Bloch</div>
+                <canvas width="240" height="180" data-bloch></canvas>
+              </div>
+              <div class="qnn-panel qnn-panel-page" data-page="readout">
+                <div class="panel-k">query readout</div>
+                <div class="qnn-readout" data-readout></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="qnn-footer">
+          <div class="qnn-panel">
+            <div class="panel-k">training curve</div>
+            <canvas width="320" height="80" data-curve></canvas>
+          </div>
+          <div class="qnn-panel">
+            <div class="panel-k">recent steps</div>
+            <div class="qnn-trace" data-trace></div>
+          </div>
+        </div>
+      </div>`;
+
+      const plot = body.querySelector('[data-plot]');
+      const pctx = plot.getContext('2d');
+      const circuitCanvas = body.querySelector('[data-circuit]');
+      const cctx = circuitCanvas.getContext('2d');
+      const blochCanvas = body.querySelector('[data-bloch]');
+      const bctx = blochCanvas.getContext('2d');
+      const curveCanvas = body.querySelector('[data-curve]');
+      const kctx = curveCanvas.getContext('2d');
+      const els = {
+        status: body.querySelector('[data-status]'),
+        acc: body.querySelector('[data-acc]'),
+        loss: body.querySelector('[data-loss]'),
+        steps: body.querySelector('[data-steps]'),
+        params: body.querySelector('[data-params]'),
+        readout: body.querySelector('[data-readout]'),
+        trace: body.querySelector('[data-trace]'),
+        train: body.querySelector('[data-train]'),
+        pause: body.querySelector('[data-pause]'),
+        reset: body.querySelector('[data-reset]'),
+        dataset: body.querySelector('[data-dataset]'),
+        layers: body.querySelector('[data-layers]'),
+        samples: body.querySelector('[data-samples]'),
+        lr: body.querySelector('[data-lr]'),
+        circuitTitle: body.querySelector('.qnn-panel[data-page="circuit"] .panel-k'),
+      };
+
+      if (opts && opts.dataset && [...els.dataset.options].some((o) => o.value === opts.dataset)) els.dataset.value = opts.dataset;
+      if (opts && opts.layers && [...els.layers.options].some((o) => Number(o.value) === Number(opts.layers))) els.layers.value = String(opts.layers);
+      if (opts && opts.samples && [...els.samples.options].some((o) => Number(o.value) === Number(opts.samples))) els.samples.value = String(opts.samples);
+
+      const layersNow = () => Number(els.layers.value);
+      const lrNow = () => Number(els.lr.value);
+      const samplesNow = () => Number(els.samples.value);
+      const datasetNow = () => els.dataset.value;
+      const splitFor = (kind, total) => {
+        const nTest = Math.max(9, Math.round(total * 0.15));
+        const nVal = Math.max(9, Math.round(total * 0.15));
+        return QNNCore.makeSplit3(kind, total - nTest - nVal, nVal, nTest, 11);
+      };
+      let split = splitFor(datasetNow(), samplesNow());
+      let trainer = QNNCore.createTrainer(split.train, 2, layersNow(), lrNow(), 1);
+      let hist = [];
+      let running = false, paused = false, finished = false;
+      let restartIdx = 0, best = null, maxSteps = 240;
+      let runSeed = 1;
+      let pool = [];        // {params, valAcc, valLoss, testAcc} per completed restart
+      let ensemble = null;  // parameter sets when an ensemble is active
+      let ensK = 0;
+      const RESTARTS = 6;
+      // Keep going while the best validation accuracy is weak: 6 restarts,
+      // 10 if val < 0.8, 16 if val < 0.7. Larger pools rescue some basins
+      // (e.g. moons split 11 init base 5: 0.53 at 10, 0.80 at 16).
+      const totalRestarts = () => {
+        if (!best) return RESTARTS;
+        if (best.valAcc < 0.7) return RESTARTS + 10;
+        if (best.valAcc < 0.8) return RESTARTS + 4;
+        return RESTARTS;
+      };
+      let startTime = 0;
+      let query = { x: 0, y: 0 };
+      app.qnnTimer = 0;
+      app.qnnClick = null;
+      app.qnnBody = body;
+
+      const setStatus = (text, kind) => {
+        els.status.textContent = text;
+        els.status.className = 'pill-soft ' + (kind || 'ok');
+      };
+
+      const newRun = (seed, resetRestarts) => {
+        clearTimeout(app.qnnTimer);
+        app.qnnTimer = 0;
+        if (resetRestarts) {
+          restartIdx = 0; best = null; pool = []; ensemble = null; ensK = 0;
+          runSeed = Math.floor(Math.random() * 100000) + 1;
+        }
+        trainer = QNNCore.createTrainer(split.train, 2, layersNow(), lrNow(), runSeed);
+        hist = [];
+        running = false; paused = false; finished = false;
+        startTime = performance.now();
+        els.pause.textContent = 'Pause';
+        renderAll();
+      };
+
+      const rebuild = (kind) => {
+        split = splitFor(kind, samplesNow());
+        newRun(1, true);
+        setStatus('ready', 'ok');
+      };
+
+      const beginRestart = (k) => {
+        restartIdx = k;
+        trainer = QNNCore.createTrainer(split.train, 2, layersNow(), lrNow(), runSeed + k * 104729);
+        hist = [];
+        running = true; paused = false; finished = false;
+        startTime = performance.now();
+        els.train.disabled = true;
+        els.pause.disabled = false;
+        els.pause.textContent = 'Pause';
+        setStatus(`restart ${k + 1}/${totalRestarts()} · best val ${best ? (best.valAcc * 100).toFixed(1) + '%' : '—'}`, 'ok');
+        loop();
+      };
+
+      const loop = () => {
+        if (!running || paused) return;
+        let last = null;
+        const deadline = performance.now() + 60;
+        while (trainer.stepCount < maxSteps && performance.now() < deadline) {
+          last = trainer.step();
+        }
+        if (!last) return;
+        const val = QNNCore.evaluate(trainer.params(), 2, layersNow(), split.val);
+        const test = QNNCore.evaluate(trainer.params(), 2, layersNow(), split.test);
+        hist.push({ step: last.step, loss: last.loss, acc: last.acc, testAcc: test.acc, valAcc: val.acc, ms: performance.now() - startTime });
+        renderAll();
+        if (trainer.stepCount >= maxSteps) {
+          running = false;
+          // Selection uses validation only; the test split is never consulted here.
+          const entry = { params: Float64Array.from(trainer.params()), valAcc: val.acc, valLoss: val.loss, testAcc: test.acc };
+          pool.push(entry);
+          if (!best || val.acc > best.valAcc || (val.acc === best.valAcc && val.loss < best.valLoss)) {
+            best = { params: entry.params, valAcc: val.acc, valLoss: val.loss, testAcc: test.acc, restart: restartIdx };
+          }
+          if (restartIdx < totalRestarts() - 1) {
+            setStatus(`restart ${restartIdx + 2}/${totalRestarts()} · best val ${(best.valAcc * 100).toFixed(1)}%`, 'ok');
+            beginRestart(restartIdx + 1);
+          } else {
+            finished = true;
+            const sel = QNNCore.selectEnsemble(pool, split.val, 2, layersNow(), 5);
+            ensemble = sel ? sel.ensemble : null;
+            ensK = sel ? sel.k : 0;
+            const ensTrain = ensemble ? QNNCore.evaluateEnsemble(ensemble, 2, layersNow(), split.train) : null;
+            const ensVal = ensemble ? QNNCore.evaluateEnsemble(ensemble, 2, layersNow(), split.val) : null;
+            const ensTest = ensemble ? QNNCore.evaluateEnsemble(ensemble, 2, layersNow(), split.test) : null;
+            const last = hist[hist.length - 1];
+            hist = hist.concat([{
+              step: maxSteps,
+              loss: ensTrain ? ensTrain.loss : last.loss,
+              acc: ensTrain ? ensTrain.acc : last.acc,
+              testAcc: ensTest ? ensTest.acc : last.testAcc,
+              valAcc: ensVal ? ensVal.acc : last.valAcc,
+              ensemble: ensK,
+            }]);
+            els.train.disabled = false;
+            els.pause.disabled = true;
+            els.pause.textContent = 'Pause';
+            renderAll();
+            const head = ensK > 1 ? `ensemble of ${ensK} (top ${ensK} by val)` : `best of ${restartIdx + 1} by val (run ${best.restart + 1})`;
+            const valPct = ((ensVal ? ensVal.acc : best.valAcc) * 100).toFixed(1);
+            const testPct = ((ensTest ? ensTest.acc : best.testAcc) * 100).toFixed(1);
+            setStatus(`done · ${head} · val ${valPct}% · test ${testPct}%`, 'ok');
+          }
+        } else {
+          app.qnnTimer = setTimeout(loop, 16);
+        }
+      };
+
+      const startRun = () => {
+        if (running) return;
+        if (finished) newRun(1, true);
+        beginRestart(0);
+      };
+
+      const togglePause = () => {
+        if (!running) return;
+        paused = !paused;
+        els.pause.textContent = paused ? 'Resume' : 'Pause';
+        setStatus(paused ? 'paused' : 'training', paused ? 'warn' : 'ok');
+        if (!paused) loop();
+      };
+
+      const resetAll = () => {
+        clearTimeout(app.qnnTimer);
+        app.qnnTimer = 0;
+        running = false; paused = false; finished = false;
+        newRun(Math.floor(Math.random() * 100000), true);
+        setStatus('ready', 'ok');
+      };
+
+      const activeEnsemble = () => (ensemble && ensemble.length ? ensemble : null);
+      const activeP1 = (x0, x1) => {
+        const ens = activeEnsemble();
+        return ens ? QNNCore.evalEnsembleP1(ens, 2, layersNow(), x0, x1) : QNNCore.evalP1(trainer.params(), 2, layersNow(), x0, x1);
+      };
+
+      const renderAll = () => {
+        const ens = activeEnsemble();
+        const test = ens ? QNNCore.evaluateEnsemble(ens, 2, layersNow(), split.test) : QNNCore.evaluate(trainer.params(), 2, layersNow(), split.test);
+        const last = hist.length ? hist[hist.length - 1] : null;
+        els.acc.textContent = last ? (last.testAcc * 100).toFixed(1) + '%' : '—';
+        els.loss.textContent = last ? last.loss.toFixed(3) : '—';
+        els.steps.textContent = `${trainer.stepCount} / ${maxSteps}`;
+        els.params.textContent = ens && ens.length > 1 ? `${ens.length}x${trainer.params().length}` : String(trainer.params().length);
+        if (els.circuitTitle) els.circuitTitle.textContent = ens && ens.length > 1 ? `ansatz · ensemble of ${ens.length} (avg prob)` : 'ansatz · RY / RZ + CNOT ring (q=2 both directions)';
+        renderPlot(activeP1, test);
+        renderCurve();
+        renderCircuit();
+        renderBloch(ens);
+        renderReadout(ens);
+        renderTrace();
+      };
+
+      const renderPlot = (p1Fn, test) => {
+        const W = 640, H = 410, pad = 34, pw = W - pad * 2, ph = H - pad * 2;
+        pctx.clearRect(0, 0, W, H);
+        pctx.fillStyle = '#040b0f';
+        pctx.fillRect(0, 0, W, H);
+        pctx.strokeStyle = 'rgba(77,208,225,0.10)';
+        pctx.lineWidth = 1;
+        for (let v = -1; v <= 1.001; v += 0.2) {
+          const x = pad + (v + 1) / 2 * pw;
+          const y = pad + (1 - v) / 2 * ph;
+          pctx.beginPath(); pctx.moveTo(x, pad); pctx.lineTo(x, pad + ph); pctx.stroke();
+          pctx.beginPath(); pctx.moveTo(pad, y); pctx.lineTo(pad + pw, y); pctx.stroke();
+        }
+        const GX = 36, GY = 24;
+        for (let gy = 0; gy < GY; gy++) {
+          for (let gx = 0; gx < GX; gx++) {
+            const x = -1 + 2 * (gx + 0.5) / GX;
+            const y = -1 + 2 * (gy + 0.5) / GY;
+            const p = p1Fn(x, y);
+            const r = Math.round(77 + (255 - 77) * p);
+            const g = Math.round(208 + (184 - 208) * p);
+            const b = Math.round(225 + (107 - 225) * p);
+            pctx.fillStyle = `rgba(${r},${g},${b},0.13)`;
+            pctx.fillRect(pad + gx * pw / GX, pad + (GY - 1 - gy) * ph / GY, pw / GX + 1, ph / GY + 1);
+          }
+        }
+        const pts = [];
+        for (let i = 0; i < split.train.n; i++) {
+          pts.push({ x: split.train.X[i * 2], y: split.train.X[i * 2 + 1], label: split.train.y[i], test: false,
+            p: p1Fn(split.train.X[i * 2], split.train.X[i * 2 + 1]) });
+        }
+        for (let i = 0; i < split.test.n; i++) {
+          pts.push({ x: split.test.X[i * 2], y: split.test.X[i * 2 + 1], label: split.test.y[i], test: true,
+            p: test.probs[i] });
+        }
+        for (const pt of pts) {
+          const sx = pad + (pt.x + 1) / 2 * pw;
+          const sy = pad + (1 - pt.y) / 2 * ph;
+          const col = pt.label === 0 ? '77,208,225' : '255,184,107';
+          if (pt.test) {
+            pctx.strokeStyle = `rgba(${col},0.95)`;
+            pctx.lineWidth = 1.5;
+            pctx.beginPath(); pctx.arc(sx, sy, 5.2, 0, Math.PI * 2); pctx.stroke();
+          } else {
+            pctx.fillStyle = `rgba(${col},0.9)`;
+            pctx.beginPath(); pctx.arc(sx, sy, 3.8, 0, Math.PI * 2); pctx.fill();
+          }
+          const ok = (pt.p > 0.5 ? 1 : 0) === pt.label;
+          if (!ok) {
+            pctx.strokeStyle = 'rgba(255,107,138,0.95)';
+            pctx.lineWidth = 1.5;
+            pctx.beginPath(); pctx.arc(sx, sy, 8, 0, Math.PI * 2); pctx.stroke();
+          }
+        }
+        const qx = pad + (query.x + 1) / 2 * pw;
+        const qy = pad + (1 - query.y) / 2 * ph;
+        pctx.strokeStyle = 'rgba(255,255,255,0.9)';
+        pctx.lineWidth = 1.5;
+        pctx.beginPath(); pctx.arc(qx, qy, 7, 0, Math.PI * 2); pctx.stroke();
+        pctx.beginPath(); pctx.moveTo(qx - 12, qy); pctx.lineTo(qx - 4, qy); pctx.moveTo(qx + 4, qy); pctx.lineTo(qx + 12, qy); pctx.stroke();
+        pctx.fillStyle = '#7f99a8';
+        pctx.font = '10px ui-monospace, monospace';
+        pctx.fillText('x1', W - 22, H - 12);
+        pctx.fillText('x0', 12, 18);
+        pctx.fillStyle = 'rgba(185,202,211,0.75)';
+        pctx.fillText('-1', pad - 18, pad + ph + 14);
+        pctx.fillText('0', pad + pw / 2 - 6, pad + ph + 14);
+        pctx.fillText('1', pad + pw - 12, pad + ph + 14);
+      };
+
+      const renderReadout = (ens) => {
+        const st = ens ? QNNCore.evalEnsembleState(ens, 2, layersNow(), query.x, query.y) : QNNCore.evalState(trainer.params(), 2, layersNow(), query.x, query.y);
+        const pred = st.p0 > 0.5 ? 0 : 1;
+        const col = pred === 0 ? 'var(--cyan)' : 'var(--amber)';
+        els.readout.innerHTML =
+          `<div class="ro-row"><span>query</span><b>(${query.x.toFixed(2)}, ${query.y.toFixed(2)})</b></div>` +
+          `<div class="ro-row"><span>p(q0=0)</span><b>${st.p0.toFixed(4)}</b></div>` +
+          `<div class="ro-row"><span>prediction</span><b style="color:${col}">${pred === 0 ? 'class 0' : 'class 1'}</b></div>` +
+          `<div class="ro-row"><span>P(00) / P(01)</span><b>${st.probs[0].toFixed(3)} / ${st.probs[1].toFixed(3)}</b></div>` +
+          `<div class="ro-row"><span>P(10) / P(11)</span><b>${st.probs[2].toFixed(3)} / ${st.probs[3].toFixed(3)}</b></div>` +
+          `<div class="ro-row"><span>Bloch x / y / z</span><b>${st.bloch.x.toFixed(2)} / ${st.bloch.y.toFixed(2)} / ${st.bloch.z.toFixed(2)}</b></div>`;
+      };
+
+      const renderBloch = (ens) => {
+        const W = 240, H = 180, cx = 120, cy = 94, R = 62;
+        const st = ens ? QNNCore.evalEnsembleState(ens, 2, layersNow(), query.x, query.y) : QNNCore.evalState(trainer.params(), 2, layersNow(), query.x, query.y);
+        bctx.clearRect(0, 0, W, H);
+        bctx.fillStyle = '#040b0f';
+        bctx.fillRect(0, 0, W, H);
+        bctx.strokeStyle = 'rgba(120,180,200,0.35)';
+        bctx.lineWidth = 1;
+        bctx.beginPath(); bctx.arc(cx, cy, R, 0, Math.PI * 2); bctx.stroke();
+        bctx.beginPath(); bctx.ellipse(cx, cy, R, R * 0.34, 0, 0, Math.PI * 2); bctx.stroke();
+        bctx.strokeStyle = 'rgba(120,180,200,0.22)';
+        bctx.beginPath(); bctx.moveTo(cx - R, cy); bctx.lineTo(cx + R, cy); bctx.stroke();
+        bctx.beginPath(); bctx.moveTo(cx, cy - R); bctx.lineTo(cx, cy + R); bctx.stroke();
+        const vx = st.bloch.x, vy = st.bloch.y, vz = st.bloch.z;
+        const sx = cx + vx * R * 0.9;
+        const sy = cy - vz * R * 0.9 - vy * R * 0.34;
+        bctx.strokeStyle = '#ffb86b';
+        bctx.fillStyle = '#ffb86b';
+        bctx.lineWidth = 2;
+        bctx.beginPath(); bctx.moveTo(cx, cy); bctx.lineTo(sx, sy); bctx.stroke();
+        const ah = 5;
+        const a = Math.atan2(sy - cy, sx - cx);
+        bctx.beginPath();
+        bctx.moveTo(sx, sy);
+        bctx.lineTo(sx - ah * Math.cos(a - 0.4), sy - ah * Math.sin(a - 0.4));
+        bctx.lineTo(sx - ah * Math.cos(a + 0.4), sy - ah * Math.sin(a + 0.4));
+        bctx.closePath(); bctx.fill();
+        bctx.fillStyle = '#7f99a8';
+        bctx.font = '10px ui-monospace, monospace';
+        bctx.fillText('q0 Bloch', 10, 16);
+        bctx.fillText(`x ${vx.toFixed(2)}  y ${vy.toFixed(2)}  z ${vz.toFixed(2)}`, 10, H - 10);
+      };
+
+      const drawBox = (x, y, w, h, label) => {
+        cctx.fillStyle = 'rgba(77,208,225,0.10)';
+        cctx.fillRect(x, y, w, h);
+        cctx.strokeStyle = 'rgba(77,208,225,0.62)';
+        cctx.lineWidth = 1;
+        cctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+        cctx.fillStyle = '#9fd8e2';
+        cctx.font = '10px ui-monospace, monospace';
+        cctx.textAlign = 'center';
+        cctx.textBaseline = 'middle';
+        cctx.fillText(label, x + w / 2, y + h / 2);
+        cctx.textAlign = 'start';
+        cctx.textBaseline = 'alphabetic';
+      };
+
+      const renderCircuit = () => {
+        const W = 640, H = 170, y0 = 52, y1 = 128;
+        cctx.clearRect(0, 0, W, H);
+        cctx.fillStyle = '#040b0f';
+        cctx.fillRect(0, 0, W, H);
+        cctx.strokeStyle = 'rgba(140,190,210,0.55)';
+        cctx.lineWidth = 1;
+        cctx.beginPath(); cctx.moveTo(30, y0); cctx.lineTo(W - 74, y0); cctx.stroke();
+        cctx.beginPath(); cctx.moveTo(30, y1); cctx.lineTo(W - 74, y1); cctx.stroke();
+        const layers = layersNow();
+        const left = 42, right = W - 92, lw = (right - left) / layers;
+        for (let l = 0; l < layers; l++) {
+          const x = left + l * lw;
+          cctx.fillStyle = 'rgba(127,153,168,0.75)';
+          cctx.font = '9px ui-monospace, monospace';
+          cctx.textAlign = 'center';
+          cctx.fillText(String(l + 1), x + lw / 2, 16);
+          cctx.textAlign = 'start';
+          drawBox(x + 6, y0 - 38, 44, 26, 'RY');
+          drawBox(x + 6, y0 + 10, 44, 26, 'RZ');
+          drawBox(x + 6, y1 - 38, 44, 26, 'RY');
+          drawBox(x + 6, y1 + 10, 44, 26, 'RZ');
+          const cxn = x + lw * 0.62;
+          cctx.strokeStyle = 'rgba(255,184,107,0.8)';
+          cctx.beginPath(); cctx.moveTo(cxn, y0); cctx.lineTo(cxn, y1); cctx.stroke();
+          cctx.fillStyle = '#ffb86b';
+          cctx.beginPath(); cctx.arc(cxn, y0, 3, 0, Math.PI * 2); cctx.fill();
+          cctx.strokeStyle = '#ffb86b';
+          cctx.beginPath(); cctx.moveTo(cxn - 5, y1 - 5); cctx.lineTo(cxn + 5, y1 + 5); cctx.moveTo(cxn + 5, y1 - 5); cctx.lineTo(cxn - 5, y1 + 5); cctx.stroke();
+          // q == 2: the ring closes in both directions, so the layer has a reverse CNOT too.
+          const cxn2 = x + lw * 0.80;
+          cctx.strokeStyle = 'rgba(255,184,107,0.45)';
+          cctx.beginPath(); cctx.moveTo(cxn2, y0); cctx.lineTo(cxn2, y1); cctx.stroke();
+          cctx.fillStyle = 'rgba(255,184,107,0.7)';
+          cctx.beginPath(); cctx.arc(cxn2, y0, 2.4, 0, Math.PI * 2); cctx.fill();
+          cctx.strokeStyle = 'rgba(255,184,107,0.6)';
+          cctx.beginPath(); cctx.moveTo(cxn2 - 4, y1 - 4); cctx.lineTo(cxn2 + 4, y1 + 4); cctx.moveTo(cxn2 + 4, y1 - 4); cctx.lineTo(cxn2 - 4, y1 + 4); cctx.stroke();
+        }
+        drawBox(W - 84, y0 - 22, 46, 30, 'M');
+        cctx.fillStyle = 'rgba(185,202,211,0.7)';
+        cctx.font = '9px ui-monospace, monospace';
+        cctx.fillText('measure q0', W - 84, H - 12);
+      };
+
+      const renderCurve = () => {
+        const W = 320, H = 80, pad = 18;
+        kctx.clearRect(0, 0, W, H);
+        kctx.fillStyle = '#040b0f';
+        kctx.fillRect(0, 0, W, H);
+        kctx.strokeStyle = 'rgba(120,180,200,0.18)';
+        kctx.lineWidth = 1;
+        for (let i = 1; i < 4; i++) {
+          const y = pad + (H - pad * 2) * i / 4;
+          kctx.beginPath(); kctx.moveTo(pad, y); kctx.lineTo(W - 10, y); kctx.stroke();
+        }
+        if (hist.length < 2) {
+          kctx.fillStyle = '#7f99a8';
+          kctx.font = '10px ui-monospace, monospace';
+          kctx.fillText('awaiting training', pad, H / 2);
+          return;
+        }
+        const maxStep = Math.max(1, maxSteps);
+        const maxLoss = Math.max(0.5, ...hist.map((h) => h.loss));
+        const pt = (h, key, max) => [
+          pad + (h.step / maxStep) * (W - pad - 12),
+          H - pad - 8 - (h[key] / max) * (H - pad * 2 - 12),
+        ];
+        const line = (key, max, color) => {
+          kctx.strokeStyle = color;
+          kctx.lineWidth = 1.5;
+          kctx.beginPath();
+          hist.forEach((h, i) => {
+            const [x, y] = pt(h, key, max);
+            if (i === 0) kctx.moveTo(x, y); else kctx.lineTo(x, y);
+          });
+          kctx.stroke();
+        };
+        line('loss', maxLoss, '#4dd0e1');
+        line('testAcc', 1, '#ffb86b');
+        kctx.fillStyle = '#7f99a8';
+        kctx.font = '9px ui-monospace, monospace';
+        kctx.fillText('loss', 8, 12);
+        kctx.fillText('test acc', 8, 24);
+        kctx.fillText(String(maxStep), W - 34, H - 8);
+      };
+
+      const renderTrace = () => {
+        const rows = hist.slice(-8).reverse();
+        els.trace.innerHTML = rows.map((h) =>
+          `<div class="trace-row"><span>${h.step}</span><span>${h.loss.toFixed(3)}</span><span>${(h.acc * 100).toFixed(0)}%</span><span>${(h.testAcc * 100).toFixed(0)}%</span></div>`
+        ).join('');
+      };
+
+      app.qnnClick = (e) => {
+        const rect = plot.getBoundingClientRect();
+        const px = ((e.clientX - rect.left) / rect.width) * 640;
+        const py = ((e.clientY - rect.top) / rect.height) * 410;
+        const pad = 34, pw = 640 - pad * 2, ph = 410 - pad * 2;
+        query.x = Math.max(-1, Math.min(1, -1 + 2 * (px - pad) / pw));
+        query.y = Math.max(-1, Math.min(1, 1 - 2 * (py - pad) / ph));
+        renderAll();
+      };
+      plot.addEventListener('pointerdown', app.qnnClick);
+
+      els.dataset.addEventListener('change', () => rebuild(datasetNow()));
+      els.layers.addEventListener('change', () => newRun(1, true));
+      els.samples.addEventListener('change', () => rebuild(datasetNow()));
+      els.lr.addEventListener('change', () => newRun(1, true));
+      els.train.addEventListener('click', startRun);
+      els.pause.addEventListener('click', togglePause);
+      els.reset.addEventListener('click', resetAll);
+
+      body.querySelectorAll('.qnn-tab').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          body.querySelectorAll('.qnn-tab').forEach((b) => b.classList.toggle('active', b === btn));
+          body.querySelectorAll('.qnn-panel-page').forEach((p) => p.classList.toggle('active', p.dataset.page === btn.dataset.tab));
+        });
+      });
+
+      newRun(1, true);
+      setStatus('ready', 'ok');
+    },
+    destroy() {
+      clearTimeout(this.qnnTimer);
+      this.qnnTimer = 0;
+      if (this.qnnBody && this.qnnClick) this.qnnBody.querySelector('[data-plot]').removeEventListener('pointerdown', this.qnnClick);
+    },
+  };
+  return app;
+}
+const DESKTOP_APPS = [
+  { name: 'terminal', label: 'Terminal', icon: '»' },
+  { name: 'browser', label: 'Browser', icon: '◧' },
+  { name: 'filemanager', label: 'Files', icon: '▤' },
+  { name: 'sysinfo', label: 'Tasks', icon: '▦' },
+  { name: 'qminsky', label: 'QMinSky', icon: '◆' },
+  { name: 'qnn', label: 'QNN Lab', icon: '◈' },
+  { name: 'vnc', label: 'VNC', icon: '🖥' },
+];
+
+appRegistry.set('terminal', {
+  name: 'terminal', label: 'Terminal', icon: '»', kind: 'shell', priority: 0, baseMem: 900,
+  desc: 'shell · qminsky commands',
+  create: () => new Shell({ cwd: '/' }),
+});
+appRegistry.set('calculator', {
+  name: 'calculator', label: 'Calculator', icon: '▤', kind: 'app', priority: 1, baseMem: 512,
+  desc: 'arithmetic',
+  create: makeCalculator,
+});
+appRegistry.set('browser', {
+    name: 'browser', label: 'Browser', icon: '◧', kind: 'app', priority: 1, baseMem: 4096,
+    desc: 'fetch · parse · render pages',
+    create: (opts) => makeBrowserApp(opts),
+  });
+  appRegistry.set('ssh', {
+    name: 'ssh', label: 'SSH', icon: '⏣', kind: 'app', priority: 1, baseMem: 1024,
+    desc: 'interactive shell over ssh',
+    create: (opts) => makeSSHApp(opts),
+  });
+appRegistry.set('vnc', {
+    name: 'vnc', label: 'VNC', icon: '🖥', kind: 'app', priority: 1, baseMem: 2048,
+    desc: 'view a remote desktop (SVL RFB client)',
+    create: (opts) => makeVncApp(opts),
+  });
+appRegistry.set('editor', {
+  name: 'editor', label: 'Editor', icon: '▧', kind: 'app', priority: 1, baseMem: 2048,
+  desc: 'text files',
+  create: (opts) => makeEditor(opts),
+});
+appRegistry.set('filemanager', {
+  name: 'filemanager', label: 'Files', icon: '▤', kind: 'app', priority: 1, baseMem: 1536,
+  desc: 'virtual filesystem',
+  create: (opts) => makeFileManager(opts),
+});
+appRegistry.set('sysinfo', {
+  name: 'sysinfo', label: 'Tasks', icon: '▦', kind: 'app', priority: 1, baseMem: 2048,
+  desc: 'processes · scheduler',
+  create: makeSysInfo,
+});
+appRegistry.set('snake', {
+  name: 'snake', label: 'Snake', icon: '▭', kind: 'app', priority: 1, baseMem: 1024,
+  desc: 'arcade',
+  create: makeSnake,
+});
+appRegistry.set('qminsky', {
+  name: 'qminsky', label: 'QMinSky', icon: '◆', kind: 'app', priority: 1, baseMem: 4096,
+  desc: 'qsim · branch table · registers',
+  create: makeQMinSky,
+});
+appRegistry.set('qnn', {
+  name: 'qnn', label: 'QNN Lab', icon: '◈', kind: 'app', priority: 1, baseMem: 3072,
+  desc: '2-qubit variational classifier · parameter-shift gradients',
+  create: makeQNN,
+});
+
+/* ================================================================ boot UI */
+function buildDesktopIcons() {
+  const el = $('#desktopIcons');
+  if (!el) return;
+  el.innerHTML = DESKTOP_APPS.map((a) => `<div class="desktop-icon" data-app="${a.name}"><div class="di-ico">${a.icon}</div><div>${a.label}</div></div>`).join('');
+  el.addEventListener('click', (e) => {
+    const icon = e.target.closest('.desktop-icon');
+    if (icon) launch(icon.dataset.app);
+  });
+}
+
+function buildStartMenu() {
+  const el = $('#startApps');
+  if (!el) return;
+  el.innerHTML = Array.from(appRegistry.values())
+    .map((d) => `<button class="start-app" data-app="${d.name}">
+      <span class="sa-ico">${d.icon}</span>
+      <span class="sa-t"><span class="sa-n">${esc(d.label)}</span><span class="sa-d">${esc(d.desc || '')}</span></span>
+    </button>`)
+    .join('');
+  el.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-app]');
+    if (!b) return;
+    launch(b.dataset.app);
+    const sm = $('#startMenu');
+    if (sm) sm.hidden = true;
+  });
+}
+
+function wireChrome() {
+  const startBtn = $('#startBtn');
+  const startMenu = $('#startMenu');
+  if (startBtn && startMenu) {
+    startBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      startMenu.hidden = !startMenu.hidden;
+      startBtn.setAttribute('aria-expanded', String(!startMenu.hidden));
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (startMenu.hidden) return;
+      if (startMenu.contains(e.target) || e.target === startBtn) return;
+      startMenu.hidden = true;
+      startBtn.setAttribute('aria-expanded', 'false');
+    });
+  }
+  const qsimBtn = $('#qsimBtn');
+  if (qsimBtn) qsimBtn.addEventListener('click', () => { if (startMenu) startMenu.hidden = true; launch('qminsky'); });
+  const taskBtn = $('#taskBtn');
+  if (taskBtn) taskBtn.addEventListener('click', () => { if (startMenu) startMenu.hidden = true; launch('sysinfo'); });
+  const resetBtn = $('#resetOsBtn');
+  if (resetBtn) resetBtn.addEventListener('click', () => {
+    try { localStorage.removeItem(FS_KEY); } catch (e) { /* ignore */ }
+    location.reload();
+  });
+  const shutdownBtn = $('#shutdownOsBtn');
+  if (shutdownBtn) shutdownBtn.addEventListener('click', () => OS.commands.shutdown([], null));
+  const tb = $('#taskbarApps');
+  if (tb) {
+    tb.addEventListener('click', (e) => {
+      const b = e.target.closest('.task-app');
+      if (!b) return;
+      const win = OS.windows.find((w) => w.id === Number(b.dataset.win));
+      if (!win) return;
+      if (win.minimized) {
+        win.minimized = false;
+        win.el.classList.remove('minimized');
+        focusWindow(win);
+      } else if (focusedWin === win) {
+        minimizeWindow(win);
+      } else {
+        focusWindow(win);
+      }
+    });
+  }
+}
+
+/* ================================================================ boot */
+async function boot() {
+  const t0 = performance.now();
+  setBoot(0.04, 'reading qminsky control plane…', 'qminsky_qsim_batch.wasm · qminsky_grover256.wasm');
+  await sleep(140);
+  setBoot(0.18, 'loading qsim batch kernel…', 'qminsky_qsim_batch.wasm');
+  try {
+    await loadQsim();
+    setBoot(0.36, 'qsim online', `${QSIM_PAGES} pages · ${QSIM_AMPS} amplitudes`);
+  } catch (e) {
+    console.warn('qsim load failed', e);
+    setBoot(0.36, 'qsim module not found', 'qsim and qminsky will be offline');
+  }
+  await sleep(140);
+  setBoot(0.48, 'loading grover kernel…', 'qminsky_grover256.wasm');
+  try {
+    await loadGrover();
+    setBoot(0.66, 'grover online', `${G_PAGES} pages · ${G_PAGES * 64} hash slots`);
+  } catch (e) {
+    console.warn('grover load failed', e);
+    setBoot(0.66, 'grover module not found', 'qgrep will report an offline kernel');
+  }
+  await sleep(140);
+  // Preload the full Tanakh (WLC, ~2.66M chars) for `llm train tanakh`. The
+  // fetch is non-blocking: the shell boots immediately and the corpus is
+  // ready a moment later; if it fails, `llm train tanakh` says so.
+  fetch('tanakh.txt', { cache: 'no-store' }).then((r) => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.text();
+  }).then((t) => { OS.llmTanakh = t; })
+    .catch((e) => { console.warn('tanakh preload failed', e); OS.llmTanakh = null; });
+  setBoot(0.76, 'mounting virtual filesystem…', 'qminsky_os_fs_v1 · localStorage');
+  OS.fs = loadFS();
+  await sleep(140);
+  setBoot(0.86, 'starting scheduler and control plane…', '4 registers · 6 steps · 8-way batched');
+  buildDesktopIcons();
+  buildStartMenu();
+  wireChrome();
+  startClock();
+
+  const desktop = $('#desktop');
+  if (desktop) desktop.hidden = false;
+
+  const shell = new Shell({ cwd: '/' });
+  shell.name = 'shell';
+  shell.label = 'Terminal';
+  shell.icon = '»';
+  const proc = makeProcess({ name: 'shell', kind: 'shell', app: shell, priority: 0, mem: 900 });
+  shell.proc = proc;
+  shell.pid = proc.pid;
+  OS.shells.push(shell);
+  const win = new Window(shell, { width: 840, height: 560, left: 160, top: 80 }).open({});
+  proc.windowId = win.id;
+  shell.win = win;
+
+  OS.ready = true;
+  OS.running = true;
+  OS.startedAt = Date.now();
+  startScheduler();
+  renderTaskbar();
+  updateTaskMetrics();
+
+  bootEl.classList.add('gone');
+  setStatus('running', 'ok');
+  shell.printLine('');
+  shell.printLine(`QMinSky OS booted in ${(performance.now() - t0).toFixed(0)} ms. Type help, qgrep quantum, qsim, or open an app from the Start menu.`, 'ok');
+  console.log('QMinSky OS booted', { ms: performance.now() - t0, processes: OS.processes.length, wasm: { qsim: !!OS.qsimEx, grover: !!OS.groverEx } });
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+else boot();
