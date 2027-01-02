@@ -1,0 +1,1 @@
+{"status": 200, "headers": {"Content-Type": "text/html; charset=utf-8", "Content-Length": "239"}, "body": "<!doctype html><html><head><title>A &amp; B &lt; C &quot;D&quot; &#39;E&#39; &nbsp;F</title></head><body><p>First</p><div>Second</div><p>Third &amp; fourth</p><a href='/rel?a=1&amp;b=2'>link &amp; anchor</a><br><br>last</div></body></html>"}

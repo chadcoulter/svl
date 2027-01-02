@@ -67,3 +67,24 @@ def test_strict_accepts_for_in_loop_variable():
     src = ('module m { func main() type int { let a = [1, 2, 3] let s = 0 '
            'for x in a { s += x } return s } }')
     compile_file_to_wasm(src)
+
+
+def test_float32_annotation_is_a_float_type(wasmtime_module):
+    """Regression: a `float32` annotation must stay a float type.
+
+    `_type_ann_to_type` routed any unrecognized annotation spelling to `int`,
+    so `let a: float32 = f32(0.0)` failed with "float32 vs int" and every
+    `float32` local/field in the repo was rejected.  Compile it and run the
+    identity sin^2+cos^2 = 1 at 0 to prove the value is really f32.
+    """
+    from tests.conftest import run_main
+
+    src = ("module m {\n"
+           "  func main() type float32 {\n"
+           "    let a: float32 = f32(0.0)\n"
+           "    let b: float32 = sin_f32(a)\n"
+           "    return b + cos_f32(a)\n"
+           "  }\n"
+           "}\n")
+    wat = compile_file_to_wasm(src)
+    assert abs(run_main(wasmtime_module, wat) - 1.0) < 1e-6

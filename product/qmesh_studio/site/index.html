@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>MZI Studio — SVL fixed-point mesh vs single-photon qsim</title>
+  <meta
+    name="description"
+    content="A 4-mode, 6-MZI photonic mesh studio: an SVL-compiled Q10000 fixed-point table mesh compared with an ideal single-photon qsim, all running as WebAssembly in the browser."
+  />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 48 48" aria-hidden="true">
+          <rect x="1.5" y="1.5" width="45" height="45" rx="11" />
+          <path d="M14 13h20M14 35h20M24 13v22" />
+          <path d="M14 24h20" opacity=".55" />
+          <circle cx="24" cy="24" r="3.2" />
+          <path d="M20 20l8 8M28 20l-8 8" opacity=".7" />
+        </svg>
+        <div class="brand-text">
+          <div class="kicker">SVL → WebAssembly</div>
+          <h1>MZI <span>Studio</span></h1>
+          <p>4-mode · 6-MZI mesh · Q10000 fixed point vs ideal single-photon qsim</p>
+        </div>
+      </div>
+      <div class="topmeta">
+        <span class="pill" id="statusPill"><span class="dot"></span><span id="statusText">loading wasm…</span></span>
+        <span class="mono buildinfo">qmesh_studio.wasm</span>
+      </div>
+    </header>
+
+    <section class="presets" aria-labelledby="presetsHeading">
+      <div class="section-head">
+        <div>
+          <h2 id="presetsHeading">Target</h2>
+          <span class="hint">Exact SO(4) target → six table indices → SVL table + qsim</span>
+        </div>
+        <div class="preset-actions">
+          <span class="hint mono" id="presetCount"></span>
+          <button class="ghost" id="designBtn" type="button" aria-expanded="false" aria-controls="designPanel">Design</button>
+          <button class="ghost" id="shuffleBtn" type="button" title="Cycle a random preset">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h3l6 6h3M2 11h3l6-6h3M10 2l3 3-3 3M10 10l3 3-3 3" /></svg>
+            Shuffle
+          </button>
+        </div>
+      </div>
+      <div class="chip-row" id="chips" role="tablist" aria-label="Presets"></div>
+      <div class="preset-desc">
+        <div class="desc-main">
+          <div class="eyebrow"><span id="descFamily"></span><span id="descTable"></span></div>
+          <p id="descText"></p>
+        </div>
+        <div class="desc-meta mono" id="descMeta"></div>
+      </div>
+    </section>
+
+    <section class="design-panel" id="designPanel" hidden aria-labelledby="designHeading">
+      <div class="design-head">
+        <div>
+          <h3 id="designHeading">Design your own</h3>
+          <p>Six MZI angles in degrees · 0–180° · each angle maps to table index t = round(θ/180°·128)</p>
+        </div>
+        <button class="ghost tiny" id="designClose" type="button">Close</button>
+      </div>
+      <div class="design-grid" id="designGrid"></div>
+      <div class="design-actions">
+        <button class="primary" id="designApply" type="button">Build design</button>
+        <button class="ghost" id="designRandom" type="button">Randomize &amp; build</button>
+        <span class="design-msg" id="designMsg" role="status" aria-live="polite"></span>
+      </div>
+    </section>
+
+    <main class="workspace">
+      <section class="panel program-panel" aria-labelledby="programHeading">
+        <div class="panel-head">
+          <div>
+            <h2 id="programHeading">Program</h2>
+            <span class="hint">Six MZIs · Q10000 table</span>
+          </div>
+          <button class="ghost tiny" id="copyBtn" type="button">Copy indices</button>
+        </div>
+        <div class="program-list" id="program"></div>
+        <div class="footnote">
+          Index <span class="mono">t</span> maps to <span class="mono">θ = t/128·π</span>.
+          The table is the 129-point 0..π profile; the SVL mesh applies
+          <span class="mono">[[c,−s],[s,c]]</span> with truncating integer division.
+        </div>
+      </section>
+
+      <section class="panel mesh-panel" aria-labelledby="meshHeading">
+        <div class="panel-head">
+          <div>
+            <h2 id="meshHeading">Mesh action</h2>
+            <span class="hint">One photon · four modes · 16 amplitudes</span>
+          </div>
+          <span class="mono tiny muted" id="meshIndices"></span>
+        </div>
+        <div class="target-wrap">
+          <div class="target-head">
+            <h3>Target</h3>
+            <span class="hint">exact real SO(4) at the six synthesis angles · rows out, cols in</span>
+          </div>
+          <div id="targetMatrix" class="matrix-wrap"></div>
+        </div>
+        <div class="matrices-block">
+          <div class="matrices-head">
+            <h3>Same cell, three views</h3>
+            <span class="hint">scale ±1 · click any cell</span>
+          </div>
+          <div class="matrix-trio" id="matrixTrio"></div>
+        </div>
+      </section>
+
+      <section class="panel diagnostics-panel" aria-labelledby="errorHeading">
+        <div class="panel-head">
+          <div>
+            <h2 id="errorHeading">Error</h2>
+            <span class="hint" id="diffHint">table − target · includes index quantization</span>
+          </div>
+          <span class="mono tiny muted" id="diffLabel">Δ table</span>
+        </div>
+        <div class="segmented" id="diffToggle" role="group" aria-label="Error difference">
+          <button type="button" data-diff="table-target" class="active">table − target</button>
+          <button type="button" data-diff="qsim-target">qsim − target</button>
+          <button type="button" data-diff="table-qsim">table − qsim</button>
+        </div>
+        <div class="heatmap-wrap">
+          <div class="matrix-frame">
+            <div id="heatmap"></div>
+          </div>
+          <div class="legend" id="legend"></div>
+        </div>
+        <div class="metrics" id="metrics"></div>
+        <div class="cell-detail" id="cellDetail"></div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <span class="footer-item"><b>Target</b> exact real SO(4) at the six synthesis angles</span>
+      <span class="footer-item"><b>Table</b> SVL integer Q10000 mesh at the six table indices</span>
+      <span class="footer-item"><b>Qsim</b> ideal real f32 mesh at the same six indices</span>
+      <span class="footer-spacer"></span>
+      <span class="mono footer-metrics" id="footerMetrics"></span>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="app.js" defer></script>
+</body>
+</html>

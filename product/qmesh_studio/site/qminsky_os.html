@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <meta name="theme-color" content="#0b0f14" />
+  <title>QMinSky OS — browser OS powered by the qsim and qminsky</title>
+  <script>
+    // Apply the saved theme before first paint to avoid a light/dark flash.
+    try { if (localStorage.getItem('qminsky_theme_v1') === 'light') document.documentElement.dataset.theme = 'light'; } catch (e) {}
+  </script>
+  <meta
+    name="description"
+    content="A browser operating system whose scheduler is evaluated by a batched SVL qsim and whose control plane is the qminsky register machine. Includes a terminal, filesystem, apps, a Grover qgrep, and a 2-qubit quantum neural net lab."
+  />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="icon-192.png" sizes="192x192" />
+  <link rel="apple-touch-icon" href="icon-192.png" />
+  <link rel="stylesheet" href="qminsky_os.css?v=40" />
+  <link rel="stylesheet" href="interference_app.css?v=2" />
+  <link rel="stylesheet" href="cluster_app.css" />
+  <link rel="stylesheet" href="raft_app.css" />
+  <link rel="stylesheet" href="mission.css" />
+  <link rel="stylesheet" href="labs.css" />
+  <link rel="stylesheet" href="retro_app.css?v=4" />
+
+  <!-- Q-MACHINE universal demo dock -->
+  <link rel="stylesheet" href="../hub/dock.css?v=3">
+  <script src="../hub/dock.js?v=3" defer></script>
+</head>
+<body>
+  <div id="boot" class="boot" role="dialog" aria-label="QMinSky boot">
+    <div class="boot-card">
+      <div class="boot-logo" aria-hidden="true">
+        <svg viewBox="0 0 64 64">
+          <rect x="1.5" y="1.5" width="61" height="61" rx="14" />
+          <path d="M14 17h36M14 47h36M32 17v30" />
+          <path d="M22 24l10 8-10 8M42 24l-10 8 10 8" opacity=".85" />
+          <circle cx="32" cy="32" r="3.2" />
+          <circle cx="20" cy="20" r="1.6" opacity=".8" />
+          <circle cx="44" cy="44" r="1.6" opacity=".8" />
+        </svg>
+      </div>
+      <div class="boot-name">QMinSky <span>OS</span></div>
+      <div class="boot-sub">browser operating system · qsim scheduler · qminsky control plane</div>
+      <div class="boot-bar"><i id="bootBar"></i></div>
+      <div class="boot-status" id="bootStatus">initializing qminsky engine…</div>
+      <div class="boot-meta" id="bootMeta">qminsky_qsim_batch.wasm · qminsky_grover256.wasm</div>
+    </div>
+  </div>
+
+  <div id="desktop" class="desktop" role="main" aria-label="QMinSky desktop" hidden>
+    <canvas id="osField" class="os-field" aria-hidden="true"></canvas>
+    <div class="topbar">
+      <div class="tb-left">
+        <button id="startBtn" class="startbtn" type="button" aria-expanded="false" aria-controls="startMenu">
+          <span class="start-dot"></span>
+          <span class="start-label">QMinSky OS</span>
+        </button>
+        <div class="tb-clock" id="clock">--:--:--</div>
+      </div>
+      <div class="tb-right">
+        <span class="tb-ident" id="whoamiChip" hidden></span>
+        <span class="pill" id="osStatus"><span class="dot"></span><span id="osStatusText">booting…</span></span>
+        <span class="tb-metrics" id="tbMetrics">cpu 0% · mem 0 / 16 MB</span>
+        <button id="auroraBgBtn" class="tb-btn" type="button" aria-pressed="true">Aurora</button>
+        <button id="qsimBtn" class="tb-btn" type="button">QMinSky</button>
+        <button id="taskBtn" class="tb-btn" type="button">Tasks</button>
+      </div>
+    </div>
+
+    <div id="desktopIcons" class="desktop-icons" role="group" tabindex="0" aria-label="Desktop applications"></div>
+
+    <div id="windowsLayer" class="windows-layer" aria-label="Windows"></div>
+
+    <div id="startMenu" class="start-menu" role="dialog" aria-label="Start menu" hidden>
+      <div class="start-head">
+        <div class="start-title" id="startMenuTitle" data-i18n="start.title">QMinSky OS</div>
+        <div class="start-sub" id="startMenuSub" data-i18n="start.sub">demos · quantum · system</div>
+      </div>
+      <div class="start-body">
+        <nav class="start-side" id="startGroups" aria-label="App categories"></nav>
+        <div class="start-main">
+          <div class="start-crumb" id="startCrumb">Demos</div>
+          <div class="start-apps" id="startApps"></div>
+        </div>
+      </div>
+      <div class="start-foot">
+        <button id="shellOpenBtn" class="ghost tiny" type="button" data-i18n="start.shell">Shell</button>
+        <button id="paletteBtn" class="ghost tiny" type="button" title="Command palette (Ctrl+K)">Palette</button>
+        <button id="resetOsBtn" class="ghost tiny" type="button">Reset OS</button>
+        <button id="pwaInstallBtn" class="ghost tiny" type="button">Install OS</button>
+        <button id="shutdownOsBtn" class="ghost tiny danger" type="button">Shut down</button>
+      </div>
+    </div>
+
+    <div class="taskbar">
+      <button id="appsBtn" class="tb-apps" type="button" title="Open apps">▤ Apps</button>
+      <div id="taskbarApps" class="taskbar-apps"></div>
+      <div class="taskbar-right">
+        <span class="taskbar-qsim">qsim <b id="taskQsim">—</b></span>
+        <button id="shellSearchBtn" class="tb-icon" type="button" title="Search" aria-label="Search" data-i18n-aria="taskbar.search">⌕</button>
+        <button id="shellNotifyBtn" class="tb-icon" type="button" title="Notifications" aria-label="Notifications" data-i18n-aria="taskbar.notifications">🔔<span id="notifyBadge" class="notify-badge" hidden>0</span></button>
+        <span id="taskClock" class="task-clock">--:--</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <div id="shellPanel" class="shell-panel" role="dialog" aria-modal="true" aria-labelledby="shellPanelTitle" hidden>
+    <div class="shell-card">
+      <div class="shell-head">
+        <div>
+          <div id="shellPanelTitle" class="shell-title" data-i18n="shell.title">Shell</div>
+          <div class="shell-sub" data-i18n="shell.sub">search · settings · notifications</div>
+        </div>
+        <button id="shellCloseBtn" class="shell-close" type="button" aria-label="Close" data-i18n-aria="common.close">×</button>
+      </div>
+      <div class="shell-tabs" role="tablist" aria-label="Shell sections">
+        <button class="shell-tab active" data-shell-tab="search" role="tab" aria-selected="true"><span data-i18n="tabs.search">Search</span></button>
+        <button class="shell-tab" data-shell-tab="settings" role="tab" aria-selected="false"><span data-i18n="tabs.settings">Settings</span></button>
+        <button class="shell-tab" data-shell-tab="notifications" role="tab" aria-selected="false"><span data-i18n="tabs.notifications">Notifications</span> <span id="shellNotifyCount" class="shell-count" hidden>0</span></button>
+      </div>
+      <div class="shell-pane" data-pane="search" role="tabpanel">
+        <input id="shellSearchInput" class="input shell-search-input" type="search" placeholder="Search apps, files, commands…" autocomplete="off" aria-label="Search" data-i18n-placeholder="search.placeholder" />
+        <div id="shellSearchResults" class="shell-results" role="listbox" aria-label="Search results"></div>
+      </div>
+      <div class="shell-pane" data-pane="settings" role="tabpanel" hidden>
+        <div class="shell-settings">
+          <label class="shell-field"><span data-i18n="settings.theme">Theme</span>
+            <select id="shellThemeSelect" class="select"><option value="dark">Dark</option><option value="light">Light</option></select>
+          </label>
+          <label class="shell-field"><span data-i18n="settings.language">Language</span>
+            <select id="shellLangSelect" class="select"><option value="en">English</option><option value="es">Spanish</option></select>
+          </label>
+          <label class="shell-field"><span data-i18n="settings.defaultBrowser">Default browser</span>
+            <select id="shellBrowserSelect" class="select"><option value="svl">Browser (SVL) · interactive</option><option value="static">Browser (SVL static) · WASM only</option></select>
+          </label>
+          <div class="row">
+            <button id="shellResetWorkspace" class="btn ghost" type="button" data-i18n="settings.resetWorkspace">Reset workspace</button>
+          </div>
+          <div class="app-hint" data-i18n="settings.hint">Theme and language are stored locally in this browser.</div>
+        </div>
+      </div>
+      <div class="shell-pane" data-pane="notifications" role="tabpanel" hidden>
+        <div id="shellNotifyList" class="shell-notify-list"></div>
+        <div class="row right">
+          <button id="shellClearNotify" class="btn ghost" type="button" data-i18n="notifications.clear">Clear notifications</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="cmdPalette" class="cmd-palette" role="dialog" aria-modal="true" aria-labelledby="cmdPaletteTitle" hidden>
+    <div class="cmd-card">
+      <div class="cmd-head">
+        <div class="cmd-title" id="cmdPaletteTitle">Quick launch</div>
+        <button id="cmdCloseBtn" class="cmd-close" type="button" aria-label="Close command palette" aria-expanded="false">×</button>
+      </div>
+      <input id="cmdInput" class="cmd-input" type="text" placeholder="Type to search apps, files, commands, pages…" autocomplete="off" spellcheck="false" aria-label="Command search" />
+      <div id="cmdResults" class="cmd-results" role="listbox" aria-label="Command results"></div>
+      <div class="cmd-foot">
+        <span>↑↓ select</span>
+        <span>↵ open</span>
+        <span>esc close</span>
+        <span class="cmd-hint">Ctrl+K</span>
+      </div>
+    </div>
+  </div>
+
+  <div id="siteInstallModal" class="site-modal" role="dialog" aria-modal="true" aria-labelledby="siteInstallTitle" hidden>
+    <div class="site-card">
+      <div class="site-head">
+        <div id="siteInstallTitle" class="site-title">Install site as app</div>
+        <button id="siteInstallClose" class="site-close" type="button" aria-label="Close">×</button>
+      </div>
+      <div class="site-sub">Adds a desktop icon, Start menu entry, and command-palette result. It opens in its own browser window.</div>
+      <label class="site-field"><span>Name</span>
+        <input id="siteInstallName" class="site-input" type="text" maxlength="80" autocomplete="off" />
+      </label>
+      <label class="site-field"><span>URL</span>
+        <input id="siteInstallUrl" class="site-input" type="url" maxlength="2048" autocomplete="off" spellcheck="false" />
+      </label>
+      <label class="site-field short"><span>Icon</span>
+        <input id="siteInstallIcon" class="site-input icon-input" type="text" maxlength="8" value="🌐" autocomplete="off" />
+      </label>
+      <div id="siteInstallError" class="site-error" role="alert" hidden></div>
+      <div class="site-actions">
+        <button id="siteInstallCancel" class="btn ghost" type="button">Cancel</button>
+        <button id="siteInstallConfirm" class="btn primary" type="button">Install app</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="loginGate" class="login-gate" role="dialog" aria-modal="true" aria-labelledby="loginGateTitle" hidden>
+    <div class="login-card">
+      <div class="login-logo" aria-hidden="true">
+        <svg viewBox="0 0 64 64">
+          <rect x="1.5" y="1.5" width="61" height="61" rx="14" />
+          <path d="M14 17h36M14 47h36M32 17v30" />
+          <path d="M22 24l10 8-10 8M42 24l-10 8 10 8" opacity=".85" />
+          <circle cx="32" cy="32" r="3.2" />
+        </svg>
+      </div>
+      <h1 class="login-title" id="loginGateTitle">QMinSky OS</h1>
+      <p class="login-sub" id="loginGateSub">Sign in to this desktop</p>
+      <form id="loginForm" class="login-form">
+        <label class="login-field"><span>Username</span>
+          <input id="loginUser" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required />
+        </label>
+        <label class="login-field"><span>Password</span>
+          <input id="loginPass" name="password" type="password" autocomplete="current-password" required />
+        </label>
+        <div id="loginError" class="login-error" role="alert" hidden></div>
+        <button id="loginSubmit" class="login-submit" type="submit">Sign in</button>
+      </form>
+      <div class="login-foot" id="loginFoot">Host accounts</div>
+    </div>
+  </div>
+
+  <script src="qnn_core.js?v=5" defer></script>
+  <script src="qnn_text.js?v=5" defer></script>
+  <script src="llm_core.js?v=9" defer></script>
+  <script src="agent_brain.js?v=20" defer></script>
+  <script src="qms_auth.js?v=1" defer></script>
+  <script src="qms_bus.js?v=1" defer></script>
+  <script src="svl_fetch.js?v=3" defer></script>
+  <script src="svl_browser.js?v=9" defer></script>
+  <script src="git_core.js?v=18" defer></script>
+  <script src="hash_core.js?v=1" defer></script>
+  <script src="qm_many.js?v=39" defer></script>
+  <script src="qm_gates.js?v=18" defer></script>
+  <script src="qm_bench.js?v=8" defer></script>
+  <script src="qm_learn.js?v=5" defer></script>
+  <script src="tinybrowser/client.js?v=17" defer></script>
+  <script src="audit_core.js?v=3" defer></script>
+  <script src="field_core.js?v=10" defer></script>
+  <script src="nebula_app.js?v=10" defer></script>
+  <script src="desktop3d.js?v=4" defer></script>
+  <script src="retro_app.js?v=19" defer></script>
+  <script src="attest_core.js?v=6" defer></script>
+  <script src="qminsky_os.js?v=336" defer></script>
+  <script src="cluster_app.js?v=4" defer></script>
+  <script src="raft_app.js?v=6" defer></script>
+  <script src="vault_app.js?v=18" defer></script>
+  <script src="audit_app.js?v=7" defer></script>
+  <script src="sandbox_app.js?v=3" defer></script>
+  <script src="circuit_core.js?v=1" defer></script>
+  <script src="circuit_app.js?v=5" defer></script>
+  <script src="interference_app.js?v=8" defer></script>
+  <script src="mission_app.js?v=8" defer></script>
+  <script src="chaos_app.js?v=3" defer></script>
+  <script src="qms_store.js?v=1" defer></script>
+  <script src="vault_cluster_app.js?v=6" defer></script>
+  <script src="qkd_chat_app.js?v=5" defer></script>
+  <script src="grover_lab_app.js?v=2" defer></script>
+  <script src="snapshot_app.js?v=5" defer></script>
+  <script src="scheduler_lab_app.js?v=2" defer></script>
+  <script src="selfheal_app.js?v=2" defer></script>
+  <script src="collab_app.js?v=4" defer></script>
+  <script src="qkdlink_app.js?v=10" defer></script>
+</body>
+</html>

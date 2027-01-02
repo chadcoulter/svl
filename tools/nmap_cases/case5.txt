@@ -1,0 +1,27 @@
+Nmap scan report for 2001:db8::2
+Host is up (0.0003s latency).
+Device type: general purpose
+Running: Linux 5.x
+PORT   STATE SERVICE     VERSION
+22/tcp open  ssh         OpenSSH 8.0
+
+Nmap scan report for 192.168.1.10
+Host is up (0.001s latency).
+MAC Address: 00:11:22:33:44:55 (Router Vendor)
+Not shown: 998 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+443/tcp open  https      nginx
+22/tcp open  ssh         OpenSSH 8.0
+
+Nmap scan report for 2001:db8::1
+Host is up (0.0004s latency).
+PORT   STATE SERVICE     VERSION
+53/udp open  domain
+
+Nmap scan report for 192.168.1.5
+Host is up.
+Not shown: 65535 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+1/tcp open  mahjongg
+7/tcp open  echo
+22/tcp open  ssh

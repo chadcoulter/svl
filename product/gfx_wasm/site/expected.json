@@ -1,0 +1,7 @@
+{
+  "fnv1a32": 530632297,
+  "height": 720,
+  "note": "independent oracle render; the browser compares the engine's output to this",
+  "pixel_sha256": "9190edffd50940b98efc3fb0473afdf6a099a907ce7813315964c151e775307c",
+  "width": 1280
+}

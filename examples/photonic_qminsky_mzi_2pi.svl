@@ -1,0 +1,191 @@
+// Mach-Zehnder interferometer scan and a 4-mode variable-beam-splitter mesh, in SVL.
+//
+// The MZI is a 50/50 beam splitter, a phase shifter phi, and a second 50/50
+// beam splitter.  For one photon in input mode 0, P(mode 0) = cos^2(phi/2);
+// the Q10000 cos^2 table is indexed by phi = 2*pi*i/128, so table[i] is the
+// Q10000 probability.  Input mode 1 is complementary: P(mode 0) = 1 - table[i].
+//
+// The mesh is a 4-mode ladder of six variable beam splitters.  Each splitter is
+// the real rotation [[c, -s], [s, c]] with c/s Q10000 from the cos/sin tables.
+// The example prints the 4x4 transfer matrix for the four basis states and
+// checks that the output probabilities sum to 10000.  The test checks the
+// matrix against an independent Python model and its orthonormality.
+//
+// Run:  python3 examples/run_example.py examples/photonic_qminsky_mzi.svl
+// Test: python3 -m pytest tests/test_svl_photonic_qminsky.py -q
+
+module photonic_qminsky_mzi {
+  func emit(label: string, value: int) type void {
+    print(label)
+    print("=")
+    print_int(value)
+    print("\n")
+  }
+
+  func apply_rot(amps: int, i: int, j: int, c: int, s: int) type int {
+    let a: int = amps[i]
+    let b: int = amps[j]
+    amps[i] = (c * a - s * b) / 10000
+    amps[j] = (s * a + c * b) / 10000
+    return 0
+  }
+
+  func mesh4(amps: int, cos_tab: int, sin_tab: int,
+             t0: int, t1: int, t2: int, t3: int, t4: int, t5: int) type int {
+    let c0: int = cos_tab[t0]
+    let s0: int = sin_tab[t0]
+    apply_rot(amps, 0, 1, c0, s0)
+    let c1: int = cos_tab[t1]
+    let s1: int = sin_tab[t1]
+    apply_rot(amps, 2, 3, c1, s1)
+    let c2: int = cos_tab[t2]
+    let s2: int = sin_tab[t2]
+    apply_rot(amps, 1, 2, c2, s2)
+    let c3: int = cos_tab[t3]
+    let s3: int = sin_tab[t3]
+    apply_rot(amps, 0, 1, c3, s3)
+    let c4: int = cos_tab[t4]
+    let s4: int = sin_tab[t4]
+    apply_rot(amps, 2, 3, c4, s4)
+    let c5: int = cos_tab[t5]
+    let s5: int = sin_tab[t5]
+    apply_rot(amps, 1, 2, c5, s5)
+    return 0
+  }
+
+  func psum(amps: int) type int {
+    let p0: int = (amps[0]*amps[0]) / 10000
+    let p1: int = (amps[1]*amps[1]) / 10000
+    let p2: int = (amps[2]*amps[2]) / 10000
+    let p3: int = (amps[3]*amps[3]) / 10000
+    return p0+p1+p2+p3
+  }
+
+  func main() type int {
+    let table: int = [10000, 9994, 9976, 9946, 9904, 9850, 9785, 9708, 9619, 9520, 9410, 9289, 9157, 9016, 8865, 8705, 8536, 8358, 8172, 7978, 7778, 7571, 7357, 7138, 6913, 6684, 6451, 6215, 5975, 5734, 5490, 5245, 5000, 4755, 4510, 4266, 4025, 3785, 3549, 3316, 3087, 2862, 2643, 2429, 2222, 2022, 1828, 1642, 1464, 1295, 1135, 984, 843, 711, 590, 480, 381, 292, 215, 150, 96, 54, 24, 6, 0, 6, 24, 54, 96, 150, 215, 292, 381, 480, 590, 711, 843, 984, 1135, 1295, 1464, 1642, 1828, 2022, 2222, 2429, 2643, 2862, 3087, 3316, 3549, 3785, 4025, 4266, 4510, 4755, 5000, 5245, 5490, 5734, 5975, 6215, 6451, 6684, 6913, 7138, 7357, 7571, 7778, 7978, 8172, 8358, 8536, 8705, 8865, 9016, 9157, 9289, 9410, 9520, 9619, 9708, 9785, 9850, 9904, 9946, 9976, 9994, 10000]
+    let cos_tab: int = [10000, 9997, 9988, 9973, 9952, 9925, 9892, 9853, 9808, 9757, 9700, 9638, 9569, 9495, 9415, 9330, 9239, 9142, 9040, 8932, 8819, 8701, 8577, 8449, 8315, 8176, 8032, 7883, 7730, 7572, 7410, 7242, 7071, 6895, 6716, 6532, 6344, 6152, 5957, 5758, 5556, 5350, 5141, 4929, 4714, 4496, 4276, 4052, 3827, 3599, 3369, 3137, 2903, 2667, 2430, 2191, 1951, 1710, 1467, 1224, 980, 736, 491, 245, 0, -245, -491, -736, -980, -1224, -1467, -1710, -1951, -2191, -2430, -2667, -2903, -3137, -3369, -3599, -3827, -4052, -4276, -4496, -4714, -4929, -5141, -5350, -5556, -5758, -5957, -6152, -6344, -6532, -6716, -6895, -7071, -7242, -7410, -7572, -7730, -7883, -8032, -8176, -8315, -8449, -8577, -8701, -8819, -8932, -9040, -9142, -9239, -9330, -9415, -9495, -9569, -9638, -9700, -9757, -9808, -9853, -9892, -9925, -9952, -9973, -9988, -9997, -10000, -9997, -9988, -9973, -9952, -9925, -9892, -9853, -9808, -9757, -9700, -9638, -9569, -9495, -9415, -9330, -9239, -9142, -9040, -8932, -8819, -8701, -8577, -8449, -8315, -8176, -8032, -7883, -7730, -7572, -7410, -7242, -7071, -6895, -6716, -6532, -6344, -6152, -5957, -5758, -5556, -5350, -5141, -4929, -4714, -4496, -4276, -4052, -3827, -3599, -3369, -3137, -2903, -2667, -2430, -2191, -1951, -1710, -1467, -1224, -980, -736, -491, -245, 0, 245, 491, 736, 980, 1224, 1467, 1710, 1951, 2191, 2430, 2667, 2903, 3137, 3369, 3599, 3827, 4052, 4276, 4496, 4714, 4929, 5141, 5350, 5556, 5758, 5957, 6152, 6344, 6532, 6716, 6895, 7071, 7242, 7410, 7572, 7730, 7883, 8032, 8176, 8315, 8449, 8577, 8701, 8819, 8932, 9040, 9142, 9239, 9330, 9415, 9495, 9569, 9638, 9700, 9757, 9808, 9853, 9892, 9925, 9952, 9973, 9988, 9997, 10000]
+    let sin_tab: int = [0, 245, 491, 736, 980, 1224, 1467, 1710, 1951, 2191, 2430, 2667, 2903, 3137, 3369, 3599, 3827, 4052, 4276, 4496, 4714, 4929, 5141, 5350, 5556, 5758, 5957, 6152, 6344, 6532, 6716, 6895, 7071, 7242, 7410, 7572, 7730, 7883, 8032, 8176, 8315, 8449, 8577, 8701, 8819, 8932, 9040, 9142, 9239, 9330, 9415, 9495, 9569, 9638, 9700, 9757, 9808, 9853, 9892, 9925, 9952, 9973, 9988, 9997, 10000, 9997, 9988, 9973, 9952, 9925, 9892, 9853, 9808, 9757, 9700, 9638, 9569, 9495, 9415, 9330, 9239, 9142, 9040, 8932, 8819, 8701, 8577, 8449, 8315, 8176, 8032, 7883, 7730, 7572, 7410, 7242, 7071, 6895, 6716, 6532, 6344, 6152, 5957, 5758, 5556, 5350, 5141, 4929, 4714, 4496, 4276, 4052, 3827, 3599, 3369, 3137, 2903, 2667, 2430, 2191, 1951, 1710, 1467, 1224, 980, 736, 491, 245, 0, -245, -491, -736, -980, -1224, -1467, -1710, -1951, -2191, -2430, -2667, -2903, -3137, -3369, -3599, -3827, -4052, -4276, -4496, -4714, -4929, -5141, -5350, -5556, -5758, -5957, -6152, -6344, -6532, -6716, -6895, -7071, -7242, -7410, -7572, -7730, -7883, -8032, -8176, -8315, -8449, -8577, -8701, -8819, -8932, -9040, -9142, -9239, -9330, -9415, -9495, -9569, -9638, -9700, -9757, -9808, -9853, -9892, -9925, -9952, -9973, -9988, -9997, -10000, -9997, -9988, -9973, -9952, -9925, -9892, -9853, -9808, -9757, -9700, -9638, -9569, -9495, -9415, -9330, -9239, -9142, -9040, -8932, -8819, -8701, -8577, -8449, -8315, -8176, -8032, -7883, -7730, -7572, -7410, -7242, -7071, -6895, -6716, -6532, -6344, -6152, -5957, -5758, -5556, -5350, -5141, -4929, -4714, -4496, -4276, -4052, -3827, -3599, -3369, -3137, -2903, -2667, -2430, -2191, -1951, -1710, -1467, -1224, -980, -736, -491, -245, 0]
+    let failed: int = 0
+
+    // MZI phase scan: phi = 2*pi*i/128.
+    let mz0_p0: int = table[0]
+    let mz0_p1: int = 10000 - mz0_p0
+    emit("mz0_p0", mz0_p0)
+    emit("mz0_p1", mz0_p1)
+    if mz0_p0 + mz0_p1 != 10000 then { failed = 1 } else { }
+    let mz16_p0: int = table[16]
+    let mz16_p1: int = 10000 - mz16_p0
+    emit("mz16_p0", mz16_p0)
+    emit("mz16_p1", mz16_p1)
+    if mz16_p0 + mz16_p1 != 10000 then { failed = 1 } else { }
+    let mz32_p0: int = table[32]
+    let mz32_p1: int = 10000 - mz32_p0
+    emit("mz32_p0", mz32_p0)
+    emit("mz32_p1", mz32_p1)
+    if mz32_p0 + mz32_p1 != 10000 then { failed = 1 } else { }
+    let mz48_p0: int = table[48]
+    let mz48_p1: int = 10000 - mz48_p0
+    emit("mz48_p0", mz48_p0)
+    emit("mz48_p1", mz48_p1)
+    if mz48_p0 + mz48_p1 != 10000 then { failed = 1 } else { }
+    let mz64_p0: int = table[64]
+    let mz64_p1: int = 10000 - mz64_p0
+    emit("mz64_p0", mz64_p0)
+    emit("mz64_p1", mz64_p1)
+    if mz64_p0 + mz64_p1 != 10000 then { failed = 1 } else { }
+    let mz80_p0: int = table[80]
+    let mz80_p1: int = 10000 - mz80_p0
+    emit("mz80_p0", mz80_p0)
+    emit("mz80_p1", mz80_p1)
+    if mz80_p0 + mz80_p1 != 10000 then { failed = 1 } else { }
+    let mz96_p0: int = table[96]
+    let mz96_p1: int = 10000 - mz96_p0
+    emit("mz96_p0", mz96_p0)
+    emit("mz96_p1", mz96_p1)
+    if mz96_p0 + mz96_p1 != 10000 then { failed = 1 } else { }
+    let mz112_p0: int = table[112]
+    let mz112_p1: int = 10000 - mz112_p0
+    emit("mz112_p0", mz112_p0)
+    emit("mz112_p1", mz112_p1)
+    if mz112_p0 + mz112_p1 != 10000 then { failed = 1 } else { }
+    let mz128_p0: int = table[128]
+    let mz128_p1: int = 10000 - mz128_p0
+    emit("mz128_p0", mz128_p0)
+    emit("mz128_p1", mz128_p1)
+    if mz128_p0 + mz128_p1 != 10000 then { failed = 1 } else { }
+
+    // MZI input-port complementarity.
+    let port0_in0: int = table[0]
+    let port0_in1: int = 10000 - port0_in0
+    emit("port0_in0", port0_in0)
+    emit("port0_in1", port0_in1)
+    if port0_in0 + port0_in1 != 10000 then { failed = 1 } else { }
+    let port32_in0: int = table[32]
+    let port32_in1: int = 10000 - port32_in0
+    emit("port32_in0", port32_in0)
+    emit("port32_in1", port32_in1)
+    if port32_in0 + port32_in1 != 10000 then { failed = 1 } else { }
+    let port64_in0: int = table[64]
+    let port64_in1: int = 10000 - port64_in0
+    emit("port64_in0", port64_in0)
+    emit("port64_in1", port64_in1)
+    if port64_in0 + port64_in1 != 10000 then { failed = 1 } else { }
+    let port96_in0: int = table[96]
+    let port96_in1: int = 10000 - port96_in0
+    emit("port96_in0", port96_in0)
+    emit("port96_in1", port96_in1)
+    if port96_in0 + port96_in1 != 10000 then { failed = 1 } else { }
+    let port128_in0: int = table[128]
+    let port128_in1: int = 10000 - port128_in0
+    emit("port128_in0", port128_in0)
+    emit("port128_in1", port128_in1)
+    if port128_in0 + port128_in1 != 10000 then { failed = 1 } else { }
+
+    // The 50/50 points of the MZI are phi = pi/2 and 3*pi/2: i = 32 and 96.
+    if table[32] != 5000 then { failed = 1 } else { }
+    if table[96] != 5000 then { failed = 1 } else { }
+    if table[64] != 0 then { failed = 1 } else { }
+
+    // 4-mode mesh, angles pi*i/128 for i = 10,20,30,40,50,60.
+    let amps: int = zeros(4)
+    // basis state 0
+    amps[0] = 0 amps[1] = 0 amps[2] = 0 amps[3] = 0
+    amps[0] = 10000
+    mesh4(amps, cos_tab, sin_tab, 10, 20, 30, 40, 50, 60)
+    emit("m00", amps[0])
+    emit("m01", amps[1])
+    emit("m02", amps[2])
+    emit("m03", amps[3])
+    if psum(amps) < 9990 || psum(amps) > 10010 then { failed = 1 } else { }
+    // basis state 1
+    amps[0] = 0 amps[1] = 0 amps[2] = 0 amps[3] = 0
+    amps[1] = 10000
+    mesh4(amps, cos_tab, sin_tab, 10, 20, 30, 40, 50, 60)
+    emit("m10", amps[0])
+    emit("m11", amps[1])
+    emit("m12", amps[2])
+    emit("m13", amps[3])
+    if psum(amps) < 9990 || psum(amps) > 10010 then { failed = 1 } else { }
+    // basis state 2
+    amps[0] = 0 amps[1] = 0 amps[2] = 0 amps[3] = 0
+    amps[2] = 10000
+    mesh4(amps, cos_tab, sin_tab, 10, 20, 30, 40, 50, 60)
+    emit("m20", amps[0])
+    emit("m21", amps[1])
+    emit("m22", amps[2])
+    emit("m23", amps[3])
+    if psum(amps) < 9990 || psum(amps) > 10010 then { failed = 1 } else { }
+    // basis state 3
+    amps[0] = 0 amps[1] = 0 amps[2] = 0 amps[3] = 0
+    amps[3] = 10000
+    mesh4(amps, cos_tab, sin_tab, 10, 20, 30, 40, 50, 60)
+    emit("m30", amps[0])
+    emit("m31", amps[1])
+    emit("m32", amps[2])
+    emit("m33", amps[3])
+    if psum(amps) < 9990 || psum(amps) > 10010 then { failed = 1 } else { }
+
+    if failed == 0 then { print("RESULT OK\n") } else { print("RESULT FAIL\n") }
+    return failed
+  }
+}

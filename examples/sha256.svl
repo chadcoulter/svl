@@ -1,0 +1,147 @@
+// SHA-256 in SVL (FIPS 180-4), for the secp256k1 scanner's 160-bit address.
+//
+// The input is a byte array (bytes 0..255); the scanner passes the 65-byte
+// uncompressed secp256k1 public key.  The output is 32 bytes, big-endian.
+//
+// SVL int is a 32-bit two's-complement word: addition wraps, << wraps, and
+// >> is arithmetic.  SHA-256 needs logical right shifts, so sha_lshr builds
+// the high-bit mask and clears the sign bits.  All round constants and the
+// initial hash are written as signed i32 two's-complement values.
+
+module sha256 {
+  func sha_lshr(x: int, n: int) type int {
+    let m: int = 0
+    if n > 0 then {
+      if n < 32 then {
+        m = ((1 << n) - 1) << (32 - n)
+      }
+    }
+    let q: int = 0
+    if n < 32 then {
+      q = x >> n
+    }
+    if n == 0 then {
+      q = x
+    }
+    return q & ~m
+  }
+
+  func sha_rotr(x: int, n: int) type int {
+    return sha_lshr(x, n) | (x << (32 - n))
+  }
+
+  func sha256(msg: int, len: int, out: int) type void {
+    let k: int = [1116352408, 1899447441, -1245643825, -373957723, 961987163, 1508970993, -1841331548, -1424204075, -670586216, 310598401, 607225278, 1426881987, 1925078388, -2132889090, -1680079193, -1046744716, -459576895, -272742522, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, -1740746414, -1473132947, -1341970488, -1084653625, -958395405, -710438585, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, -2117940946, -1838011259, -1564481375, -1474664885, -1035236496, -949202525, -778901479, -694614492, -200395387, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, -2067236844, -1933114872, -1866530822, -1538233109, -1090935817, -965641998]
+    let w: int = zeros(64)
+    let block: int = zeros(64)
+
+    let a: int = 1779033703
+    let b: int = -1150833019
+    let c: int = 1013904242
+    let d: int = -1521486534
+    let e: int = 1359893119
+    let f: int = -1694144372
+    let g: int = 528734635
+    let h: int = 1541459225
+
+    let nb: int = (len + 8) / 64 + 1
+    let bl: int = 0
+    while bl < nb {
+      let i: int = 0
+      while i < 64 {
+        let idx: int = bl * 64 + i
+        if idx < len then {
+          block[i] = msg[idx]
+        } else {
+          block[i] = 0
+        }
+        i += 1
+      }
+      if bl == len / 64 then {
+        block[len - bl * 64] = 128
+      }
+      if bl == nb - 1 then {
+        let bit_len: int = len * 8
+        let j: int = 0
+        let rem: int = bit_len
+        while j < 8 {
+          block[63 - j] = rem % 256
+          rem = rem / 256
+          j += 1
+        }
+      }
+
+      let t: int = 0
+      while t < 16 {
+        w[t] = (block[4 * t] << 24) | (block[4 * t + 1] << 16) | (block[4 * t + 2] << 8) | block[4 * t + 3]
+        t += 1
+      }
+      let q: int = 16
+      while q < 64 {
+        let s0: int = sha_rotr(w[q - 15], 7) ^ sha_rotr(w[q - 15], 18) ^ sha_lshr(w[q - 15], 3)
+        let s1: int = sha_rotr(w[q - 2], 17) ^ sha_rotr(w[q - 2], 19) ^ sha_lshr(w[q - 2], 10)
+        w[q] = w[q - 16] + s0 + w[q - 7] + s1
+        q += 1
+      }
+
+      let aa: int = a
+      let bb: int = b
+      let cc: int = c
+      let dd: int = d
+      let ee: int = e
+      let ff: int = f
+      let gg: int = g
+      let hh: int = h
+
+      let r: int = 0
+      while r < 64 {
+        let S1: int = sha_rotr(ee, 6) ^ sha_rotr(ee, 11) ^ sha_rotr(ee, 25)
+        let ch: int = (ee & ff) ^ (~ee & gg)
+        let t1: int = hh + S1 + ch + k[r] + w[r]
+        let S0: int = sha_rotr(aa, 2) ^ sha_rotr(aa, 13) ^ sha_rotr(aa, 22)
+        let maj: int = (aa & bb) ^ (aa & cc) ^ (bb & cc)
+        let t2: int = S0 + maj
+        hh = gg
+        gg = ff
+        ff = ee
+        ee = dd + t1
+        dd = cc
+        cc = bb
+        bb = aa
+        aa = t1 + t2
+        r += 1
+      }
+
+      a = a + aa
+      b = b + bb
+      c = c + cc
+      d = d + dd
+      e = e + ee
+      f = f + ff
+      g = g + gg
+      h = h + hh
+      bl += 1
+    }
+
+    let o: int = 0
+    while o < 8 {
+      let v: int = 0
+      if o == 0 then { v = a }
+      if o == 1 then { v = b }
+      if o == 2 then { v = c }
+      if o == 3 then { v = d }
+      if o == 4 then { v = e }
+      if o == 5 then { v = f }
+      if o == 6 then { v = g }
+      if o == 7 then { v = h }
+      out[4 * o] = (v >> 24) & 255
+      out[4 * o + 1] = (v >> 16) & 255
+      out[4 * o + 2] = (v >> 8) & 255
+      out[4 * o + 3] = v & 255
+      o += 1
+    }
+    free(w)
+    free(block)
+    free(k)
+  }
+}

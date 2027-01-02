@@ -15,6 +15,7 @@ This also documents the host ABI the backend expects:
 Only the imports a program actually calls are emitted, so a host may provide just those.
 The export is named `<module>_main`.
 """
+import math
 import os
 import sys, time
 
@@ -34,7 +35,7 @@ def main(argv):
     path = argv[1]
     src = open(path).read()
 
-    wat = compile_file_to_wasm(src)
+    wat = compile_file_to_wasm(src, base_dir=os.path.dirname(os.path.abspath(path)))
     engine = wasmtime.Engine()
     module = wasmtime.Module(engine, wasmtime.wat2wasm(wat))
     store = wasmtime.Store(engine)
@@ -103,6 +104,14 @@ def main(argv):
     linker.define_func("env", "malloc", wasmtime.FuncType([i32], [i32]), host_malloc)
     linker.define_func("env", "iterator_next", wasmtime.FuncType([i32], [i32]), lambda h: 0)
     linker.define_func("env", "await", wasmtime.FuncType([i32], [i32]), lambda x: x)
+    # Host sin/cos for the SVL externs: cos_pi_u/sin_pi_u take the integer
+    # numerator u_num and return f32 cos(pi*u_num/131072)/sin(...).  The Ry
+    # rotation itself runs in SVL; only these transcendentals are host-side.
+    f32 = wasmtime.ValType.f32()
+    linker.define_func("env", "cos_pi_u", wasmtime.FuncType([i32], [f32]),
+                       lambda u: math.cos(math.pi * u / 131072.0))
+    linker.define_func("env", "sin_pi_u", wasmtime.FuncType([i32], [f32]),
+                       lambda u: math.sin(math.pi * u / 131072.0))
     # --- File I/O host imports ---
     def host_fopen(ptr_path, len_path, ptr_mode, len_mode):
         path = bytes(read_mem(ptr_path, len_path)).decode("utf-8", "replace")

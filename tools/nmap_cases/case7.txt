@@ -1,0 +1,22 @@
+Nmap scan report for my host with spaces (10.1.2.3)
+Host is up (0.01s latency).
+MAC Address: ZZ:YY:XX:WW:VV:UU (Bad Vendor)
+Not shown: 65533 closed tcp ports (reset)
+PORT   STATE SERVICE     VERSION
+22/tcp open  ssh         OpenSSH_8.9
+23/tcp open  telnet
+53/udp open  domain
+80/tcp open  http        nginx
+443/tcp open  https      nginx
+3389/tcp open  ms-wbt-server
+5900/tcp open  vnc
+8080/tcp open  http-proxy
+8443/tcp open  https-alt  nginx
+9000/tcp open  cesium
+
+Nmap scan report for 10.1.2.4
+Host is up (0.001s latency).
+MAC Address: 00:11:22:33:44:56 (D-Link)
+Device type: access point
+PORT   STATE SERVICE     VERSION
+22/tcp open  ssh

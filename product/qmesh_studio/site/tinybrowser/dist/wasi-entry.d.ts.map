@@ -1,0 +1,1 @@
+{"version":3,"file":"wasi-entry.d.ts","sources":["../src/wasi-entry.ts"],"names":[],"mappings":"AAAA,OAAO,EACL,iBAAiB,EACjB,iBAAiB,EACjB,aAAa,GACd,MAAM,WAAW,CAAC;AACnB,YAAY,EAAE,kBAAkB,EAAE,WAAW,EAAE,MAAM,WAAW,CAAC;AAEjE,eAAO,MAAM,WAAW,KAGvB,CAAC;AACF,eAAO,MAAM,gBAAgB,KAG5B,CAAC"}

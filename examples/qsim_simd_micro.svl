@@ -1,0 +1,149 @@
+// Microbenchmark kernels for the first f32x4 SIMD builtins.
+//
+// These are pure elementwise kernels so the microbenchmark can separate the
+// vector instruction win from quantum access patterns. `add_vec4` and
+// `scale_vec4` process four elements per builtin call and finish with a scalar
+// tail; the scalar versions are the direct comparison.
+//
+// The bench_* wrappers repeat the kernel `reps` times inside SVL, so the host
+// call overhead is amortized away and the timing is kernel time, not call time.
+//
+// Run:  python3 examples/run_example.py examples/qsim_simd_micro.svl
+// Bench: python3 examples/bench_qsim_simd_micro.py
+
+module qsim_simd_micro {
+  func add_scalar(a: [f32], b: [f32], n: int) type void {
+    for i in 0..n {
+      a[i] = a[i] + b[i]
+    }
+  }
+
+  func add_vec4(a: [f32], b: [f32], n: int) type void {
+    let i: int = 0
+    while i + 4 <= n {
+      simd_add4_at(a, b, i)
+      i += 4
+    }
+    while i < n {
+      a[i] = a[i] + b[i]
+      i += 1
+    }
+  }
+
+  func add_vec16(a: [f32], b: [f32], n: int) type void {
+    let i: int = 0
+    while i + 16 <= n {
+      simd_add16_at(a, b, i)
+      i += 16
+    }
+    while i < n {
+      a[i] = a[i] + b[i]
+      i += 1
+    }
+  }
+
+  func scale_scalar(a: [f32], s: f32, n: int) type void {
+    for i in 0..n {
+      a[i] = a[i] * s
+    }
+  }
+
+  func scale_vec4(a: [f32], s: f32, n: int) type void {
+    let i: int = 0
+    while i + 4 <= n {
+      simd_scale4(a, s, i)
+      i += 4
+    }
+    while i < n {
+      a[i] = a[i] * s
+      i += 1
+    }
+  }
+
+  func bench_add_scalar(a: [f32], b: [f32], n: int, reps: int) type void {
+    let r: int = 0
+    while r < reps {
+      for i in 0..n {
+        a[i] = a[i] + b[i]
+      }
+      r += 1
+    }
+  }
+
+  func bench_add_vec4(a: [f32], b: [f32], n: int, reps: int) type void {
+    let r: int = 0
+    while r < reps {
+      let i: int = 0
+      while i + 4 <= n {
+        simd_add4_at(a, b, i)
+        i += 4
+      }
+      while i < n {
+        a[i] = a[i] + b[i]
+        i += 1
+      }
+      r += 1
+    }
+  }
+
+  func bench_add_vec16(a: [f32], b: [f32], n: int, reps: int) type void {
+    let r: int = 0
+    while r < reps {
+      let i: int = 0
+      while i + 16 <= n {
+        simd_add16_at(a, b, i)
+        i += 16
+      }
+      while i < n {
+        a[i] = a[i] + b[i]
+        i += 1
+      }
+      r += 1
+    }
+  }
+
+  func bench_scale_scalar(a: [f32], s: f32, n: int, reps: int) type void {
+    let r: int = 0
+    while r < reps {
+      for i in 0..n {
+        a[i] = a[i] * s
+      }
+      r += 1
+    }
+  }
+
+  func bench_scale_vec4(a: [f32], s: f32, n: int, reps: int) type void {
+    let r: int = 0
+    while r < reps {
+      let i: int = 0
+      while i + 4 <= n {
+        simd_scale4(a, s, i)
+        i += 4
+      }
+      while i < n {
+        a[i] = a[i] * s
+        i += 1
+      }
+      r += 1
+    }
+  }
+
+  func main() type int {
+    let n: int = 10
+    let a: [f32] = zeros_f32(n)
+    let b: [f32] = zeros_f32(n)
+    let i: int = 0
+    while i < n {
+      a[i] = f32(1.0)
+      b[i] = f32(2.0)
+      i += 1
+    }
+
+    add_vec4(a, b, n)
+    print_int(f32_bits(a[0]))
+    print(" ")
+    print_int(f32_bits(a[9]))
+    print("\nMICRO_OK\n")
+    return 0
+  }
+}

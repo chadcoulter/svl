@@ -604,6 +604,15 @@ class ASTBinaryDeserializer:
                     else:
                         out[k] = self._read_string()
                 return out
+            if discriminator == 'vec':
+                # dict {element_type: TypeExpr, size: Literal} -- writer sorts keys,
+                # so 'element_type' precedes 'size'; both values are nodes.
+                n = self._read_leb()
+                out = {}
+                for _ in range(n):
+                    k = self._read_string()
+                    out[k] = self._read_node_tagged()
+                return out
             return self._read_node_tagged()
         return self._read_node_tagged()
 

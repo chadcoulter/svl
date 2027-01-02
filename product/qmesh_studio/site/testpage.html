@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SVL Browser Test Page</title>
+  <style>
+    body { font: 16px/1.5 system-ui, sans-serif; max-width: 48rem; margin: 2rem auto; padding: 0 1rem; }
+    h1 { color: #0b5fff; }
+    table { border-collapse: collapse; }
+    th, td { border: 1px solid #999; padding: 6px 10px; }
+    img { max-width: 200px; }
+  </style>
+</head>
+<body>
+  <h1>SVL Browser Test Page</h1>
+  <p>This page exercises the static SVL renderer: text, a link, an image, a table, a list, and a form.</p>
+  <p><a href="https://example.com/">Example Domain</a> · <a href="/testpage2.html">Second page</a></p>
+  <h2>Image</h2>
+  <p><img src="/icon-192.png" alt="QMinSky icon"></p>
+  <h2>Table</h2>
+  <table>
+    <tr><th>Part</th><th>Value</th></tr>
+    <tr><td>SVL</td><td>parser / transcript</td></tr>
+    <tr><td>WASM</td><td>browser.wasm</td></tr>
+    <tr><td>JS</td><td>DOM tree + chrome</td></tr>
+  </table>
+  <h2>List</h2>
+  <ul>
+    <li>Fetch through the host proxy</li>
+    <li>Parse with browser.wasm (SVL)</li>
+    <li>Render with DOM APIs in JS</li>
+  </ul>
+  <h2>Form</h2>
+  <form action="/testpage.html" method="get">
+    <label for="q">Search</label>
+    <input id="q" name="q" placeholder="type something">
+    <button type="submit">Go</button>
+  </form>
+  <pre><code>SVL + WASM + JS</code></pre>
+</body>
+</html>

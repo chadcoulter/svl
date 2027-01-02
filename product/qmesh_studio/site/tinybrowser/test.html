@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>tinybrowser client test</title>
+<div id="out">loading...</div>
+<script src="client.js"></script>
+<script>
+(async () => {
+  const out = document.getElementById('out');
+  try {
+    const r = await TinyBrowserApp.navigate('https://example.com/');
+    out.textContent = 'OK url=' + r.url + ' html=' + r.html.length + ' shot=' + (r.screenshot || '').length + ' title=' + r.title;
+    window.__tb = {
+      ok: true,
+      url: r.url,
+      htmlLen: r.html.length,
+      shotLen: (r.screenshot || '').length,
+      title: r.title,
+      snippet: r.html.slice(0, 300),
+    };
+  } catch (e) {
+    out.textContent = 'ERR ' + (e && e.message || e);
+    window.__tb = { ok: false, error: String(e && e.stack || e) };
+  }
+})();
+</script>

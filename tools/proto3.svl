@@ -1,0 +1,51 @@
+// Probe 3: zeros arrays (write/read/index) + struct with int array field.
+module proto3 {
+  extern "c" func input() type string
+  extern "c" func in_ptr() type int
+  extern "c" func in_len() type int
+
+  struct D { x: int  y: int  z: int }
+  struct Holder { vals: int  n: int }
+
+  func main() type int {
+    print("START\n")
+
+    // zeros array: write/read/index
+    let a: int = zeros(64)
+    a[0] = 42
+    a[5] = 7
+    a[63] = 99
+    print("zeros a0=")
+    print_int(a[0])
+    print(" a5=")
+    print_int(a[5])
+    print(" a63=")
+    print_int(a[63])
+    print("\n")
+    print("ZEROS-OK\n")
+
+    // struct of ints + mutation
+    let r: D = D{x: 1, y: 2, z: 3}
+    r.y += 10
+    print("struct x/y/z=")
+    print_int(r.x)
+    print(" ")
+    print_int(r.y)
+    print(" ")
+    print_int(r.z)
+    print("\n")
+
+    // struct with int array field
+    let h: Holder = Holder{vals: zeros(16), n: 8}
+    h.vals[2] = 55
+    print("holder.vals[2]=")
+    print_int(h.vals[2])
+    print(" n=")
+    print_int(h.n)
+    print("\n")
+    print("HOLDER-OK\n")
+
+    print("DONE\n")
+    return 0
+  }
+}

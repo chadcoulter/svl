@@ -2,6 +2,34 @@
 // Fractal-hypercube hybrid geometry on Q-Minsky 37x73 lattice
 
 module menger_tesseract_hybrid {
+extern "c" func qminsky_init(nx: u32, ny: u32) type u64
+extern "c" func qminsky_set_field(h: u64, field: vec<f64, 2701>) type void
+extern "c" func qminsky_step(h: u64, dt: f64, learning_rate: f64) type void
+extern "c" func qminsky_cinc(h: u64, alpha: f64) type void
+extern "c" func qminsky_measure(h: u64) type vec<f64, 5>
+extern "c" func qminsky_get_field(h: u64) type vec<f64, 2701>
+extern "c" func zero_hybrid_state() type HybridState
+extern "c" func zero_field() type vec<f64, 2701>
+extern "c" func hybrid_populate(config: HybridConfig) type HybridState
+extern "c" func hybrid_project_to_lattice(state: HybridState, h: u64) type void
+extern "c" func hybrid_rotate_4d(state: HybridState, angles: vec<f64, 6>) type HybridState
+extern "c" func hybrid_compute_tesseract_vertices(scale: f64) type vec<f64, 64>
+extern "c" func tesseract_vertices(scale: f64) type vec<f64, 64>
+extern "c" func zero_points() type vec<HybridPoint, 6561>
+extern "c" func zero_coords() type vec<i32, 8>
+extern "c" func rotation_angles_config_1() type vec<f64, 6>
+extern "c" func rotation_angles_config_2() type vec<f64, 6>
+extern "c" func rotation_angles_config_3() type vec<f64, 6>
+extern "c" func build_rotation_matrix(angles: vec<f64, 6>) type vec<f64, 16>
+extern "c" func rotate_vertex_4d(vx: f64, vy: f64, vz: f64, vw: f64, R: vec<f64, 16>) type vec<f64, 4>
+extern "c" func project_4d_to_2d(vx: f64, vy: f64, vz: f64, vw: f64, mode: u32, distance: f64) type vec<f64, 2>
+extern "c" func pow_f64(base: f64, exp: f64) type f64
+extern "c" func log_f64(x: f64) type f64
+extern "c" func assert_coords_1() type vec<i32, 8>
+extern "c" func assert_coords_2() type vec<i32, 8>
+extern "c" func assert_coords_3() type vec<i32, 8>
+extern "c" func assert_coords_4() type vec<i32, 8>
+extern "c" func test_config() type HybridConfig
 
 // ─── Configuration ───
 const MAX_DIMENSIONS: u32 = 8
@@ -46,49 +74,28 @@ struct HybridState {
 
 // ─── Extern: Q-Minsky lattice operations ───
 
-extern "c" func qminsky_init(nx: u32, ny: u32) type u64
 
-extern "c" func qminsky_set_field(h: u64, field: vec<f64, 2701>) type void
 
-extern "c" func qminsky_step(h: u64, dt: f64, learning_rate: f64) type void
 
-extern "c" func qminsky_cinc(h: u64, alpha: f64) type void
 
-extern "c" func qminsky_measure(h: u64) type vec<f64, 5>
 
-extern "c" func qminsky_get_field(h: u64) type vec<f64, 2701>
 
 // ─── Extern: Hybrid operations ───
 
-extern "c" func zero_hybrid_state() type HybridState
 
-extern "c" func zero_field() type vec<f64, 2701>
 
-extern "c" func hybrid_populate(config: HybridConfig) type HybridState
 
-extern "c" func hybrid_project_to_lattice(state: HybridState, h: u64) type void
 
-extern "c" func hybrid_rotate_4d(state: HybridState, angles: vec<f64, 6>) type HybridState
 
-extern "c" func hybrid_compute_tesseract_vertices(scale: f64) type vec<f64, 64>
 
-extern "c" func tesseract_vertices(scale: f64) type vec<f64, 64>
 
-extern "c" func zero_points() type vec<HybridPoint, 6561>
 
-extern "c" func zero_coords() type vec<i32, 8>
 
-extern "c" func rotation_angles_config_1() type vec<f64, 6>
 
-extern "c" func rotation_angles_config_2() type vec<f64, 6>
 
-extern "c" func rotation_angles_config_3() type vec<f64, 6>
 
-extern "c" func build_rotation_matrix(angles: vec<f64, 6>) type vec<f64, 16>
 
-extern "c" func rotate_vertex_4d(vx: f64, vy: f64, vz: f64, vw: f64, R: vec<f64, 16>) type vec<f64, 4>
 
-extern "c" func project_4d_to_2d(vx: f64, vy: f64, vz: f64, vw: f64, mode: u32, distance: f64) type vec<f64, 2>
 
 // ─── Tesseract Geometry ───
 
@@ -303,15 +310,8 @@ func hybrid_fractal_dimension(config: HybridConfig) type f64 {
     return menger_dim + tesseract_contrib * sparsity
 }
 
-extern "c" func pow_f64(base: f64, exp: f64) type f64
-extern "c" func log_f64(x: f64) type f64
 
-extern "c" func assert_coords_1() type vec<i32, 8>
-extern "c" func assert_coords_2() type vec<i32, 8>
-extern "c" func assert_coords_3() type vec<i32, 8>
-extern "c" func assert_coords_4() type vec<i32, 8>
 
-extern "c" func test_config() type HybridConfig
 
 // ─── Main Entry Point ───
 

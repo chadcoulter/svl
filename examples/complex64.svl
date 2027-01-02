@@ -1,0 +1,99 @@
+// complex64 as a split real/imaginary pair of flat f32 arrays.
+//
+// A C64 value is { re, im }, both [f32] of length n. Arithmetic is in place,
+// uses one flat array per component, and allocates nothing inside the loops.
+// This exercises complex64 arithmetic at f32 precision; it is not a full
+// complex state-vector simulator (no sin/cos or gate scheduling here).
+//
+// Run:  python3 examples/run_example.py examples/complex64.svl
+
+module complex64 {
+  struct C64 { re: [f32]  im: [f32] }
+
+  func cadd(a: C64, b: C64) type void {
+    let n: int = len(a.re)
+    for i in 0..n {
+      a.re[i] = a.re[i] + b.re[i]
+      a.im[i] = a.im[i] + b.im[i]
+    }
+  }
+
+  func csub(a: C64, b: C64) type void {
+    let n: int = len(a.re)
+    for i in 0..n {
+      a.re[i] = a.re[i] - b.re[i]
+      a.im[i] = a.im[i] - b.im[i]
+    }
+  }
+
+  // In-place a = a * b. The four operands are loaded before either component
+  // is written, so aliasing a with b is safe for this implementation.
+  func cmul(a: C64, b: C64) type void {
+    let n: int = len(a.re)
+    for i in 0..n {
+      let ar: f32 = a.re[i]
+      let ai: f32 = a.im[i]
+      let br: f32 = b.re[i]
+      let bi: f32 = b.im[i]
+      a.re[i] = ar * br - ai * bi
+      a.im[i] = ar * bi + ai * br
+    }
+  }
+
+  func cscale(a: C64, s: float32) type void {
+    let n: int = len(a.re)
+    for i in 0..n {
+      a.re[i] = a.re[i] * s
+      a.im[i] = a.im[i] * s
+    }
+  }
+
+  func cneg(a: C64) type void {
+    let n: int = len(a.re)
+    for i in 0..n {
+      a.re[i] = -a.re[i]
+      a.im[i] = -a.im[i]
+    }
+  }
+
+  func show(label: string, c: C64, i: int) type void {
+    print(label)
+    print_int(f32_bits(c.re[i]))
+    print(" ")
+    print_int(f32_bits(c.im[i]))
+    print("\n")
+  }
+
+  func main() type int {
+    let ar: [f32] = zeros_f32(4)
+    let ai: [f32] = zeros_f32(4)
+    let br: [f32] = zeros_f32(4)
+    let bi: [f32] = zeros_f32(4)
+
+    ar[0] = f32(1.0)
+    ai[0] = f32(2.0)
+    br[0] = f32(3.0)
+    bi[0] = f32(4.0)
+
+    let x: C64 = C64{re: ar, im: ai}
+    let y: C64 = C64{re: br, im: bi}
+
+    cadd(x, y)
+    show("cadd=", x, 0)
+
+    cmul(x, y)
+    show("cmul=", x, 0)
+
+    cscale(x, f32(2.0))
+    show("cscale=", x, 0)
+
+    cneg(x)
+    show("cneg=", x, 0)
+
+    csub(x, y)
+    show("csub=", x, 0)
+
+    print("RESULT OK\n")
+    return 0
+  }
+}

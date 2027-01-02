@@ -1,0 +1,314 @@
+/* ---------- interference hologram ---------- */
+.interference-app {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: #02060b;
+  color: var(--text);
+  font-family: var(--mono);
+  user-select: none;
+}
+.interference-canvas,
+.interference-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.interference-canvas {
+  touch-action: none;
+  cursor: crosshair;
+}
+.interference-overlay {
+  pointer-events: none;
+  z-index: 2;
+}
+.interference-app.is-fail .interference-canvas,
+.interference-app.is-fail .interference-overlay {
+  display: none;
+}
+.holo-fail {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  text-align: center;
+  color: var(--amber);
+  font: 12px/1.6 var(--mono);
+}
+.holo-hud {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  font: 10.5px/1.2 var(--mono);
+  color: #9fb9c6;
+  pointer-events: none;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.9);
+}
+.holo-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #6ff0ff;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.holo-live i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #37e6ff;
+  box-shadow: 0 0 10px #37e6ff;
+  animation: holo-pulse 1.6s ease-in-out infinite;
+}
+@keyframes holo-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.7); }
+}
+.holo-stat {
+  color: #7f9aa7;
+}
+.holo-readout {
+  position: absolute;
+  left: 16px;
+  bottom: 46px;
+  z-index: 3;
+  max-width: min(560px, calc(100% - 340px));
+  font: 11px/1.45 var(--mono);
+  color: #bcd3dd;
+  pointer-events: none;
+  text-shadow: 0 1px 8px rgba(0, 0, 0, 0.9);
+}
+.holo-readout b {
+  color: #dff6ff;
+  font-weight: 500;
+}
+.holo-hint {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 3;
+  font: 10px/1.4 var(--mono);
+  color: #5d7480;
+  pointer-events: none;
+}
+.holo-panel {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  bottom: 14px;
+  z-index: 4;
+  width: 318px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 12px;
+  border: 1px solid rgba(111, 240, 255, 0.18);
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(7, 20, 28, 0.9), rgba(4, 12, 18, 0.92));
+  box-shadow: 0 24px 60px -24px rgba(0, 0, 0, 0.9), inset 0 0 0 1px rgba(0, 0, 0, 0.25);
+  backdrop-filter: blur(18px) saturate(1.15);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
+}
+.holo-panel::-webkit-scrollbar {
+  width: 8px;
+}
+.holo-panel::-webkit-scrollbar-thumb {
+  background: rgba(70, 120, 140, 0.5);
+  border-radius: 999px;
+}
+.holo-panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 2px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.holo-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+  letter-spacing: 0.01em;
+}
+.holo-sub {
+  margin-top: 3px;
+  color: var(--dim);
+  font-size: 10px;
+  line-height: 1.4;
+}
+.holo-section {
+  padding: 11px 0 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+}
+.holo-section:last-of-type {
+  border-bottom: 0;
+}
+.holo-label {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 7px;
+  color: var(--dim);
+  font-size: 9.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+.holo-dim {
+  color: #5d7480;
+  font-size: 9.5px;
+  letter-spacing: 0;
+  text-transform: none;
+}
+.holo-seg {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 5px;
+}
+.holo-seg button {
+  height: 28px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: rgba(8, 20, 27, 0.75);
+  color: var(--muted);
+  font: 11px var(--mono);
+  cursor: pointer;
+}
+.holo-seg button:hover {
+  border-color: rgba(111, 240, 255, 0.4);
+  color: var(--text);
+}
+.holo-seg button.on {
+  border-color: rgba(77, 208, 225, 0.65);
+  color: var(--cyan-2);
+  background: rgba(16, 48, 60, 0.75);
+  box-shadow: inset 0 0 12px rgba(77, 208, 225, 0.12);
+}
+.holo-field {
+  display: block;
+  margin: 9px 0 0;
+}
+.holo-field > span {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+  color: var(--dim);
+  font-size: 10px;
+}
+.holo-field b {
+  color: #cfe9f2;
+  font-weight: 500;
+}
+.holo-field input[type=range] {
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  background: transparent;
+  accent-color: #38e6ff;
+  cursor: pointer;
+}
+.holo-row {
+  display: flex;
+  gap: 6px;
+  margin-top: 8px;
+}
+.holo-row .btn {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+.holo-row .btn[aria-pressed="true"] {
+  border-color: rgba(77, 208, 225, 0.65);
+  color: var(--cyan-2);
+  background: linear-gradient(180deg, rgba(20, 55, 65, 0.95), rgba(12, 32, 40, 0.95));
+}
+.holo-row .btn[disabled] {
+  opacity: 0.4;
+}
+.holo-canvas {
+  display: block;
+  width: 100%;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.28);
+}
+.holo-bloch {
+  height: 142px;
+}
+.holo-histo {
+  height: 104px;
+}
+.holo-readout-small {
+  margin-top: 7px;
+  color: var(--muted);
+  font-size: 10px;
+  line-height: 1.5;
+}
+.holo-kv {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 3px 10px;
+  margin-top: 7px;
+  font-size: 10px;
+}
+.holo-kv dt {
+  color: var(--dim);
+}
+.holo-kv dd {
+  margin: 0;
+  color: #cfe0e7;
+  font-size: 10px;
+  text-align: right;
+}
+.holo-circuit {
+  margin: 0;
+  padding: 8px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(0, 0, 0, 0.3);
+  color: #9fb9c6;
+  font: 10px/1.45 var(--mono);
+  white-space: pre;
+  overflow-x: auto;
+}
+.holo-note {
+  margin-top: 9px;
+  color: #5d7480;
+  font-size: 9.5px;
+  line-height: 1.5;
+}
+.holo-note.ok {
+  color: var(--green);
+}
+.holo-note.warn {
+  color: var(--amber);
+}
+@media (max-width: 760px) {
+  .holo-panel {
+    top: auto;
+    right: 8px;
+    left: 8px;
+    bottom: 8px;
+    width: auto;
+    max-height: 46vh;
+  }
+  .holo-readout {
+    top: 64px;
+    bottom: auto;
+    max-width: calc(100% - 32px);
+  }
+  .holo-hint {
+    display: none;
+  }
+}

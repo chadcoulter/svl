@@ -5,6 +5,8 @@ The corpus is the workspace `*.svl` files plus `svl-release/examples/*.svl`. A h
 legacy fixtures never parsed before this work and still do not; they are excluded by the
 "compiled" count rather than by special-casing names.
 """
+import os
+
 import pytest
 
 from svl.abstract_interpretation import analyze_program
@@ -54,13 +56,17 @@ def test_corpus_compiles_and_roundtrips():
             continue
         ai = analyze_program(ast)
         ai_findings += len(ai.findings)
-        problems = verify_program(source)
-        if problems:
-            refused += 1
-            failures.append((path, problems[0]))
-            continue
+        if 'import "' not in source:
+            problems = verify_program(source)
+            if problems:
+                refused += 1
+                failures.append((path, problems[0]))
+                continue
+        # Imported programs are verified on the linked AST inside
+        # compile_file_to_wasm (the gate's documented contract); the unlinked
+        # source would report every imported function as an unknown identifier.
         try:
-            compile_file_to_wasm(source)
+            compile_file_to_wasm(source, base_dir=os.path.dirname(os.path.abspath(path)))
             compiled += 1
         except Exception as exc:                                # noqa: BLE001
             failures.append((path, f"{type(exc).__name__}: {exc}"))

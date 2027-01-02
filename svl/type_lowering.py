@@ -76,6 +76,9 @@ def type_to_valtype(t: Optional[Type]) -> Optional[str]:
         return {
             'int': 'i32',
             'float': 'f64',
+            'float32': 'f32',
+            'f64': 'f64',
+            'f32': 'f32',
             'bool': 'i32',      # represented as 0/1 in an i32 slot
             'string': 'i32',    # pointer to a length-prefixed data segment
             'void': 'i32',      # dummy; void functions emit no result
@@ -90,6 +93,16 @@ def type_to_valtype(t: Optional[Type]) -> Optional[str]:
 
 
 def is_float(t: Optional[Type]) -> bool:
+    return bool(t is not None and not isinstance(t, TypeVar)
+                and t.kind == 'prim' and t.args and t.args[0] == 'float')
+
+
+def is_float32(t: Optional[Type]) -> bool:
+    return bool(t is not None and not isinstance(t, TypeVar)
+                and t.kind == 'prim' and t.args and t.args[0] == 'float32')
+
+
+def is_float64(t: Optional[Type]) -> bool:
     return bool(t is not None and not isinstance(t, TypeVar)
                 and t.kind == 'prim' and t.args and t.args[0] == 'float')
 

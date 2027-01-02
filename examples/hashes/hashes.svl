@@ -1,0 +1,498 @@
+// hashes.svl — SHA-1, SHA-256 and MD5 for the QMinSky shell.
+//
+// The OS terminal's sha1sum/sha256sum/md5sum commands call this kernel.  It is
+// the same byte-stream ABI as the git core: the host supplies a request array
+// through req_byte/req_len and reads a framed reply from emit_byte (tag 2 +
+// u32be length + lowercase hex).
+//
+// The hash cores are the tested SVL implementations from examples/sha256.svl,
+// examples/md5.svl and examples/git_svl/gitsvl.svl.
+//
+// Build: python3 product/qmesh_studio/build_hashes.py
+
+module hashes {
+  extern "c" func req_byte(i: int) type int
+  extern "c" func req_len() type int
+  extern "c" func emit_byte(b: int) type int
+
+  func lshr(x: int, n: int) type int {
+    let m: int = 0
+    if n > 0 then {
+      if n < 32 then {
+        m = ((1 << n) - 1) << (32 - n)
+      }
+    }
+    let q: int = 0
+    if n < 32 then {
+      q = x >> n
+    }
+    if n == 0 then {
+      q = x
+    }
+    return q & ~m
+  }
+
+  func emit_u32(v: int) type void {
+    emit_byte(lshr(v, 24) & 255)
+    emit_byte(lshr(v, 16) & 255)
+    emit_byte(lshr(v, 8) & 255)
+    emit_byte(v & 255)
+  }
+
+  func emit_hex(buf: int, n: int) type void {
+    let i: int = 0
+    while i < n {
+      let b: int = buf[i] & 255
+      let hi: int = lshr(b, 4) & 15
+      let lo: int = b & 15
+      if hi < 10 then { emit_byte(48 + hi) } else { emit_byte(87 + hi) }
+      if lo < 10 then { emit_byte(48 + lo) } else { emit_byte(87 + lo) }
+      i += 1
+    }
+  }
+
+  func lshr(x: int, n: int) type int {
+    let m: int = 0
+    if n > 0 then {
+      if n < 32 then {
+        m = ((1 << n) - 1) << (32 - n)
+      }
+    }
+    let q: int = 0
+    if n < 32 then {
+      q = x >> n
+    }
+    if n == 0 then {
+      q = x
+    }
+    return q & ~m
+  }
+
+  func rotl(x: int, n: int) type int {
+    let r: int = n % 32
+    if r == 0 then { return x }
+    return (x << r) | lshr(x, 32 - r)
+  }
+
+  func sha1(msg: int, len: int, out: int) type void {
+    sha1_range(msg, 0, len, out, 0)
+  }
+
+  func sha1_range(buf: int, off: int, len: int, out: int, outoff: int) type void {
+    let w: int = zeros(80)
+    let block: int = zeros(64)
+    let h0: int = 1732584193
+    let h1: int = -271733879
+    let h2: int = -1732584194
+    let h3: int = 271733878
+    let h4: int = -1009589776
+    let nb: int = (len + 9 + 63) / 64
+    let bl: int = 0
+    while bl < nb {
+      let i: int = 0
+      while i < 64 {
+        let idx: int = bl * 64 + i
+        if idx < len then {
+          block[i] = buf[off + idx] & 255
+        } else {
+          block[i] = 0
+        }
+        i += 1
+      }
+      let off: int = len - bl * 64
+      if off >= 0 && off < 64 then {
+        block[off] = 128
+      }
+      if bl == nb - 1 then {
+        let j: int = 0
+        while j < 8 {
+          block[56 + j] = 0
+          j += 1
+        }
+        let hi: int = len / 536870912
+        let lo: int = (len - hi * 536870912) * 8
+        let k2: int = 0
+        while k2 < 4 {
+          block[59 - k2] = (hi / (1 << (8 * k2))) % 256
+          block[63 - k2] = (lo / (1 << (8 * k2))) % 256
+          k2 += 1
+        }
+      }
+      let t: int = 0
+      while t < 16 {
+        w[t] = (block[4 * t] << 24) | (block[4 * t + 1] << 16) | (block[4 * t + 2] << 8) | block[4 * t + 3]
+        t += 1
+      }
+      let q: int = 16
+      while q < 80 {
+        w[q] = rotl(w[q - 3] ^ w[q - 8] ^ w[q - 14] ^ w[q - 16], 1)
+        q += 1
+      }
+      let a: int = h0
+      let b: int = h1
+      let c: int = h2
+      let d: int = h3
+      let e: int = h4
+      let r: int = 0
+      while r < 80 {
+        let f: int = 0
+        let k: int = 0
+        if r < 20 then {
+          f = (b & c) | ((~b) & d)
+          k = 1518500249
+        } else {
+          if r < 40 then {
+            f = b ^ c ^ d
+            k = 1859775393
+          } else {
+            if r < 60 then {
+              f = (b & c) | (b & d) | (c & d)
+              k = -1894007588
+            } else {
+              f = b ^ c ^ d
+              k = -899497514
+            }
+          }
+        }
+        let temp: int = rotl(a, 5) + f + e + k + w[r]
+        e = d
+        d = c
+        c = rotl(b, 30)
+        b = a
+        a = temp
+        r += 1
+      }
+      h0 = h0 + a
+      h1 = h1 + b
+      h2 = h2 + c
+      h3 = h3 + d
+      h4 = h4 + e
+      bl += 1
+    }
+    let hs: int = [h0, h1, h2, h3, h4]
+    let o: int = 0
+    while o < 5 {
+      let v: int = hs[o]
+      let j2: int = 0
+      while j2 < 4 {
+        out[outoff + o * 4 + j2] = lshr(v, 24 - 8 * j2) & 255
+        j2 += 1
+      }
+      o += 1
+    }
+    free(w)
+    free(block)
+    free(hs)
+  }
+
+  func sha_lshr(x: int, n: int) type int {
+    let m: int = 0
+    if n > 0 then {
+      if n < 32 then {
+        m = ((1 << n) - 1) << (32 - n)
+      }
+    }
+    let q: int = 0
+    if n < 32 then {
+      q = x >> n
+    }
+    if n == 0 then {
+      q = x
+    }
+    return q & ~m
+  }
+
+  func sha_rotr(x: int, n: int) type int {
+    return sha_lshr(x, n) | (x << (32 - n))
+  }
+
+  func sha256(msg: int, len: int, out: int) type void {
+    let k: int = [1116352408, 1899447441, -1245643825, -373957723, 961987163, 1508970993, -1841331548, -1424204075, -670586216, 310598401, 607225278, 1426881987, 1925078388, -2132889090, -1680079193, -1046744716, -459576895, -272742522, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, -1740746414, -1473132947, -1341970488, -1084653625, -958395405, -710438585, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, -2117940946, -1838011259, -1564481375, -1474664885, -1035236496, -949202525, -778901479, -694614492, -200395387, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, -2067236844, -1933114872, -1866530822, -1538233109, -1090935817, -965641998]
+    let w: int = zeros(64)
+    let block: int = zeros(64)
+
+    let a: int = 1779033703
+    let b: int = -1150833019
+    let c: int = 1013904242
+    let d: int = -1521486534
+    let e: int = 1359893119
+    let f: int = -1694144372
+    let g: int = 528734635
+    let h: int = 1541459225
+
+    let nb: int = (len + 8) / 64 + 1
+    let bl: int = 0
+    while bl < nb {
+      let i: int = 0
+      while i < 64 {
+        let idx: int = bl * 64 + i
+        if idx < len then {
+          block[i] = msg[idx]
+        } else {
+          block[i] = 0
+        }
+        i += 1
+      }
+      if bl == len / 64 then {
+        block[len - bl * 64] = 128
+      }
+      if bl == nb - 1 then {
+        let bit_len: int = len * 8
+        let j: int = 0
+        let rem: int = bit_len
+        while j < 8 {
+          block[63 - j] = rem % 256
+          rem = rem / 256
+          j += 1
+        }
+      }
+
+      let t: int = 0
+      while t < 16 {
+        w[t] = (block[4 * t] << 24) | (block[4 * t + 1] << 16) | (block[4 * t + 2] << 8) | block[4 * t + 3]
+        t += 1
+      }
+      let q: int = 16
+      while q < 64 {
+        let s0: int = sha_rotr(w[q - 15], 7) ^ sha_rotr(w[q - 15], 18) ^ sha_lshr(w[q - 15], 3)
+        let s1: int = sha_rotr(w[q - 2], 17) ^ sha_rotr(w[q - 2], 19) ^ sha_lshr(w[q - 2], 10)
+        w[q] = w[q - 16] + s0 + w[q - 7] + s1
+        q += 1
+      }
+
+      let aa: int = a
+      let bb: int = b
+      let cc: int = c
+      let dd: int = d
+      let ee: int = e
+      let ff: int = f
+      let gg: int = g
+      let hh: int = h
+
+      let r: int = 0
+      while r < 64 {
+        let S1: int = sha_rotr(ee, 6) ^ sha_rotr(ee, 11) ^ sha_rotr(ee, 25)
+        let ch: int = (ee & ff) ^ (~ee & gg)
+        let t1: int = hh + S1 + ch + k[r] + w[r]
+        let S0: int = sha_rotr(aa, 2) ^ sha_rotr(aa, 13) ^ sha_rotr(aa, 22)
+        let maj: int = (aa & bb) ^ (aa & cc) ^ (bb & cc)
+        let t2: int = S0 + maj
+        hh = gg
+        gg = ff
+        ff = ee
+        ee = dd + t1
+        dd = cc
+        cc = bb
+        bb = aa
+        aa = t1 + t2
+        r += 1
+      }
+
+      a = a + aa
+      b = b + bb
+      c = c + cc
+      d = d + dd
+      e = e + ee
+      f = f + ff
+      g = g + gg
+      h = h + hh
+      bl += 1
+    }
+
+    let o: int = 0
+    while o < 8 {
+      let v: int = 0
+      if o == 0 then { v = a }
+      if o == 1 then { v = b }
+      if o == 2 then { v = c }
+      if o == 3 then { v = d }
+      if o == 4 then { v = e }
+      if o == 5 then { v = f }
+      if o == 6 then { v = g }
+      if o == 7 then { v = h }
+      out[4 * o] = (v >> 24) & 255
+      out[4 * o + 1] = (v >> 16) & 255
+      out[4 * o + 2] = (v >> 8) & 255
+      out[4 * o + 3] = v & 255
+      o += 1
+    }
+    free(w)
+    free(block)
+    free(k)
+  }
+
+  func md5_lshr(x: int, n: int) type int {
+    let m: int = 0
+    if n > 0 then {
+      if n < 32 then {
+        m = ((1 << n) - 1) << (32 - n)
+      }
+    }
+    let q: int = 0
+    if n < 32 then {
+      q = x >> n
+    }
+    if n == 0 then {
+      q = x
+    }
+    return q & ~m
+  }
+
+  func md5_rotr(x: int, n: int) type int {
+    return md5_lshr(x, n) | (x << (32 - n))
+  }
+
+  func md5(msg: int, len: int, out: int) type void {
+    let k: int = [-680876936, -389564586, 606105819, -1044525330, -176418897, 1200080426, -1473231341, -45705983, 1770035416, -1958414417, -42063, -1990404162, 1804603682, -40341101, -1502002290, 1236535329, -165796510, -1069501632, 643717713, -373897302, -701558691, 38016083, -660478335, -405537848, 568446438, -1019803690, -187363961, 1163531501, -1444681467, -51403784, 1735328473, -1926607734, -378558, -2022574463, 1839030562, -35309556, -1530992060, 1272893353, -155497632, -1094730640, 681279174, -358537222, -722521979, 76029189, -640364487, -421815835, 530742520, -995338651, -198630844, 1126891415, -1416354905, -57434055, 1700485571, -1894986606, -1051523, -2054922799, 1873313359, -30611744, -1560198380, 1309151649, -145523070, -1120210379, 718787259, -343485551]
+    let s: int = [7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21]
+    let w: int = zeros(64)
+    let block: int = zeros(64)
+
+    let a: int = 1732584193
+    let b: int = -271733879
+    let c: int = -1732584194
+    let d: int = 271733878
+
+    let nb: int = (len + 8) / 64 + 1
+    let bl: int = 0
+    while bl < nb {
+      let i: int = 0
+      while i < 64 {
+        let idx: int = bl * 64 + i
+        if idx < len then {
+          block[i] = msg[idx]
+        } else {
+          block[i] = 0
+        }
+        i += 1
+      }
+      if bl == len / 64 then {
+        block[len - bl * 64] = 128
+      }
+      if bl == nb - 1 then {
+        let bit_len: int = len * 8
+        let j: int = 0
+        let rem: int = bit_len
+        while j < 8 {
+          block[56 + j] = rem % 256
+          rem = rem / 256
+          j += 1
+        }
+      }
+
+      let t: int = 0
+      while t < 16 {
+        w[t] = block[4 * t] | (block[4 * t + 1] << 8) | (block[4 * t + 2] << 16) | (block[4 * t + 3] << 24)
+        t += 1
+      }
+      let q: int = 16
+      while q < 64 {
+        let s0: int = md5_rotr(w[q - 15], 7) ^ md5_rotr(w[q - 15], 18) ^ md5_lshr(w[q - 15], 3)
+        let s1: int = md5_rotr(w[q - 2], 17) ^ md5_rotr(w[q - 2], 19) ^ md5_lshr(w[q - 2], 10)
+        w[q] = w[q - 16] + s0 + w[q - 7] + s1
+        q += 1
+      }
+
+      let aa: int = a
+      let bb: int = b
+      let cc: int = c
+      let dd: int = d
+
+      let r: int = 0
+      while r < 64 {
+        let f: int = 0
+        let g: int = 0
+        if r < 16 then {
+          f = (b & c) | (~b & d)
+          g = r
+        } else {
+          if r < 32 then {
+            f = (d & b) | (~d & c)
+            g = (5 * r + 1) % 16
+          } else {
+            if r < 48 then {
+              f = b ^ c ^ d
+              g = (3 * r + 5) % 16
+            } else {
+              f = c ^ (b | ~d)
+              g = (7 * r) % 16
+            }
+          }
+        }
+        let tmp: int = d
+        d = c
+        c = b
+        b = b + md5_rotr(a + f + k[r] + w[g], 32 - s[r])
+        a = tmp
+        r += 1
+      }
+
+      a = a + aa
+      b = b + bb
+      c = c + cc
+      d = d + dd
+      bl += 1
+    }
+
+    let o: int = 0
+    while o < 4 {
+      let v: int = 0
+      if o == 0 then { v = a }
+      if o == 1 then { v = b }
+      if o == 2 then { v = c }
+      if o == 3 then { v = d }
+      out[4 * o] = v & 255
+      out[4 * o + 1] = (v >> 8) & 255
+      out[4 * o + 2] = (v >> 16) & 255
+      out[4 * o + 3] = (v >> 24) & 255
+      o += 1
+    }
+    free(w)
+    free(block)
+    free(k)
+    free(s)
+  }
+
+  // sel: 1 SHA-1, 2 SHA-256, 3 MD5.
+  func hash_main(sel: int) type int {
+    let n: int = req_len()
+    let buf: int = zeros(n + 8)
+    let i: int = 0
+    while i < n {
+      buf[i] = req_byte(i) & 255
+      i += 1
+    }
+    let outn: int = 20
+    if sel == 2 then { outn = 32 }
+    if sel == 3 then { outn = 16 }
+    let out: int = zeros(outn + 4)
+    if sel == 1 then {
+      sha1(buf, n, out)
+    } else {
+      if sel == 2 then {
+        sha256(buf, n, out)
+      } else {
+        md5(buf, n, out)
+      }
+    }
+    emit_byte(2)
+    emit_u32(outn * 2)
+    emit_hex(out, outn)
+    emit_byte(0)
+    free(buf)
+    free(out)
+    return 0
+  }
+
+  func sha1_main() type int {
+    return hash_main(1)
+  }
+
+  func sha256_main() type int {
+    return hash_main(2)
+  }
+
+  func md5_main() type int {
+    return hash_main(3)
+  }
+}

@@ -1,0 +1,841 @@
+// agent_json.svl — a small Hermes-like agent harness written in SVL.
+//
+// The loop, the transcript, the prompt builder, the JSON response-envelope
+// parser, the tool-argument parser, the tool dispatch, the budget/stop policy
+// and the self-checks all live in SVL.  The model inference, the search corpus
+// and the final byte emission are host externs, the same way sin/cos are host
+// imports in the qsim kernels.
+//
+// Model envelope (OpenAI-style):
+//   {"role":"assistant","content":"final text","tool_calls":[]}
+//   {"role":"assistant","content":null,"tool_calls":[
+//     {"id":"c1","type":"function",
+//      "function":{"name":"calc","arguments":"{\"a\":6,\"b\":7,\"op\":\"mul\"}"}}]}
+//
+// The SVL side extracts the first tool call's function name/arguments or the
+// final content, parses the flat arguments object, dispatches to calc or
+// lookup, and appends the assistant/tool messages to the transcript.  A
+// malformed envelope or empty final is an observation and a bounded retry,
+// not a fatal error.
+//
+// Exit codes: 0 ok, 2 model/tool failure budget, 3 turn budget, 4 invariant.
+
+
+module agent_json {
+  extern "c" func append_lit(dst: int, dlen: int, lit: string, cap: int) type int
+  extern "c" func fnd_search(q: int, qlen: int, out: int, ocap: int) type int
+  extern "c" func llm(prompt: int, plen: int, resp: int, rcap: int) type int
+  extern "c" func out(p: int, n: int) type int
+  extern "c" func key_eq(a: int, al: int, lit: string) type int
+
+  struct Log { tlen: int  count: int }
+  struct Calc { ok: int  val: int }
+  struct SRes { len: int  next: int }
+  struct JPos { kind: int  start: int  end: int }
+  struct Extracted { kind: int  name_len: int  args_len: int  content_len: int }
+  struct JCall { nlen: int  alen: int  idlen: int }
+
+  const MAX_PROMPT: int = 4096
+  const MAX_TRANSCRIPT: int = 8192
+  const MAX_MSGS: int = 32
+  const MAX_TOOL_OUT: int = 512
+  const MAX_TURNS: int = 8
+  const MAX_ERRORS: int = 3
+  const JMAX_RESP: int = 2048
+  const JMAX_NAME: int = 128
+  const JMAX_ARGS: int = 1024
+  const JMAX_FINAL: int = 1024
+  const JMAX_KEY: int = 128
+  const JMAX_CALLS: int = 8
+  func copy_words(dst: int, dlen: int, src: int, soff: int, slen: int, cap: int) type int {
+    if dlen < 0 || slen < 0 || soff < 0 || dlen + slen > cap then { return -1 }
+    let i: int = 0
+    while i < slen {
+      dst[dlen + i] = src[soff + i]
+      i += 1
+    }
+    return dlen + slen
+  }
+
+  // Decimal text of val into buf[0..]; return the length.  buf needs 32 words.
+  func fmt_int(buf: int, val: int) type int {
+    let i: int = 0
+    let neg: int = 0
+    let v: int = val
+    if v < 0 then { neg = 1; v = -v } else { }
+    if v == 0 then {
+      buf[0] = 48
+      return 1
+    } else {
+      while v > 0 {
+        buf[31 - i] = 48 + (v % 10)
+        v = v / 10
+        i += 1
+      }
+      let o: int = 0
+      if neg == 1 then { buf[o] = 45; o += 1 }
+      let j: int = 32 - i
+      while j <= 31 {
+        buf[o] = buf[j]
+        o += 1
+        j += 1
+      }
+      return o
+    }
+  }
+
+  func calc_int(a: int, b: int, op: int, r: Calc) type void {
+    if op == 0 then { r.ok = 1; r.val = a + b } else {
+      if op == 1 then { r.ok = 1; r.val = a - b } else {
+        if op == 2 then { r.ok = 1; r.val = a * b } else {
+          if op == 3 then {
+            if b == 0 then { r.ok = 0; r.val = 0 } else { r.ok = 1; r.val = a / b }
+          } else { r.ok = 0; r.val = 0 }
+        }
+      }
+    }
+  }
+
+  // Append one message to the transcript and record it.  0 ok, -1 full.
+  func append_msg(log: Log, tr: int, moff: int, mlen: int, mkind: int,
+                 text: int, tlen: int, kind: int) type int {
+    if log.count >= MAX_MSGS then { return -1 }
+    if log.tlen + tlen > MAX_TRANSCRIPT then { return -1 }
+    let nd: int = copy_words(tr, log.tlen, text, 0, tlen, MAX_TRANSCRIPT)
+    if nd < 0 then { return -1 }
+    moff[log.count] = log.tlen
+    mlen[log.count] = tlen
+    mkind[log.count] = kind
+    log.tlen = nd
+    log.count += 1
+    return 0
+  }
+
+  // Rebuild the prompt from the system literal, the user message (index 0) and
+  // messages first..count-1 (skipping 0).  Returns -1 if it does not fit.
+  func build_prompt(prompt: int, sys: string, tr: int, moff: int, mlen: int,
+                   mkind: int, mcount: int, first: int) type int {
+    let n: int = append_lit(prompt, 0, "system\n", MAX_PROMPT)
+    if n < 0 then { return -1 }
+    n = append_lit(prompt, n, sys, MAX_PROMPT)
+    if n < 0 then { return -1 }
+    n = append_lit(prompt, n, "\n\n", MAX_PROMPT)
+    if n < 0 then { return -1 }
+    n = append_lit(prompt, n, "user\n", MAX_PROMPT)
+    if n < 0 then { return -1 }
+    n = copy_words(prompt, n, tr, 0, mlen[0], MAX_PROMPT)
+    if n < 0 then { return -1 }
+    n = append_lit(prompt, n, "\n", MAX_PROMPT)
+    if n < 0 then { return -1 }
+    let i: int = first
+    while i < mcount {
+      if i != 0 then {
+        if mkind[i] == 2 then { n = append_lit(prompt, n, "assistant\n", MAX_PROMPT) } else {
+          if mkind[i] == 3 then { n = append_lit(prompt, n, "tool\n", MAX_PROMPT) } else {
+            if mkind[i] == 4 then { n = append_lit(prompt, n, "error\n", MAX_PROMPT) } else {
+              n = append_lit(prompt, n, "system\n", MAX_PROMPT)
+            }
+          }
+        }
+        if n < 0 then { return -1 }
+        n = copy_words(prompt, n, tr, moff[i], mlen[i], MAX_PROMPT)
+        if n < 0 then { return -1 }
+        n = append_lit(prompt, n, "\n", MAX_PROMPT)
+        if n < 0 then { return -1 }
+      }
+      i += 1
+    }
+    return n
+  }
+
+  // ---------------------------------------------------------------- main
+
+  func jskip_ws(j: int, n: int, i: int) type int {
+    while i < n && (j[i] == 32 || j[i] == 9 || j[i] == 10 || j[i] == 13) {
+      i += 1
+    }
+    return i
+  }
+
+  func jhex(c: int) type int {
+    if c >= 48 && c <= 57 then { return c - 48 } else {
+      if c >= 97 && c <= 102 then { return c - 87 } else {
+        if c >= 65 && c <= 70 then { return c - 55 } else { return -1 }
+      }
+    }
+  }
+
+  // Parse a JSON string starting at j[i] == '"'.  On success set sr.len to the
+  // unescaped length and sr.next to the index after the closing quote.
+  func jparse_string(j: int, n: int, i: int, out: int, cap: int, sr: SRes) type int {
+    sr.len = -1
+    sr.next = 0
+    if i >= n || j[i] != 34 then { return -1 }
+    i += 1
+    let k: int = 0
+    while i < n {
+      let c: int = j[i]
+      if c == 34 then {
+        sr.len = k
+        sr.next = i + 1
+        return 0
+      } else {
+        if c == 92 then {
+          i += 1
+          if i >= n then { return -1 }
+          let e: int = j[i]
+          if e == 34 || e == 92 || e == 47 then {
+            if k >= cap then { return -1 }
+            out[k] = e
+            k += 1
+            i += 1
+          } else {
+            if e == 98 then {
+              if k >= cap then { return -1 }
+              out[k] = 8
+              k += 1
+              i += 1
+            } else {
+              if e == 102 then {
+                if k >= cap then { return -1 }
+                out[k] = 12
+                k += 1
+                i += 1
+              } else {
+                if e == 110 then {
+                  if k >= cap then { return -1 }
+                  out[k] = 10
+                  k += 1
+                  i += 1
+                } else {
+                  if e == 114 then {
+                    if k >= cap then { return -1 }
+                    out[k] = 13
+                    k += 1
+                    i += 1
+                  } else {
+                    if e == 116 then {
+                      if k >= cap then { return -1 }
+                      out[k] = 9
+                      k += 1
+                      i += 1
+                    } else {
+                      if e == 117 then {
+                        i += 1
+                        let cp: int = 0
+                        let h: int = 0
+                        while h < 4 {
+                          if i >= n then { return -1 }
+                          let d: int = jhex(j[i])
+                          if d < 0 then { return -1 }
+                          cp = cp * 16 + d
+                          i += 1
+                          h += 1
+                        }
+                        if cp >= 55296 && cp <= 56319 then {
+                          if i + 1 < n && j[i] == 92 && j[i + 1] == 117 then {
+                            let cp2: int = 0
+                            let h2: int = 0
+                            i += 2
+                            while h2 < 4 {
+                              if i >= n then { return -1 }
+                              let d2: int = jhex(j[i])
+                              if d2 < 0 then { return -1 }
+                              cp2 = cp2 * 16 + d2
+                              i += 1
+                              h2 += 1
+                            }
+                            if cp2 >= 56320 && cp2 <= 57343 then {
+                              cp = 65536 + ((cp - 55296) * 1024) + (cp2 - 56320)
+                            } else { return -1 }
+                          } else { return -1 }
+                        } else {
+                          if cp >= 56320 && cp <= 57343 then { return -1 }
+                        }
+                        if k >= cap then { return -1 }
+                        out[k] = cp
+                        k += 1
+                      } else { return -1 }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          if k >= cap then { return -1 }
+          out[k] = c
+          k += 1
+          i += 1
+        }
+      }
+    }
+    return -1
+  }
+
+  func jskip_string(j: int, n: int, i: int) type int {
+    if i >= n || j[i] != 34 then { return -1 }
+    i += 1
+    while i < n {
+      if j[i] == 92 then {
+        i += 2
+      } else {
+        if j[i] == 34 then { return i + 1 } else { i += 1 }
+      }
+    }
+    return -1
+  }
+
+  func jskip_number(j: int, n: int, i: int) type int {
+    if i < n && j[i] == 45  then { i += 1 }
+    while i < n && j[i] >= 48 && j[i] <= 57 { i += 1 }
+    if i < n && j[i] == 46 then {
+      i += 1
+      while i < n && j[i] >= 48 && j[i] <= 57 { i += 1 }
+    }
+    if i < n && (j[i] == 101 || j[i] == 69) then {
+      i += 1
+      if i < n && (j[i] == 43 || j[i] == 45)  then { i += 1 }
+      while i < n && j[i] >= 48 && j[i] <= 57 { i += 1 }
+    }
+    return i
+  }
+
+  func jskip_value2(j: int, n: int, i: int) type int {
+    i = jskip_ws(j, n, i)
+    if i >= n then { return -1 }
+    if j[i] == 34  then { return jskip_string(j, n, i) }
+    if j[i] == 123  then { return jskip_object(j, n, i) }
+    if j[i] == 91  then { return jskip_array(j, n, i) }
+    if j[i] == 116 && i + 3 < n && j[i + 1] == 114 && j[i + 2] == 117 && j[i + 3] == 101 then {
+      return i + 4
+    }
+    if j[i] == 102 && i + 4 < n && j[i + 1] == 97 && j[i + 2] == 108 && j[i + 3] == 115 && j[i + 4] == 101 then {
+      return i + 5
+    }
+    if j[i] == 110 && i + 3 < n && j[i + 1] == 117 && j[i + 2] == 108 && j[i + 3] == 108 then {
+      return i + 4
+    }
+    if j[i] == 45 || (j[i] >= 48 && j[i] <= 57)  then { return jskip_number(j, n, i) }
+    return -1
+  }
+
+  func jskip_array(j: int, n: int, i: int) type int {
+    i = jskip_ws(j, n, i)
+    if i >= n || j[i] != 91  then { return -1 }
+    i = jskip_ws(j, n, i + 1)
+    if i < n && j[i] == 93  then { return i + 1 }
+    while i < n {
+      i = jskip_value2(j, n, i)
+      if i < 0 then { return -1 }
+      i = jskip_ws(j, n, i)
+      if i >= n then { return -1 }
+      if j[i] == 44 then {
+        i = jskip_ws(j, n, i + 1)
+      } else {
+        if j[i] == 93  then { return i + 1 } else { return -1 }
+      }
+    }
+    return -1
+  }
+
+  func jskip_object(j: int, n: int, i: int) type int {
+    i = jskip_ws(j, n, i)
+    if i >= n || j[i] != 123  then { return -1 }
+    i = jskip_ws(j, n, i + 1)
+    if i < n && j[i] == 125  then { return i + 1 }
+    while i < n {
+      i = jskip_ws(j, n, i)
+      if i >= n || j[i] != 34  then { return -1 }
+      i = jskip_string(j, n, i)
+      if i < 0 then { return -1 }
+      i = jskip_ws(j, n, i)
+      if i >= n || j[i] != 58  then { return -1 }
+      i = jskip_ws(j, n, i + 1)
+      i = jskip_value2(j, n, i)
+      if i < 0 then { return -1 }
+      i = jskip_ws(j, n, i)
+      if i >= n then { return -1 }
+      if j[i] == 44 then {
+        i = jskip_ws(j, n, i + 1)
+      } else {
+        if j[i] == 125  then { return i + 1 } else { return -1 }
+      }
+    }
+    return -1
+  }
+
+  // Compare a parsed key word array with a packed SVL string literal.
+  func jkey_eq(a: int, al: int, lit: string) type int {
+    return key_eq(a, al, lit)
+  }
+
+  // Find key_lit in the object starting at start (which must point at '{').
+  // Returns 1 found, 0 not found, -1 malformed.  Sets kind/start/end.
+  func jfind_key(j: int, n: int, start: int, key: string, kb: int, kcap: int, pos: JPos) type int {
+    let i: int = jskip_ws(j, n, start)
+    if i >= n || j[i] != 123  then { return -1 }
+    i = jskip_ws(j, n, i + 1)
+    if i < n && j[i] == 125  then { return 0 }
+    let sr: SRes = SRes{len: -1, next: 0}
+    while i < n {
+      i = jskip_ws(j, n, i)
+      if i >= n || j[i] != 34  then { return -1 }
+      if jparse_string(j, n, i, kb, kcap, sr) < 0 then { return -1 }
+      let klen: int = sr.len
+      i = sr.next
+      i = jskip_ws(j, n, i)
+      if i >= n || j[i] != 58  then { return -1 }
+      i = jskip_ws(j, n, i + 1)
+      if jkey_eq(kb, klen, key) != 0 then {
+        pos.kind = j[i]
+        pos.start = i
+        let e: int = jskip_value2(j, n, i)
+        if e < 0 then { return -1 }
+        pos.end = e
+        return 1
+      } else {
+        let e2: int = jskip_value2(j, n, i)
+        if e2 < 0 then { return -1 }
+        i = e2
+      }
+      i = jskip_ws(j, n, i)
+      if i < n && j[i] == 44 then {
+        i += 1
+      } else {
+        if i < n && j[i] == 125  then { return 0 } else { return -1 }
+      }
+    }
+    return -1
+  }
+
+  func jget_string(j: int, n: int, start: int, key: string, kb: int, kcap: int,
+                   out: int, cap: int) type int {
+    let pos: JPos = JPos{kind: 0, start: 0, end: 0}
+    let r: int = jfind_key(j, n, start, key, kb, kcap, pos)
+    if r != 1 then { return -1 }
+    if pos.kind != 34 then { return -1 }
+    let sr: SRes = SRes{len: -1, next: 0}
+    if jparse_string(j, n, pos.start, out, cap, sr) < 0 then { return -1 }
+    return sr.len
+  }
+
+  func jparse_json_int(j: int, n: int, i: int) type int {
+    if i >= n then { return -1 }
+    let neg: int = 0
+    if j[i] == 45 then { neg = 1; i += 1 }
+    let v: int = 0
+    let any: int = 0
+    while i < n && j[i] >= 48 && j[i] <= 57 {
+      v = v * 10 + (j[i] - 48)
+      i += 1
+      any = 1
+    }
+    if any == 0 then { return -1 }
+    if neg == 1 then { return -v } else { return v }
+  }
+
+  func jget_int(j: int, n: int, start: int, key: string, kb: int, kcap: int) type int {
+    let pos: JPos = JPos{kind: 0, start: 0, end: 0}
+    let r: int = jfind_key(j, n, start, key, kb, kcap, pos)
+    if r != 1 then { return -1 }
+    if pos.kind != 45 && (pos.kind < 48 || pos.kind > 57) then { return -1 }
+    return jparse_json_int(j, n, pos.start)
+  }
+
+  func jparse_digits(w: int, n: int, i: int) type int {
+    let v: int = 0
+    let any: int = 0
+    while i < n && w[i] >= 48 && w[i] <= 57 {
+      v = v * 10 + (w[i] - 48)
+      i += 1
+      any = 1
+    }
+    if any == 0 then { return -1 } else { return v }
+  }
+
+  // Extract a tool "op": string name or integer.
+  func jget_op(j: int, n: int, start: int, key: string, kb: int, kcap: int,
+               opbuf: int, opcap: int) type int {
+    let l: int = jget_string(j, n, start, key, kb, kcap, opbuf, opcap)
+    if l >= 0 then {
+      if jkey_eq(opbuf, l, "add") != 0 then { return 0 }
+      if jkey_eq(opbuf, l, "sub") != 0 then { return 1 }
+      if jkey_eq(opbuf, l, "mul") != 0 then { return 2 }
+      if jkey_eq(opbuf, l, "div") != 0 then { return 3 }
+      let v: int = jparse_digits(opbuf, l, 0)
+      if v >= 0 then { return v }
+      return -1
+    }
+    return jget_int(j, n, start, key, kb, kcap)
+  }
+
+  // Extract the first tool call or a final content string.
+  // Returns 1 = tool call (name/args set), 0 = final (content set), -1 = error.
+  func jextract(j: int, n: int, name: int, namecap: int, args: int, argscap: int,
+                content: int, contentcap: int, kb: int, kcap: int, e: Extracted) type int {
+    e.kind = -1
+    e.name_len = 0
+    e.args_len = 0
+    e.content_len = 0
+    let i: int = jskip_ws(j, n, 0)
+    if i >= n || j[i] != 123  then { return -1 }
+    i = jskip_ws(j, n, i + 1)
+    let sr: SRes = SRes{len: -1, next: 0}
+    let done: int = 0
+    while i < n && done == 0 {
+      i = jskip_ws(j, n, i)
+      if i >= n || j[i] != 34  then { return -1 }
+      if jparse_string(j, n, i, kb, kcap, sr) < 0 then { return -1 }
+      let klen: int = sr.len
+      i = sr.next
+      i = jskip_ws(j, n, i)
+      if i >= n || j[i] != 58  then { return -1 }
+      i = jskip_ws(j, n, i + 1)
+      if jkey_eq(kb, klen, "tool_calls") != 0 then {
+        if i >= n || j[i] != 91  then { return -1 }
+        let j2: int = jskip_ws(j, n, i + 1)
+        if j2 < n && j[j2] == 93 then {
+          i = jskip_ws(j, n, j2 + 1)
+        } else {
+          if j2 < n && j[j2] == 123 then {
+            let pos: JPos = JPos{kind: 0, start: 0, end: 0}
+            let r1: int = jfind_key(j, n, j2, "function", kb, kcap, pos)
+            if r1 == 1 && pos.kind == 123 then {
+              let nl: int = jget_string(j, n, pos.start, "name", kb, kcap, name, namecap)
+              let al: int = jget_string(j, n, pos.start, "arguments", kb, kcap, args, argscap)
+              if nl >= 0 && al >= 0 then {
+                e.kind = 1
+                e.name_len = nl
+                e.args_len = al
+                return 1
+              }
+            }
+            e.kind = -1
+            return -1
+          } else { return -1 }
+        }
+      } else {
+        if jkey_eq(kb, klen, "content") != 0 then {
+          if i < n && j[i] == 34 then {
+            let sr2: SRes = SRes{len: -1, next: 0}
+            if jparse_string(j, n, i, content, contentcap, sr2) < 0 then { return -1 }
+            e.kind = 0
+            e.content_len = sr2.len
+            return 0
+          } else {
+            if i < n && j[i] == 110 then {
+              let e2: int = jskip_value2(j, n, i)
+              if e2 < 0 then { return -1 }
+              i = e2
+            } else { return -1 }
+          }
+        } else {
+          let e3: int = jskip_value2(j, n, i)
+          if e3 < 0 then { return -1 }
+          i = e3
+        }
+      }
+      i = jskip_ws(j, n, i)
+      if i < n && j[i] == 44 then {
+        i += 1
+      } else {
+        if i < n && j[i] == 125 then { done = 1 } else { return -1 }
+      }
+    }
+    e.kind = -1
+    return -1
+  }
+
+
+
+  // Count the elements in the top-level tool_calls array.  Returns the count,
+  // 0 when the key is absent or the array is empty, -1 when malformed, and
+  // -2 when the count exceeds JMAX_CALLS.
+  func jtool_count(j: int, n: int, kb: int, kcap: int) type int {
+    let pos: JPos = JPos{kind: 0, start: 0, end: 0}
+    let r: int = jfind_key(j, n, 0, "tool_calls", kb, kcap, pos)
+    if r != 1 then {
+      if r == 0 then { return 0 } else { return -1 }
+    }
+    if pos.kind != 91 then { return -1 }
+    let i: int = jskip_ws(j, n, pos.start + 1)
+    if i < n && j[i] == 93 then { return 0 }
+    let count: int = 0
+    while i < n {
+      if j[i] != 123 then { return -1 }
+      let e: int = jskip_object(j, n, i)
+      if e < 0 then { return -1 }
+      count += 1
+      if count > JMAX_CALLS then { return -2 }
+      i = jskip_ws(j, n, e)
+      if i < n && j[i] == 44  then {
+        i = jskip_ws(j, n, i + 1)
+      } else {
+        if i < n && j[i] == 93 then { return count } else { return -1 }
+      }
+    }
+    return -1
+  }
+
+  // Extract the index-th element of the top-level tool_calls array into
+  // name/args/id buffers and set call.nlen/call.alen/call.idlen.
+  // Returns 1 on success, -1 on malformed/missing fields.
+  func jtool_at(j: int, n: int, index: int, name: int, namecap: int,
+                args: int, argscap: int, id: int, idcap: int,
+                kb: int, kcap: int, call: JCall) type int {
+    let pos: JPos = JPos{kind: 0, start: 0, end: 0}
+    let r: int = jfind_key(j, n, 0, "tool_calls", kb, kcap, pos)
+    if r != 1 || pos.kind != 91 then { return -1 }
+    let i: int = jskip_ws(j, n, pos.start + 1)
+    let idx: int = 0
+    while idx < index {
+      if i >= n || j[i] != 123 then { return -1 }
+      let e: int = jskip_object(j, n, i)
+      if e < 0 then { return -1 }
+      i = jskip_ws(j, n, e)
+      if i >= n || j[i] != 44 then { return -1 }
+      i = jskip_ws(j, n, i + 1)
+      idx += 1
+    }
+    if i >= n || j[i] != 123 then { return -1 }
+    let e2: int = jskip_object(j, n, i)
+    if e2 < 0 then { return -1 }
+    let fpos: JPos = JPos{kind: 0, start: 0, end: 0}
+    let r1: int = jfind_key(j, n, i, "function", kb, kcap, fpos)
+    if r1 != 1 || fpos.kind != 123 then { return -1 }
+    let nl: int = jget_string(j, n, fpos.start, "name", kb, kcap, name, namecap)
+    let al: int = jget_string(j, n, fpos.start, "arguments", kb, kcap, args, argscap)
+    let il: int = jget_string(j, n, i, "id", kb, kcap, id, idcap)
+    if nl < 0 || al < 0 || il < 0 then { return -1 }
+    call.nlen = nl
+    call.alen = al
+    call.idlen = il
+    return 1
+  }
+
+  // Execute one parsed tool call and build its plain-text result in resbuf.
+  // Returns the result length or -1 on cap overflow.  The caller prefixes the
+  // tool_call id and a separator before appending the tool message.
+  func exec_tool(name: int, nlen: int, args: int, alen: int,
+                resbuf: int, rescap: int,
+                kb: int, kcap: int, opbuf: int, qbuf: int, rbuf: int,
+                digits: int, tmp: int, calc: Calc) type int {
+    let tlen: int = 0
+    if jkey_eq(name, nlen, "calc") != 0 then {
+      let a: int = jget_int(args, alen, 0, "a", kb, kcap)
+      let b: int = jget_int(args, alen, 0, "b", kb, kcap)
+      let op: int = jget_op(args, alen, 0, "op", kb, kcap, opbuf, 16)
+      if a >= 0 && b >= 0 && op >= 0 then {
+        // b goes through tmp[0]: the current abstract interpreter rejects a
+        // jget_int call result in calc_int's second argument position.
+        tmp[0] = b
+        calc_int(a, tmp[0], op, calc)
+        if calc.ok == 1 then {
+          let dlen: int = fmt_int(digits, calc.val)
+          tlen = append_lit(resbuf, 0, "OK ", rescap)
+          if tlen >= 0 then { tlen = copy_words(resbuf, tlen, digits, 0, dlen, rescap) }
+        } else {
+          tlen = append_lit(resbuf, 0, "ERR bad operation or division by zero", rescap)
+        }
+      } else {
+        tlen = append_lit(resbuf, 0, "ERR bad calc arguments", rescap)
+      }
+    } else {
+      if jkey_eq(name, nlen, "lookup") != 0 then {
+        let qlen: int = jget_string(args, alen, 0, "q", kb, kcap, qbuf, 256)
+        if qlen >= 0 then {
+          let rc: int = fnd_search(qbuf, qlen, rbuf, rescap)
+          if rc < 0 then {
+            tlen = append_lit(resbuf, 0, "ERR search failed or result too long", rescap)
+          } else {
+            // A host miss starts with "ERR "; preserve it rather than
+            // turning it into "OK ERR ...".
+            if rc >= 4 then {
+              if rbuf[0] == 69 && rbuf[1] == 82 && rbuf[2] == 82 && rbuf[3] == 32 then {
+                tlen = copy_words(resbuf, 0, rbuf, 0, rc, rescap)
+              } else {
+                tlen = append_lit(resbuf, 0, "OK ", rescap)
+                if tlen >= 0 then { tlen = copy_words(resbuf, tlen, rbuf, 0, rc, rescap) }
+              }
+            } else {
+              tlen = append_lit(resbuf, 0, "OK ", rescap)
+              if tlen >= 0 then { tlen = copy_words(resbuf, tlen, rbuf, 0, rc, rescap) }
+            }
+          }
+        } else {
+          tlen = append_lit(resbuf, 0, "ERR bad lookup arguments", rescap)
+        }
+      } else {
+        tlen = append_lit(resbuf, 0, "ERR unknown tool", rescap)
+      }
+    }
+    return tlen
+  }
+
+  func main() type int {
+    let prompt: int = zeros(MAX_PROMPT)
+    let tr: int = zeros(MAX_TRANSCRIPT)
+    let resp: int = zeros(JMAX_RESP)
+    let tbuf: int = zeros(MAX_TOOL_OUT)
+    let rbuf: int = zeros(MAX_TOOL_OUT)
+    let digits: int = zeros(32)
+    let name: int = zeros(JMAX_NAME)
+    let args: int = zeros(JMAX_ARGS)
+    let content: int = zeros(JMAX_FINAL)
+    let kb: int = zeros(JMAX_KEY)
+    let opbuf: int = zeros(16)
+    let qbuf: int = zeros(256)
+    let idbuf: int = zeros(64)
+    let resbuf: int = zeros(MAX_TOOL_OUT)
+    let call: JCall = JCall{nlen: 0, alen: 0, idlen: 0}
+    let tmp: int = zeros(1)
+    let moff: int = zeros(4 + MAX_MSGS)
+    let mlen: int = zeros(4 + MAX_MSGS)
+    let mkind: int = zeros(4 + MAX_MSGS)
+    let sys: string = "You are a small tool-using agent. Reply with a JSON object: use content for a final answer, or tool_calls with a function name and arguments for calc or lookup. Use the tools before answering."
+    let log: Log = Log{tlen: 0, count: 0}
+    let e: Extracted = Extracted{kind: -1, name_len: 0, args_len: 0, content_len: 0}
+    let calc: Calc = Calc{ok: 0, val: 0}
+
+    let exit_code: int = 0
+    let turn: int = 0
+    let errors: int = 0
+    let done: int = 0
+    let stop: int = 0
+
+    let ustart: int = log.tlen
+    let nu: int = append_lit(tr, log.tlen, "Compute 6*7 and look up weather, then report both.", MAX_TRANSCRIPT)
+    if nu < 0 then { return 4 }
+    moff[0] = ustart
+    mlen[0] = nu - ustart
+    mkind[0] = 1
+    log.tlen = nu
+    log.count = 1
+
+    while turn < MAX_TURNS && done == 0 && stop == 0 {
+      turn += 1
+
+      let first: int = 1
+      let plen: int = build_prompt(prompt, sys, tr, moff, mlen, mkind, log.count, first)
+      while plen < 0 && first < log.count - 1 {
+        first += 1
+        let plen2: int = build_prompt(prompt, sys, tr, moff, mlen, mkind, log.count, first)
+        if plen2 < 0 then { plen = -1 } else { plen = plen2 }
+      }
+      if plen < 0 then { exit_code = 4; stop = 1 }
+
+      let rnl: int = llm(prompt, plen, resp, JMAX_RESP)
+      if rnl < 0 then { exit_code = 2; stop = 1 }
+
+      let count: int = jtool_count(resp, rnl, kb, JMAX_KEY)
+
+      if count > 0 then {
+        // Validate every call before executing any, so a malformed later
+        // call cannot leave a partially executed tool transcript.
+        let valid: int = 1
+        let ci: int = 0
+        while ci < count {
+          let rr: int = jtool_at(resp, rnl, ci, name, JMAX_NAME, args, JMAX_ARGS,
+                                idbuf, 64, kb, JMAX_KEY, call)
+          if rr != 1 then { valid = 0 }
+          ci += 1
+        }
+        if valid == 0 then {
+          let elen: int = append_lit(tbuf, 0, "ERR invalid tool call", MAX_TOOL_OUT)
+          if append_msg(log, tr, moff, mlen, mkind, resp, rnl, 2) < 0 then { exit_code = 4; stop = 1 }
+          if append_msg(log, tr, moff, mlen, mkind, tbuf, elen, 4) < 0 then { exit_code = 4; stop = 1 }
+          errors += 1
+        } else {
+          if append_msg(log, tr, moff, mlen, mkind, resp, rnl, 2) < 0 then { exit_code = 4; stop = 1 }
+          ci = 0
+          while ci < count {
+            let rr: int = jtool_at(resp, rnl, ci, name, JMAX_NAME, args, JMAX_ARGS,
+                                  idbuf, 64, kb, JMAX_KEY, call)
+            let reslen: int = exec_tool(name, call.nlen, args, call.alen,
+                                        resbuf, MAX_TOOL_OUT, kb, JMAX_KEY,
+                                        opbuf, qbuf, rbuf, digits, tmp, calc)
+            if reslen < 0 then {
+              reslen = append_lit(resbuf, 0, "ERR tool output too long", MAX_TOOL_OUT)
+            }
+            let tlen2: int = copy_words(tbuf, 0, idbuf, 0, call.idlen, MAX_TOOL_OUT)
+            let tlen3: int = 0
+            if tlen2 >= 0 then { tlen3 = append_lit(tbuf, tlen2, ": ", MAX_TOOL_OUT) } else { tlen3 = -1 }
+            if tlen3 >= 0 then { tlen3 = copy_words(tbuf, tlen3, resbuf, 0, reslen, MAX_TOOL_OUT) }
+            let outlen: int = tlen3
+            if outlen < 0 then { outlen = append_lit(tbuf, 0, "ERR tool output too long", MAX_TOOL_OUT) }
+            if append_msg(log, tr, moff, mlen, mkind, tbuf, outlen, 3) < 0 then { exit_code = 4; stop = 1 }
+            ci += 1
+          }
+          errors = 0
+        }
+      } else {
+        if count == 0 then {
+          let r: int = jextract(resp, rnl, name, JMAX_NAME, args, JMAX_ARGS,
+                                content, JMAX_FINAL, kb, JMAX_KEY, e)
+          if r == 0 && e.content_len > 0 then {
+            if append_msg(log, tr, moff, mlen, mkind, content, e.content_len, 2) < 0 then { exit_code = 4; stop = 1 }
+            done = 1
+            exit_code = 0
+          } else {
+            let elen: int = append_lit(tbuf, 0, "ERR invalid model output", MAX_TOOL_OUT)
+            if append_msg(log, tr, moff, mlen, mkind, resp, rnl, 2) < 0 then { exit_code = 4; stop = 1 }
+            if append_msg(log, tr, moff, mlen, mkind, tbuf, elen, 4) < 0 then { exit_code = 4; stop = 1 }
+            errors += 1
+          }
+        } else {
+          let emsg: string = "ERR invalid model output"
+          if count == -2 then { emsg = "ERR too many tool calls" }
+          let elen: int = append_lit(tbuf, 0, emsg, MAX_TOOL_OUT)
+          if append_msg(log, tr, moff, mlen, mkind, resp, rnl, 2) < 0 then { exit_code = 4; stop = 1 }
+          if append_msg(log, tr, moff, mlen, mkind, tbuf, elen, 4) < 0 then { exit_code = 4; stop = 1 }
+          errors += 1
+        }
+      }
+
+      if errors > MAX_ERRORS then { exit_code = 2; stop = 1 }
+    }
+
+    if done == 0 && exit_code == 0 then { exit_code = 3 }
+
+    if exit_code == 0 then {
+      let total: int = 0
+      let i: int = 0
+      while i < log.count {
+        total += mlen[i]
+        i += 1
+      }
+      if total != log.tlen then { exit_code = 4 }
+      if log.count < 2 then { exit_code = 4 }
+      if log.count > 0 && mkind[log.count - 1] != 2 then { exit_code = 4 }
+      if log.count > 0 then {
+        let last: int = log.count - 1
+        if mlen[last] != e.content_len then { exit_code = 4 }
+        let k: int = 0
+        let same: int = 1
+        while k < e.content_len {
+          if tr[moff[last] + k] != content[k] then { same = 0 }
+          k += 1
+        }
+        if same == 0 then { exit_code = 4 }
+      }
+    }
+
+    print("TURNS ")
+    print_int(turn)
+    print(" MSGS ")
+    print_int(log.count)
+    print(" TLEN ")
+    print_int(log.tlen)
+    print(" EXIT ")
+    print_int(exit_code)
+    print("\n")
+    if exit_code == 0 then {
+      print("FINAL: ")
+      let orc: int = out(content, e.content_len)
+      print("\n")
+    }
+    return exit_code
+  }
+
+}

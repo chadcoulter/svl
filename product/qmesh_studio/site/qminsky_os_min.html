@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="dark" />
+  <title>QMinSky OS — browser OS powered by the qsim and qminsky</title>
+  <meta
+    name="description"
+    content="A browser operating system whose scheduler is evaluated by a batched SVL qsim and whose control plane is the qminsky register machine. Includes a terminal, filesystem, apps, a Grover qgrep, and a 2-qubit quantum neural net lab."
+  />
+  <link rel="stylesheet" href="qminsky_os.css" />
+</head>
+<body>
+  <div id="boot" class="boot">
+    <div class="boot-card">
+      <div class="boot-logo" aria-hidden="true">
+        <svg viewBox="0 0 64 64">
+          <rect x="1.5" y="1.5" width="61" height="61" rx="14" />
+          <path d="M14 17h36M14 47h36M32 17v30" />
+          <path d="M22 24l10 8-10 8M42 24l-10 8 10 8" opacity=".85" />
+          <circle cx="32" cy="32" r="3.2" />
+          <circle cx="20" cy="20" r="1.6" opacity=".8" />
+          <circle cx="44" cy="44" r="1.6" opacity=".8" />
+        </svg>
+      </div>
+      <div class="boot-name">QMinSky <span>OS</span></div>
+      <div class="boot-sub">browser operating system · qsim scheduler · qminsky control plane</div>
+      <div class="boot-bar"><i id="bootBar"></i></div>
+      <div class="boot-status" id="bootStatus">initializing qminsky engine…</div>
+      <div class="boot-meta" id="bootMeta">qminsky_qsim_batch.wasm · qminsky_grover256.wasm</div>
+    </div>
+  </div>
+
+  <div id="desktop" class="desktop" hidden>
+    <header class="topbar">
+      <div class="tb-left">
+        <button id="startBtn" class="startbtn" type="button" aria-expanded="false" aria-controls="startMenu">
+          <span class="start-dot"></span>
+          <span class="start-label">QMinSky OS</span>
+        </button>
+        <div class="tb-clock" id="clock">--:--:--</div>
+      </div>
+      <div class="tb-right">
+        <span class="pill" id="osStatus"><span class="dot"></span><span id="osStatusText">booting…</span></span>
+        <span class="tb-metrics" id="tbMetrics">cpu 0% · mem 0 / 16 MB</span>
+        <button id="qsimBtn" class="tb-btn" type="button">QMinSky</button>
+        <button id="taskBtn" class="tb-btn" type="button">Tasks</button>
+      </div>
+    </header>
+
+    <div id="desktopIcons" class="desktop-icons" aria-label="Desktop applications"></div>
+
+    <div id="windowsLayer" class="windows-layer"></div>
+
+    <div id="startMenu" class="start-menu" hidden>
+      <div class="start-head">
+        <div class="start-title">QMinSky OS</div>
+        <div class="start-sub">processes · qsim · qminsky</div>
+      </div>
+      <div class="start-apps" id="startApps"></div>
+      <div class="start-foot">
+        <button id="resetOsBtn" class="ghost tiny" type="button">Reset OS</button>
+        <button id="shutdownOsBtn" class="ghost tiny danger" type="button">Shut down</button>
+      </div>
+    </div>
+
+    <footer class="taskbar">
+      <div id="taskbarApps" class="taskbar-apps"></div>
+      <div class="taskbar-right">
+        <span class="taskbar-qsim">qsim <b id="taskQsim">—</b></span>
+        <span id="taskClock" class="task-clock">--:--</span>
+      </div>
+    </footer>
+  </div>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script src="qnn_core.js?v=5" defer></script>
+  <script src="qnn_text.js?v=5" defer></script>
+  <script src="llm_core.js?v=7" defer></script>
+  <script src="svl_fetch.js?v=2" defer></script>
+  <script src="svl_browser.js?v=8" defer></script>
+  <script src="qminsky_os.js?v=336" defer></script>
+  <script src="tinybrowser/client.js?v=16" defer></script>
+</body>
+</html>

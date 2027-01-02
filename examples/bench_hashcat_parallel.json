@@ -1,0 +1,37 @@
+{
+  "total": 200000,
+  "target": "4444444444444444444444444444444444444444444444444444444444444444",
+  "wordlist_bytes": 1800000,
+  "wordlist_generation_s": 0.067,
+  "cpu_count": 8,
+  "runs": [
+    {
+      "workers": 1,
+      "wall_s": 7.93,
+      "cands_per_s": 25222,
+      "speedup": 1.0,
+      "efficiency": 1.0
+    },
+    {
+      "workers": 2,
+      "wall_s": 4.775,
+      "cands_per_s": 41883,
+      "speedup": 1.66,
+      "efficiency": 0.83
+    },
+    {
+      "workers": 4,
+      "wall_s": 3.664,
+      "cands_per_s": 54588,
+      "speedup": 2.16,
+      "efficiency": 0.54
+    },
+    {
+      "workers": 8,
+      "wall_s": 3.548,
+      "cands_per_s": 56366,
+      "speedup": 2.23,
+      "efficiency": 0.28
+    }
+  ]
+}

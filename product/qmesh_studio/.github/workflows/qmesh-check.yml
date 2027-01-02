@@ -1,0 +1,63 @@
+name: qmesh-check
+
+on:
+  push:
+    paths:
+      - 'product/qmesh_studio/**'
+      - '.github/workflows/qmesh-check.yml'
+  pull_request:
+    paths:
+      - 'product/qmesh_studio/**'
+      - '.github/workflows/qmesh-check.yml'
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: product/qmesh_studio
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python verification deps
+        run: python -m pip install --upgrade pip numpy wasmtime
+
+      - uses: browser-actions/setup-chrome@v1
+        id: chrome
+
+      - name: Model/wasm truth table
+        run: python verify.py
+
+      - name: Core unit tests
+        run: |
+          node test_qnn_core.js
+          node test_seed_core.js
+          node test_qnn_text.js
+
+      - name: Host-service guard tests
+        run: |
+          python tests/host/test_proxy_guard.py
+          python tests/host/test_accounts.py
+          python tests/host/test_app_transports.py
+          python tests/host/test_collab_relay.py
+
+      - name: Browser acceptance suite
+        env:
+          CHROME_BIN: ${{ steps.chrome.outputs.chrome-path }}
+        run: node tests/e2e/run.mjs
+
+      - name: Upload e2e report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qmesh-e2e-report
+          path: product/qmesh_studio/tests/e2e/out/report.json
+          if-no-files-found: ignore
