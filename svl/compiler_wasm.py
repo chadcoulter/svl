@@ -200,6 +200,7 @@ class WasmFunction:
     # distinguish an `int` (raw data pointer) from an array handle, but the codegen
     # boundary does: an array value carries a 4-byte length word, an `int` does not.
     svl_params: Optional[List[Any]] = None
+    svl_return_type: Optional[Any] = None
 
 
 # ============================================================================
@@ -276,6 +277,8 @@ HOST_IMPORT_SIGS = {
     'string_concat': '(func $string_concat (param i32 i32) (result i32))',
     'string_char_at': '(func $string_char_at (param i32 i32) (result i32))',
     'string_len': '(func $string_len (param i32) (result i32))',
+    # --- String conversion (int -> decimal string) ---
+    'str_int': '(func $str_int (param i32) (result i32))',
 }
 
 
@@ -382,6 +385,7 @@ class WasmCompiler:
                         is_async=False,  # TODO: detect ASYNC
                         is_export=(item.name == 'main' or self.export_all),
                         svl_params=[p.type_ann for p in item.params],
+                        svl_return_type=item.return_type,
                     )
                 elif isinstance(item, StructDecl):
                     if item.name not in self.state.sorted_structs:
@@ -1128,7 +1132,17 @@ class WasmCompiler:
                 self._compile_expr(arg)
             func.body.append(f'return_call ${target}')
             return
-        self._compile_expr(stmt.value)
+        value = stmt.value
+        ret_raw = getattr(self.state.current_function, 'svl_return_type', None)
+        if self._is_array_handle_expr(value) and self._is_raw_int_ann(ret_raw):
+            # An array handle carries a length word; an `int` return is a raw data
+            # pointer (the same convention as int parameters), so return the data
+            # address.  Without this the caller reads the length word as element 0.
+            self._compile_expr(value)
+            func.body.append('i32.const 4')
+            func.body.append('i32.add')
+        else:
+            self._compile_expr(value)
         func.body.append('return')
 
     def _tail_call_target(self, expr) -> Optional[str]:
@@ -3471,6 +3485,11 @@ class WasmCompiler:
                 return f'${name}'
         if callee in self.state.externs:
             return f'${callee}'
+        aliases = {'str_len': 'string_len', 'str_at': 'string_char_at',
+                   'str_concat': 'string_concat'}
+        aliased = aliases.get(callee)
+        if aliased and aliased in HOST_IMPORT_SIGS:
+            return f'${aliased}'
         if callee in HOST_IMPORT_SIGS:
             return f'${callee}'
         raise SyntaxError(f"call to undefined function '{callee}' at line {line}")

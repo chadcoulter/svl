@@ -51,6 +51,12 @@ BUILTIN_SIGNATURES = {
     'len':       (['handle'], 'int'),  # length word of an array or string pointer
     'free':      (['handle'], 'void'), # return an allocation to the free list
 
+    # --- String helpers (aliases of the string_* host imports) ---
+    'str_len':    (['handle'], 'int'),
+    'str_at':     (['handle', 'int'], 'int'),
+    'str_concat': (['handle', 'handle'], 'string'),
+    'str_int':    (['int'], 'string'),
+
     # --- floating-point math (compile to native WASM f64 ops) ---
     'sin':   (['float'], 'float'),
     'cos':   (['float'], 'float'),
@@ -1084,6 +1090,14 @@ class TypeChecker:
                         self._check_extern_decl(item)
                     elif getattr(item, 'type', None) == NodeType.FUNC_DECL:
                         self._prebind_function(item)
+            # Bind module-level externs before any module function, so a module can
+            # call an extern declared later in the same module (menger examples do this).
+            if hasattr(ast, 'modules'):
+                for module in ast.modules:
+                    if hasattr(module, 'body'):
+                        for stmt in module.body.statements:
+                            if getattr(stmt, 'type', None) == NodeType.EXTERN_DECL:
+                                self._check_extern_decl(stmt)
             # Prebind EVERY function in EVERY module before checking any body, so a
             # module can call a function defined in an imported module (or later in its
             # own module).  Without this the imported module binds too late and every

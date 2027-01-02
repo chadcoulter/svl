@@ -57,7 +57,7 @@ def main(argv):
         mem = memory.get("m")
         if mem is None or ptr < 0:
             return
-        mem.write(store, ptr, data)
+        mem.write(store, data, ptr)
 
     import threading as _t
     _ol = __import__('threading').Lock()
@@ -84,7 +84,7 @@ def main(argv):
     linker.define_func("env", "read_key", wasmtime.FuncType([], [i32]), read_key)
     linker.define_func("env", "clear", wasmtime.FuncType([], []), lambda: None)
     # Bump allocator that grows WASM memory as needed
-    _malloc_heap = [0]  # current heap pointer (bytes)
+    _malloc_heap = [4096]  # start above the compiler's static string/data area
 
     def host_malloc(n):
         mem = memory.get("m")
@@ -679,65 +679,59 @@ def main(argv):
     linker.define_func("env", "sample_softmax",
                        wasmtime.FuncType([i32, i32, i32], [i32]), host_sample_softmax)
 
-    # --- String ops ---
-    def host_string_substr(s_ptr, start, length):
-        tinfo = wasm_tensors.get(s_ptr)
-        if tinfo is None:
+    # --- String ops (linear memory: [i32 len][utf8 bytes], code points) ---
+    def _sdec(ptr):
+        n = int.from_bytes(read_mem(ptr, 4), "little")
+        return read_mem(ptr + 4, n).decode("utf-8", "replace")
+
+    def _senc(s):
+        b = s.encode("utf-8")
+        ptr = host_malloc(4 + len(b))
+        if ptr < 0:
             return -1
-        chars = tinfo["data"]  # data already excludes header
-        sub = chars[start:start + length]
-        h = len(wasm_tensors) + 10000
-        wasm_tensors[h] = {"ndim": 1, "dims": [len(sub)], "data": sub, "ptr": 0}
-        return h
+        write_mem(ptr, len(b).to_bytes(4, "little"))
+        write_mem(ptr + 4, b)
+        return ptr
+
+    def host_string_substr(s_ptr, start, length):
+        chars = _sdec(s_ptr)
+        return _senc(chars[start:start + length])
     linker.define_func("env", "string_substr",
                        wasmtime.FuncType([i32, i32, i32], [i32]), host_string_substr)
 
     def host_string_concat(a_ptr, b_ptr):
-        a_info = wasm_tensors.get(a_ptr)
-        b_info = wasm_tensors.get(b_ptr)
-        if a_info is None or b_info is None:
-            return -1
-        combined = a_info["data"] + b_info["data"]
-        h = len(wasm_tensors) + 10000
-        wasm_tensors[h] = {"ndim": 2, "dims": [1, len(combined)], "data": combined, "ptr": 0}
-        return h
+        return _senc(_sdec(a_ptr) + _sdec(b_ptr))
     linker.define_func("env", "string_concat",
                        wasmtime.FuncType([i32, i32], [i32]), host_string_concat)
 
     def host_string_char_at(s_ptr, i):
-        tinfo = wasm_tensors.get(s_ptr)
-        if tinfo is None:
-            return 0
-        data = tinfo["data"]
-        if 0 <= i < len(data):
-            return data[i]
-        return 0
+        chars = _sdec(s_ptr)
+        return ord(chars[i]) if 0 <= i < len(chars) else 0
     linker.define_func("env", "string_char_at",
                        wasmtime.FuncType([i32, i32], [i32]), host_string_char_at)
 
     def host_string_len(s_ptr):
-        tinfo = wasm_tensors.get(s_ptr)
-        if tinfo is None:
-            return 0
-        return tinfo["dims"][1]
+        return len(_sdec(s_ptr))
     linker.define_func("env", "string_len",
                        wasmtime.FuncType([i32], [i32]), host_string_len)
 
     # --- String from char: convert byte value to single-char string ---
     def host_string_from_char(c: int) -> int:
-        h = len(wasm_tensors) + 10000
-        wasm_tensors[h] = {"ndim": 2, "dims": [1, 1], "data": [c & 0xFF], "ptr": 0}
-        return h
+        return _senc(chr(c & 0xFF))
     linker.define_func("env", "string_from_char",
                        wasmtime.FuncType([i32], [i32]), host_string_from_char)
 
     # --- Empty string ---
     def host_string_empty() -> int:
-        h = len(wasm_tensors) + 10000
-        wasm_tensors[h] = {"ndim": 2, "dims": [1, 0], "data": [], "ptr": 0}
-        return h
+        return _senc("")
     linker.define_func("env", "string_empty",
                        wasmtime.FuncType([], [i32]), host_string_empty)
+
+    # --- Int to string (decimal) ---
+    def host_str_int(value: int) -> int:
+        return _senc(str(value))
+    linker.define_func("env", "str_int",
+                       wasmtime.FuncType([i32], [i32]), host_str_int)
 
     # --- Bias gradient: dL/db = sum over batch dimension ---
     # Input: dy (MxD), Output: db (1xD)
