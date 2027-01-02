@@ -16,3 +16,4 @@ build/
 /go/svlc
 /go/tmphello/
 **/libwasmtime.a
+/workproduct/
